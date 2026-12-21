@@ -810,6 +810,30 @@ void test_api_scout_match_triggers_gossip_response_and_fields_are_correct()
     platform_deinit(p);
 }
 
+void test_api_scout_ignores_implicit_topics()
+{
+    test_platform_t p{};
+    platform_init(p);
+    cy_publisher_t* const retired = cy_advertise(p.cy, cy_str("api/gossip/retirement/old"));
+    cy_publisher_t* const active  = cy_advertise(p.cy, cy_str("api/gossip/retirement/current"));
+    TEST_ASSERT_NOT_NULL(retired);
+    TEST_ASSERT_NOT_NULL(active);
+    const uint64_t active_hash = cy_topic_hash(cy_publisher_topic(active));
+
+    cy_unadvertise(retired);
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_name(p.cy, cy_str("api/gossip/retirement/old")));
+    dispatch_scout(
+      p, cy_lane_t{ .id = 99U, .ctx = { { 0 } }, .prio = cy_prio_fast }, 0U, "api/gossip/retirement/>", 200);
+
+    TEST_ASSERT_EQUAL_size_t(1U, p.unicast_send_count);
+    TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
+    TEST_ASSERT_EQUAL_UINT64(active_hash, capture_u64(p.captures.at(0U), 8U));
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_name(p.cy, cy_str("api/gossip/retirement/old")));
+
+    cy_unadvertise(active);
+    platform_deinit(p);
+}
+
 void test_api_scout_match_always_uses_unicast()
 {
     test_platform_t p{};
@@ -1135,6 +1159,7 @@ int main()
     RUN_TEST(test_api_gossip_invalid_frame_has_no_side_effects);
     RUN_TEST(test_api_message_with_reader_above_sid_max_treated_as_nonmulticast);
     RUN_TEST(test_api_scout_match_triggers_gossip_response_and_fields_are_correct);
+    RUN_TEST(test_api_scout_ignores_implicit_topics);
     RUN_TEST(test_api_scout_match_always_uses_unicast);
     RUN_TEST(test_api_unknown_topic_no_pattern_does_not_autocreate);
     RUN_TEST(test_gossip_frame_for_pinned_topic_has_measured_lage);
