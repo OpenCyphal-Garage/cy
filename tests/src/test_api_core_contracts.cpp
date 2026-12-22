@@ -1511,11 +1511,12 @@ void test_api_core_gossip_oom_sweep_resolves_collision()
         const diag_collector_t diag = dispatch_gossip_with_oom(platform, learned, 5, n, false);
         success                     = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
         TEST_ASSERT_EQUAL_size_t(1U, count_diag_events(diag, diag_event_kind_t::reallocated, younger));
-        const auto* const moved = std::ranges::find_if(diag.events, [&younger](const diag_event_t& ev) {
-            return (ev.kind == diag_event_kind_t::reallocated) && (ev.hash == rapidhash(younger.str, younger.len));
-        });
-        TEST_ASSERT_EQUAL_UINT32(1U, moved->evictions);
-        TEST_ASSERT_EQUAL_UINT32(subject_id, moved->subject_id);
+        for (const diag_event_t& ev : diag.events) {
+            if ((ev.kind == diag_event_kind_t::reallocated) && (ev.hash == rapidhash(younger.str, younger.len))) {
+                TEST_ASSERT_EQUAL_UINT32(1U, ev.evictions);
+                TEST_ASSERT_EQUAL_UINT32(subject_id, ev.subject_id);
+            }
+        }
 
         cy_future_destroy(sub);
         cy_unadvertise(pub);
@@ -1656,7 +1657,8 @@ void test_api_core_dedup_oom_on_reliable_message()
 /// matching the pattern, but one of the allocations fails, including the coupling.
 void test_api_core_gossip_coupling_oom_sweep()
 {
-    for (std::size_t n = 0U; n < 100U; n++) {
+    for (std::size_t n = 0U;; n++) {
+        TEST_ASSERT_TRUE(n < 100U);
         test_platform_t platform{};
         platform_init(&platform);
         cy_test_message_reset_counters();

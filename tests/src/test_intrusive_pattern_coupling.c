@@ -215,7 +215,7 @@ static void run_coupling_oom_sweep(const bool subscribe)
 
         cy_publisher_t* pub = NULL;
         cy_future_t*    sub = NULL;
-        fix.new_alloc_count = 0U;
+        fix.alloc_count     = 0U;
         fix.fail_after      = n;
         for (size_t attempt = 0U; (pub == NULL) && (sub == NULL); attempt++) {
             TEST_ASSERT_TRUE(attempt < 2U);

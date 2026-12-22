@@ -26,8 +26,8 @@ typedef struct
     cy_us_t              now;
     uint64_t             rand_state;
 
-    size_t fail_after;      ///< Fail N-th new allocation when new_alloc_count >= fail_after.
-    size_t new_alloc_count; ///< Counts fresh allocations only.
+    size_t fail_after;  ///< Fail allocations when alloc_count >= fail_after.
+    size_t alloc_count; ///< Counts all allocations, including reallocations.
 
     size_t        ack_count;
     ack_capture_t acks[ACK_CAPTURE_CAPACITY];
@@ -39,11 +39,11 @@ typedef struct
 static inline void* fixture_realloc(cy_platform_t* const platform, void* const ptr, const size_t size)
 {
     msg_fixture_t* const self = (msg_fixture_t*)platform;
-    if ((ptr == NULL) && (size > 0U)) {
-        if (self->new_alloc_count >= self->fail_after) {
+    if (size > 0U) {
+        if (self->alloc_count >= self->fail_after) {
             return NULL;
         }
-        self->new_alloc_count++;
+        self->alloc_count++;
     }
     return guarded_heap_realloc(&self->heap, ptr, size);
 }
