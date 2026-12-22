@@ -193,7 +193,7 @@ static void fixture_init_platform(fixture_t* const self)
 static void fixture_init(fixture_t* const self)
 {
     fixture_init_platform(self);
-    self->cy = cy_new(&self->platform, cy_str("test"), (cy_str_t){ 0, NULL }, (cy_str_t){ 0, NULL });
+    self->cy = cy_new(&self->platform, cy_str("test"), (cy_str_t){ 0, NULL });
     TEST_ASSERT_NOT_NULL(self->cy);
     self->diag = (cy_diag_t){ .next = NULL, .user_context = CY_USER_CONTEXT_EMPTY, .vtable = &fixture_diag_vtable };
     self->diag.user_context.ptr[0] = self;
@@ -346,7 +346,7 @@ static void test_cy_new_broadcast_reader_oom_drains_remap(void)
     fixture_init_platform(&fix);
 
     fix.fail_subject_reader_new = true;
-    TEST_ASSERT_NULL(cy_new(&fix.platform, cy_str("test"), (cy_str_t){ 0, NULL }, cy_str("a=b c=/d")));
+    TEST_ASSERT_NULL(cy_new(&fix.platform, cy_str("test"), cy_str("a=b c=/d")));
 
     TEST_ASSERT_NULL(fix.platform.cy);
     TEST_ASSERT_EQUAL_size_t(0U, fix.active_readers.count);
@@ -363,7 +363,7 @@ static void test_cy_new_broadcast_writer_oom_drains_remap(void)
     fixture_init_platform(&fix);
 
     fix.fail_subject_writer_new = true;
-    TEST_ASSERT_NULL(cy_new(&fix.platform, cy_str("test"), (cy_str_t){ 0, NULL }, cy_str("a=b c=/d")));
+    TEST_ASSERT_NULL(cy_new(&fix.platform, cy_str("test"), cy_str("a=b c=/d")));
 
     TEST_ASSERT_NULL(fix.platform.cy);
     TEST_ASSERT_EQUAL_size_t(0U, fix.active_readers.count);

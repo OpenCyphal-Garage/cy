@@ -71,8 +71,8 @@ int main(void)
 
     // Set up the local Cyphal node instance.
     // Every node needs a home, which should be unique across the network.
-    // The namespace and remapping configuration are optional; the POSIX glue provides convenience functions for this.
-    cy_t* cy = cy_new(platform, cy_str("my_node_name"), cy_str(""), cy_str(""));  // platform, home, namespace and remap.
+    // The namespace and remapping configuration are optional and are given in a single string, which is empty here.
+    cy_t* cy = cy_new(platform, cy_str("my_node_name"), cy_str(""));  // platform, home, and remap.
     if (cy == NULL) { ... }
 
     // ... to be continued ...
@@ -286,7 +286,7 @@ In the very beginning of this tutorial we created a node with neither; here's an
 ```c++
 // Map the hardcoded topic name "camera/left" to the actual topic name "/head/camera/upper_left" on the network, etc.
 cy_str_t remap_config = cy_str("camera/left=/head/camera/upper_left  camera/right=/head/camera/upper_right");
-cy_t* cy = cy_new(platform, cy_str("my_node_name"), cy_str("my_namespace"), remap_config);
+cy_t* cy = cy_new(platform, cy_str("my_node_name"), remap_config);
 if (cy == NULL) { ... }
 ```
 
@@ -300,34 +300,30 @@ The example above is not super useful because both names are hardcoded, but this
 Software nodes can read the remap string from a configuration file, CLI options, or an environment variable,
 while embedded nodes can read it from the non-volatile configuration memory.
 
-It is also useful to be able to set/remap both namespace and topic names together from a single config string.
-This can be done by passing an empty namespace string and prepending the namespace to the remap string.
-The namespace must always be specified first, before any topic remappings,
-and it must be prepended with an equals sign.
+The namespace is specified in the same string as an entry that starts with an equals sign:
 
 ```c++
 // Set the namespace to "sensors".
 cy_str_t remap_config = cy_str("=sensors temperature=/environment/temperature");
-cy_t* cy = cy_new(platform, cy_str("my_node_name"), cy_str(""), remap_config);
+cy_t* cy = cy_new(platform, cy_str("my_node_name"), remap_config);
 if (cy == NULL) { ... }
 ```
 
-One environment variable convention is:
-
-- `CYPHAL_NAMESPACE` -- the namespace to use for the node.
-- `CYPHAL_REMAP` -- the name remapping configuration string as described above.
-
-This enables the following usage in software nodes (`cy_str()` is NULL-safe) to absorb the configuration cleanly:
+By convention, software nodes read this string from the environment variable `CYPHAL_REMAP`:
 
 ```c++
-cy_t* cy = cy_new(platform,
-                  cy_str("my_node_name"),
-                  cy_str(getenv("CYPHAL_NAMESPACE")),
-                  cy_str(getenv("CYPHAL_REMAP")));
+cy_t* cy = cy_new(platform, cy_str("my_node_name"), cy_str(getenv("CYPHAL_REMAP")));  // cy_str() is NULL-safe
 if (cy == NULL) { ... }
 ```
 
->NB: The convention of only two environment variables is significantly simplified compared to the original Cyphal v1.0.
+Later entries are guaranteed to override the earlier ones.
+This allows one to supply or override any part of the configuration by appending to it:
+
+```bash
+CYPHAL_REMAP="$CYPHAL_REMAP =my_namespace camera/left=/my/camera" ./my_node
+```
+
+>NB: The convention of only one environment variable is significantly simplified compared to the original Cyphal v1.0.
 
 ### 🔄 RPC & streaming
 

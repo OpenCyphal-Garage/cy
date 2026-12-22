@@ -8,13 +8,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace {
 
 struct test_platform_t final : api_test::test_platform_base_t
 {
     std::size_t fail_after{ SIZE_MAX };
-    std::size_t new_alloc_count{ 0U };
+    std::size_t alloc_count{ 0U };
     std::size_t nonzero_request_count{ 0U };
     bool        reject_nonzero_requests{ false };
 };
@@ -94,7 +95,7 @@ extern "C" cy_err_t platform_spin(cy_platform_t* const platform, const cy_us_t d
 
 extern "C" cy_us_t platform_now(cy_platform_t* const platform) { return platform_from(platform)->now; }
 
-// Count new allocations (ptr==NULL && size>0) and optionally fail the N-th one. Resizes and frees pass through.
+// Count allocations, including resizes, and optionally fail them starting from the N-th one. Frees pass through.
 extern "C" void* platform_realloc(cy_platform_t* const platform, void* const ptr, const std::size_t size)
 {
     test_platform_t* const self = platform_from(platform);
@@ -103,12 +104,10 @@ extern "C" void* platform_realloc(cy_platform_t* const platform, void* const ptr
         if (self->reject_nonzero_requests) {
             return nullptr;
         }
-    }
-    if ((ptr == nullptr) && (size > 0U)) {
-        if (self->new_alloc_count >= self->fail_after) {
+        if (self->alloc_count >= self->fail_after) {
             return nullptr;
         }
-        self->new_alloc_count++;
+        self->alloc_count++;
     }
     return api_test::core_heap_realloc<test_platform_t>(platform, ptr, size);
 }
@@ -118,10 +117,7 @@ extern "C" std::uint64_t platform_random(cy_platform_t* const platform)
     return api_test::random_lcg<test_platform_t>(platform);
 }
 
-void platform_init(test_platform_t* const self,
-                   const cy_str_t         remap      = cy_str_t{ 0, nullptr },
-                   const cy_str_t         name_space = cy_str_t{ 0, nullptr },
-                   const cy_str_t         home       = cy_str("test"))
+void platform_prepare(test_platform_t* const self)
 {
     *self              = test_platform_t{};
     self->random_state = UINT64_C(0xD1CEB00BCAFEBEEF);
@@ -142,7 +138,14 @@ void platform_init(test_platform_t* const self,
     self->vtable.random                    = platform_random;
 
     api_test::init_platform_base(self->platform, self->vtable);
-    self->cy = cy_new(&self->platform, home, name_space, remap);
+}
+
+void platform_init(test_platform_t* const self,
+                   const cy_str_t         remap = cy_str_t{ 0, nullptr },
+                   const cy_str_t         home  = cy_str("test"))
+{
+    platform_prepare(self);
+    self->cy = cy_new(&self->platform, home, remap);
     TEST_ASSERT_NOT_NULL(self->cy);
 }
 
@@ -192,6 +195,45 @@ void test_remap_namespace_with_multiple_equal_signs()
     platform_init(&p, cy_str("=a=b=/c"));
     assert_namespace(cy_namespace(p.cy), "a=b=/c");
     platform_deinit(&p);
+}
+
+void assert_remap_string(const cy_str_t remap, const char* const expected_namespace, const char* const expected_a)
+{
+    test_platform_t p{};
+    platform_init(&p, remap);
+    assert_namespace(cy_namespace(p.cy), expected_namespace);
+    std::array<char, CY_TOPIC_NAME_MAX + 1> buf{};
+    assert_resolved(cy_resolve(p.cy, cy_str("a"), buf.size(), buf.data()), expected_a);
+    platform_deinit(&p);
+}
+
+// This is an API guarantee: any part of the configuration can be overridden by appending to it.
+void test_remap_last_entry_takes_precedence()
+{
+    assert_remap_string(cy_str("=old =new"), "new", "new/a");
+    assert_remap_string(cy_str("=old a=b =new"), "new", "new/b");
+    assert_remap_string(cy_str("=old =new a=b"), "new", "new/b");
+    assert_remap_string(cy_str("a=b =oldest =old =new"), "new", "new/b");
+    assert_remap_string(cy_str("=bad\x01 a=b =new"), "new", "new/b"); // Unused so not validated.
+    assert_remap_string(cy_str("=ns a=old a=new"), "ns", "ns/new");
+    assert_remap_string(cy_str("=old a=old =new /a/=new"), "new", "new/new");
+}
+
+void test_remap_empty_entries()
+{
+    assert_remap_string(cy_str("=ns a=b ="), "", "b"); // Empty namespace is valid.
+    assert_remap_string(cy_str("=ns a=b =/"), "", "b");
+    assert_remap_string(cy_str("= a=b =ns"), "ns", "ns/b");
+    assert_remap_string(cy_str("=ns a=b a="), "ns", "ns/b"); // Empty remap target is not valid.
+}
+
+void test_remap_namespace_position_is_arbitrary()
+{
+    assert_remap_string(cy_str("=ns a=b"), "ns", "ns/b");
+    assert_remap_string(cy_str("a=b =ns"), "ns", "ns/b");
+    assert_remap_string(cy_str("a=b\t=ns\nc=d"), "ns", "ns/b");
+    assert_remap_string(cy_str("malformed =ns a=b"), "ns", "ns/b");
+    assert_remap_string(cy_str_t{ 3U, "=nsXYZ a=b" }, "ns", "ns/a"); // Respect the string length.
 }
 
 void test_remap_insert_and_resolve_exact()
@@ -308,7 +350,7 @@ void test_remap_patterns_an_unpinned_topic()
 void test_remap_docstring_examples()
 {
     test_platform_t p{};
-    platform_init(&p, cy_str(""), cy_str("ns"), cy_str("me"));
+    platform_init(&p, cy_str("=ns"), cy_str("me"));
     std::array<char, CY_TOPIC_NAME_MAX + 1> buf{};
 
     // foo/bar     foo/bar     zoo         ns me ns/zoo     -   relative remap
@@ -367,15 +409,6 @@ void test_remap_to_homeful_expands_home()
     std::array<char, CY_TOPIC_NAME_MAX + 1> buf{};
     const cy_resolved_t                     r = cy_resolve(p.cy, cy_str("foo"), buf.size(), buf.data());
     assert_resolved(r, "test/zoo");
-    platform_deinit(&p);
-}
-
-// A specified namespace overrides a mapped one.
-void test_remap_specified_namespace_overrides_mapped()
-{
-    test_platform_t p{};
-    platform_init(&p, cy_str("foo"), cy_str("bar")); // "foo" is mapped to "bar" is namespace specified
-    assert_namespace(cy_namespace(p.cy), "bar");
     platform_deinit(&p);
 }
 
@@ -559,10 +592,10 @@ void test_unremap_recovers_publisher_from_pattern_remap()
 
 void test_unremap_recovers_from_namespace_expansion_overflow()
 {
-    std::array<char, CY_TOPIC_NAME_MAX - 2U> name_space{};
-    name_space.fill('n');
-    test_platform_t p{};
-    platform_init(&p, cy_str_t{ 0U, nullptr }, cy_str_t{ name_space.size(), name_space.data() });
+    const std::string name_space(CY_TOPIC_NAME_MAX - 2U, 'n');
+    const std::string remap = "=" + name_space;
+    test_platform_t   p{};
+    platform_init(&p, cy_str_t{ remap.size(), remap.data() });
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_remap(p.cy, cy_str("a"), cy_str("bb")));
     TEST_ASSERT_NULL(cy_advertise(p.cy, cy_str("a")));
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_unremap(p.cy, cy_str("a")));
@@ -667,14 +700,34 @@ void test_remap_oom_on_value_alloc_leaves_state_unchanged()
 
     // Force the next new allocation to fail. The table must remain unchanged and the existing mapping must
     // still work.
-    p.fail_after      = 0U;
-    p.new_alloc_count = 0U;
+    p.fail_after  = 0U;
+    p.alloc_count = 0U;
     TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, cy_remap(p.cy, cy_str("b"), cy_str("later")));
     p.fail_after = SIZE_MAX;
 
     std::array<char, CY_TOPIC_NAME_MAX + 1> buf{};
     assert_resolved(cy_resolve(p.cy, cy_str("a"), buf.size(), buf.data()), "keeper");
     platform_deinit(&p);
+}
+
+void test_remap_parse_oom_fails_construction()
+{
+    bool success = false;
+    for (std::size_t n = 0U; !success; n++) {
+        TEST_ASSERT_TRUE(n < 100U);
+        test_platform_t p{};
+        platform_prepare(&p);
+        p.fail_after = n;
+        p.cy         = cy_new(&p.platform, cy_str("test"), cy_str("=ns a=b c/d=e"));
+        p.fail_after = SIZE_MAX;
+        success      = p.cy != nullptr;
+        if (success) {
+            std::array<char, CY_TOPIC_NAME_MAX + 1> buf{};
+            assert_resolved(cy_resolve(p.cy, cy_str("a"), buf.size(), buf.data()), "ns/b");
+            assert_resolved(cy_resolve(p.cy, cy_str("c/d"), buf.size(), buf.data()), "ns/e");
+        }
+        platform_deinit(&p);
+    }
 }
 
 // ---------- Destroy drains entries ----------
@@ -703,6 +756,9 @@ int main()
     RUN_TEST(test_remap_namespace_with_equal_sign);
     RUN_TEST(test_remap_namespace_without_equal_sign);
     RUN_TEST(test_remap_namespace_with_multiple_equal_signs);
+    RUN_TEST(test_remap_last_entry_takes_precedence);
+    RUN_TEST(test_remap_empty_entries);
+    RUN_TEST(test_remap_namespace_position_is_arbitrary);
     RUN_TEST(test_remap_insert_and_resolve_exact);
     RUN_TEST(test_remap_no_prefix_match);
     RUN_TEST(test_remap_overwrite_replaces_old_value);
@@ -715,7 +771,6 @@ int main()
     RUN_TEST(test_remap_docstring_examples);
     RUN_TEST(test_remap_to_absolute_ignores_namespace);
     RUN_TEST(test_remap_to_homeful_expands_home);
-    RUN_TEST(test_remap_specified_namespace_overrides_mapped);
     RUN_TEST(test_remap_to_pin_overrides_user_pin);
     RUN_TEST(test_remap_user_pin_discarded_on_match);
     RUN_TEST(test_remap_user_pin_passes_through_on_no_match);
@@ -735,6 +790,7 @@ int main()
     RUN_TEST(test_remap_parse_empty_string_is_ok);
     RUN_TEST(test_remap_parse_whitespace_only_string_is_ok);
     RUN_TEST(test_remap_oom_on_value_alloc_leaves_state_unchanged);
+    RUN_TEST(test_remap_parse_oom_fails_construction);
     RUN_TEST(test_remap_destroy_drains_all_entries);
     return UNITY_END();
 }

@@ -71,10 +71,6 @@ cy_platform_t* cy_udp_posix_new_manual(const uint64_t uid,
 /// The string reference is valid until the next invocation of this function (thread-local static).
 cy_str_t cy_udp_posix_home(const cy_platform_t* const base, const char* const prefix);
 
-/// The default namespace is read from the CYPHAL_NAMESPACE environment variable; if not set, empty namespace is used.
-/// The string reference is valid until the environment is modified (typically until the end of the process lifetime).
-cy_str_t cy_udp_posix_namespace(void);
-
 cy_udp_posix_stats_t cy_udp_posix_stats(const cy_platform_t* base);
 
 /// Requires the Cy instance to be unlinked first and all Cy-allocated resources freed.

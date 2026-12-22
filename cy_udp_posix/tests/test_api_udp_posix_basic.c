@@ -2,7 +2,6 @@
 
 #include <unity.h>
 
-#include <stdlib.h>
 #include <string.h>
 
 static void test_api_udp_posix_basic_parse_iface_address(void)
@@ -51,32 +50,11 @@ static void test_api_udp_posix_basic_manual_constructor_and_home(void)
     cy_udp_posix_destroy(platform);
 }
 
-static void test_api_udp_posix_basic_namespace_and_time(void)
+static void test_api_udp_posix_basic_time(void)
 {
-    const char* const old_env = getenv("CYPHAL_NAMESPACE");
-    char* const       backup  = (old_env != NULL) ? strdup(old_env) : NULL;
-    const cy_us_t     t0      = cy_udp_posix_now();
-    const cy_us_t     t1      = cy_udp_posix_now();
-
+    const cy_us_t t0 = cy_udp_posix_now();
+    const cy_us_t t1 = cy_udp_posix_now();
     TEST_ASSERT_TRUE(t1 >= t0);
-
-    TEST_ASSERT_EQUAL_INT(0, setenv("CYPHAL_NAMESPACE", "ns/test", 1));
-    {
-        const cy_str_t ns = cy_udp_posix_namespace();
-        TEST_ASSERT_EQUAL_size_t(strlen("ns/test"), ns.len);
-        TEST_ASSERT_EQUAL_STRING_LEN("ns/test", ns.str, ns.len);
-    }
-
-    TEST_ASSERT_EQUAL_INT(0, unsetenv("CYPHAL_NAMESPACE"));
-    {
-        const cy_str_t ns = cy_udp_posix_namespace();
-        TEST_ASSERT_EQUAL_size_t(0U, ns.len);
-    }
-
-    if (backup != NULL) {
-        TEST_ASSERT_EQUAL_INT(0, setenv("CYPHAL_NAMESPACE", backup, 1));
-        free(backup);
-    }
 }
 
 void setUp(void) {}
@@ -88,6 +66,6 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_api_udp_posix_basic_parse_iface_address);
     RUN_TEST(test_api_udp_posix_basic_manual_constructor_and_home);
-    RUN_TEST(test_api_udp_posix_basic_namespace_and_time);
+    RUN_TEST(test_api_udp_posix_basic_time);
     return UNITY_END();
 }
