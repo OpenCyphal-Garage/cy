@@ -219,7 +219,7 @@ utf8[<=CY_TOPIC_NAME_MAX] topic_name  # Has 1 byte length prefix. The name is no
 
 #### Type 9 (discovery scout)
 
-This is typically broadcast to let every node check if it has any matching topics. On match, responses are sent as ordinary CRDT gossip messages. Responses are usually unicast, but this is not required; the only requirement is that the requester should be likely to receive them.
+This is typically broadcast to let every node check if it has any matching topics. On match, responses are sent as ordinary CRDT gossip messages. Implicit topics (those without a local publisher or verbatim subscriber) should not be reported, as that would keep them alive after all explicit users are gone. Responses are usually unicast, but this is not required; the only requirement is that the requester should be likely to receive them.
 
 ```bash
 uint8  type

@@ -2083,15 +2083,18 @@ typedef struct
 
 static void* wkv_cb_topic_scout_response(const wkv_event_t evt)
 {
-    cy_topic_t* const               topic = (cy_topic_t*)evt.node->value;
-    cy_t* const                     cy    = topic->cy;
-    const scout_response_context_t* ctx   = (const scout_response_context_t*)evt.context;
-    CY_TRACE(cy, "📢 %s", topic_repr(topic).str);
-    ON_ASYNC_ERROR_IF(cy, topic, send_gossip_unicast(topic, ctx->now, ctx->lane));
+    cy_topic_t* const topic = (cy_topic_t*)evt.node->value;
+    // A destroyed verbatim subscriber is reaped after the next platform spin; a stray reply until then is harmless.
+    if (!is_implicit(topic)) {
+        cy_t* const                     cy  = topic->cy;
+        const scout_response_context_t* ctx = (const scout_response_context_t*)evt.context;
+        CY_TRACE(cy, "📢 %s", topic_repr(topic).str);
+        ON_ASYNC_ERROR_IF(cy, topic, send_gossip_unicast(topic, ctx->now, ctx->lane));
+    }
     return NULL;
 }
 
-// A scout message is simply asking us to check if we have any matching topics, and gossip them ASAP if so.
+// A scout message asks us to gossip matching explicit topics.
 // We are at liberty to choose whether to broadcast the matching gossips or to unicast them directly to the
 // asking node; either way the node will receive it. This flexibility allows resource-constrained nodes to handle
 // this the easier way. If we only have a few topics, we don't even need to do anything here since by virtue of

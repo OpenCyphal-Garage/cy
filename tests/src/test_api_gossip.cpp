@@ -16,6 +16,12 @@ constexpr std::uint8_t header_gossip = 8U;
 constexpr std::size_t  header_bytes  = 24U;
 constexpr std::int8_t  lage_max      = 35;
 
+constexpr std::uint32_t broadcast_subject_id = UINT16_MAX; // For CY_SUBJECT_ID_MODULUS_16bit.
+
+// These names map to the same subject-ID at zero evictions given CY_SUBJECT_ID_MODULUS_16bit.
+constexpr const char* colliding_topic_a = "e2e/consensus/collide/a_0";
+constexpr const char* colliding_topic_b = "e2e/consensus/collide/b_19583";
+
 struct send_capture_t
 {
     bool                           unicast{ false };
@@ -595,6 +601,100 @@ void test_api_unknown_topic_no_collision_and_collision_win_paths()
     platform_deinit(p);
 }
 
+void assert_only_capture_is_broadcast_gossip(const test_platform_t& platform,
+                                             const std::uint64_t    topic_hash,
+                                             const std::uint32_t    evictions)
+{
+    TEST_ASSERT_EQUAL_size_t(1U, platform.capture_count);
+    const send_capture_t& cap = platform.captures.at(0U);
+    TEST_ASSERT_FALSE(cap.unicast);
+    TEST_ASSERT_EQUAL_UINT32(broadcast_subject_id, cap.subject_id);
+    TEST_ASSERT_EQUAL_UINT8(header_gossip, capture_type(cap));
+    TEST_ASSERT_EQUAL_UINT64(topic_hash, capture_u64(cap, 8U));
+    TEST_ASSERT_EQUAL_UINT32(evictions, capture_u32(cap, 16U));
+}
+
+// The topic is learned via pattern match. It must defend its subject-ID, but neither that nor a matching scout may
+// resume its periodic gossips or postpone its local expiration.
+void test_api_implicit_topic_collision_win_triggers_one_broadcast()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const cy_lane_t     lane        = { .id = 217U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    const std::uint64_t hash        = rapidhash(colliding_topic_a, std::strlen(colliding_topic_a));
+    const std::uint64_t remote_hash = rapidhash(colliding_topic_b, std::strlen(colliding_topic_b));
+    TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit, remote_hash % CY_SUBJECT_ID_MODULUS_16bit);
+    cy_future_t* const pattern = cy_subscribe(p.cy, cy_str("e2e/consensus/*/a_0"), 16U); // Matches only the local one.
+    TEST_ASSERT_NOT_NULL(pattern);
+
+    constexpr cy_us_t learned_at = 30'000'000;
+    p.now                        = learned_at;
+    dispatch_gossip(p, lane, nullptr, 0U, 20, hash, 0U, colliding_topic_a, p.now);
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
+    spin_for(p, 50'000); // Drain the urgent gossip caused by the topic creation.
+
+    p.now           = learned_at + 300'000'000;
+    p.capture_count = 0U;
+    dispatch_gossip(p, lane, nullptr, 0U, -1, remote_hash, 0U, colliding_topic_b, p.now);
+    spin_for(p, 50'000);
+    assert_only_capture_is_broadcast_gossip(p, hash, 0U); // Won, so the allocation is unchanged.
+
+    dispatch_scout(p, lane, 0U, "e2e/consensus/>", p.now);
+    spin_for(p, 60'000'000, 10'000);
+    p.now = learned_at + 599'000'000;
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
+    p.now = learned_at + 601'000'000;
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    TEST_ASSERT_NULL(cy_topic_find_by_hash(p.cy, hash));
+    TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
+
+    cy_future_destroy(pattern);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    platform_deinit(p);
+}
+
+// The topic is orphaned by its last publisher. It must announce its new subject-ID once and then remain silent
+// until its expiration, which must not be postponed.
+void test_api_implicit_topic_collision_loss_triggers_one_broadcast()
+{
+    test_platform_t p{};
+    platform_init(p);
+    constexpr cy_us_t created_at = 30'000'000;
+    p.now                        = created_at;
+    cy_publisher_t* const pub    = cy_advertise(p.cy, cy_str(colliding_topic_b));
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t hash        = cy_topic_hash(cy_publisher_topic(pub));
+    const std::uint64_t remote_hash = rapidhash(colliding_topic_a, std::strlen(colliding_topic_a));
+    TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit, remote_hash % CY_SUBJECT_ID_MODULUS_16bit);
+    spin_for(p, 50'000);
+    cy_unadvertise(pub);
+
+    p.now           = created_at + 300'000'000;
+    p.capture_count = 0U;
+    dispatch_gossip(p,
+                    cy_lane_t{ .id = 218U, .ctx = { { 0 } }, .prio = cy_prio_nominal },
+                    nullptr,
+                    0U,
+                    20,
+                    remote_hash,
+                    0U,
+                    colliding_topic_a,
+                    p.now);
+    spin_for(p, 50'000);
+    assert_only_capture_is_broadcast_gossip(p, hash, 1U); // Lost, so moved to another subject-ID.
+
+    spin_for(p, 60'000'000, 10'000);
+    p.now = created_at + 599'000'000;
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
+    p.now = created_at + 601'000'000;
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    TEST_ASSERT_NULL(cy_topic_find_by_hash(p.cy, hash));
+    TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
+    platform_deinit(p);
+}
+
 void test_api_gossip_parser_rejects_incompatibility_invalid_lage_and_short_header()
 {
     test_platform_t p{};
@@ -807,6 +907,71 @@ void test_api_scout_match_triggers_gossip_response_and_fields_are_correct()
     TEST_ASSERT_EQUAL_UINT8(0U, c.data[2]);
 
     cy_unadvertise(pub);
+    platform_deinit(p);
+}
+
+void test_api_scout_ignores_implicit_topics()
+{
+    test_platform_t p{};
+    platform_init(p);
+    cy_publisher_t* const retired = cy_advertise(p.cy, cy_str("api/gossip/retirement/old"));
+    cy_publisher_t* const active  = cy_advertise(p.cy, cy_str("api/gossip/retirement/current"));
+    TEST_ASSERT_NOT_NULL(retired);
+    TEST_ASSERT_NOT_NULL(active);
+    const uint64_t active_hash = cy_topic_hash(cy_publisher_topic(active));
+
+    cy_unadvertise(retired);
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_name(p.cy, cy_str("api/gossip/retirement/old")));
+    dispatch_scout(
+      p, cy_lane_t{ .id = 99U, .ctx = { { 0 } }, .prio = cy_prio_fast }, 0U, "api/gossip/retirement/>", 200);
+
+    TEST_ASSERT_EQUAL_size_t(1U, p.unicast_send_count);
+    TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
+    TEST_ASSERT_EQUAL_UINT64(active_hash, capture_u64(p.captures.at(0U), 8U));
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_name(p.cy, cy_str("api/gossip/retirement/old")));
+
+    cy_unadvertise(active);
+    platform_deinit(p);
+}
+
+void test_api_scout_reply_follows_explicitness_not_publisher_presence()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const cy_lane_t     lane    = { .id = 99U, .ctx = { { 0 } }, .prio = cy_prio_fast };
+    const char* const   name    = "api/gossip/learned/a";
+    const std::uint64_t hash    = rapidhash(name, std::strlen(name));
+    cy_future_t* const  pattern = cy_subscribe(p.cy, cy_str("api/gossip/learned/>"), 16U);
+    TEST_ASSERT_NOT_NULL(pattern);
+    dispatch_gossip(p, lane, nullptr, 0U, 3, hash, 0U, name, p.now);
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
+
+    // Learned via pattern only: implicit. Spin after the scout to ensure that no deferred gossip follows either.
+    spin_for(p, 50'000);
+    p.capture_count = 0U;
+    dispatch_scout(p, lane, 0U, "api/gossip/learned/>", p.now);
+    spin_for(p, 50'000);
+    TEST_ASSERT_EQUAL_size_t(0U, p.capture_count);
+
+    // Explicit despite having no publishers.
+    cy_future_t* const verbatim = cy_subscribe(p.cy, cy_str(name), 16U);
+    TEST_ASSERT_NOT_NULL(verbatim);
+    dispatch_scout(p, lane, 0U, "api/gossip/learned/>", p.now);
+    TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
+    TEST_ASSERT_TRUE(p.captures.at(0U).unicast);
+    TEST_ASSERT_EQUAL_UINT8(header_gossip, capture_type(p.captures.at(0U)));
+    TEST_ASSERT_EQUAL_UINT64(hash, capture_u64(p.captures.at(0U), 8U));
+
+    // Implicit again. Subscriber disposal is deferred until the next spin.
+    cy_future_destroy(verbatim);
+    spin_for(p, 50'000);
+    p.capture_count = 0U;
+    dispatch_scout(p, lane, 0U, "api/gossip/learned/>", p.now);
+    spin_for(p, 50'000);
+    TEST_ASSERT_EQUAL_size_t(0U, p.capture_count);
+
+    cy_future_destroy(pattern);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
     platform_deinit(p);
 }
 
@@ -1127,6 +1292,8 @@ int main()
     RUN_TEST(test_api_arbitration_win_triggers_urgent_multicast);
     RUN_TEST(test_api_known_topic_local_loss_does_not_emit_urgent_when_subject_unchanged);
     RUN_TEST(test_api_unknown_topic_no_collision_and_collision_win_paths);
+    RUN_TEST(test_api_implicit_topic_collision_win_triggers_one_broadcast);
+    RUN_TEST(test_api_implicit_topic_collision_loss_triggers_one_broadcast);
     RUN_TEST(test_api_gossip_parser_rejects_incompatibility_invalid_lage_and_short_header);
     RUN_TEST(test_api_gossip_parser_rejects_payload_truncated_and_overlong_name_length);
     RUN_TEST(test_api_gossip_parser_rejects_gossip_incompatibility_u32);
@@ -1135,6 +1302,8 @@ int main()
     RUN_TEST(test_api_gossip_invalid_frame_has_no_side_effects);
     RUN_TEST(test_api_message_with_reader_above_sid_max_treated_as_nonmulticast);
     RUN_TEST(test_api_scout_match_triggers_gossip_response_and_fields_are_correct);
+    RUN_TEST(test_api_scout_ignores_implicit_topics);
+    RUN_TEST(test_api_scout_reply_follows_explicitness_not_publisher_presence);
     RUN_TEST(test_api_scout_match_always_uses_unicast);
     RUN_TEST(test_api_unknown_topic_no_pattern_does_not_autocreate);
     RUN_TEST(test_gossip_frame_for_pinned_topic_has_measured_lage);
