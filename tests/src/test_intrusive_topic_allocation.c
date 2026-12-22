@@ -594,7 +594,7 @@ static void test_ensure_subscriber_root_pattern_index_oom(void)
     TEST_ASSERT_NOT_NULL(pre);
     TEST_ASSERT_NULL(pre->value);
 
-    fix.fail_alloc_size     = sizeof(wkv_node_t);
+    fix.fail_alloc_skip     = 1U; // The root itself.
     fix.fail_alloc_count    = 1U;
     subscriber_root_t* root = NULL;
     TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY,

@@ -1495,6 +1495,8 @@ void test_api_core_gossip_oom_sweep_resolves_collision()
     const std::uint64_t hash    = rapidhash(learned.str, learned.len);
     TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit,
                              rapidhash(younger.str, younger.len) % CY_SUBJECT_ID_MODULUS_16bit);
+    const auto subject_id =
+      static_cast<std::uint32_t>(CY_SUBJECT_ID_PINNED_MAX + 1U + ((hash + 1U) % CY_SUBJECT_ID_MODULUS_16bit));
 
     bool success = false;
     for (std::size_t n = 0U; !success; n++) {
@@ -1509,6 +1511,11 @@ void test_api_core_gossip_oom_sweep_resolves_collision()
         const diag_collector_t diag = dispatch_gossip_with_oom(platform, learned, 5, n, false);
         success                     = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
         TEST_ASSERT_EQUAL_size_t(1U, count_diag_events(diag, diag_event_kind_t::reallocated, younger));
+        const auto* const moved = std::ranges::find_if(diag.events, [&younger](const diag_event_t& ev) {
+            return (ev.kind == diag_event_kind_t::reallocated) && (ev.hash == rapidhash(younger.str, younger.len));
+        });
+        TEST_ASSERT_EQUAL_UINT32(1U, moved->evictions);
+        TEST_ASSERT_EQUAL_UINT32(subject_id, moved->subject_id);
 
         cy_future_destroy(sub);
         cy_unadvertise(pub);
@@ -1646,10 +1653,9 @@ void test_api_core_dedup_oom_on_reliable_message()
 }
 
 /// Gossip-triggered topic coupling OOM: a pattern subscriber exists, a gossip creates a new implicit topic
-/// matching the pattern, but the coupling allocation fails. Covers lines 1754-1756 (topic_subscribe_if_matching).
+/// matching the pattern, but one of the allocations fails, including the coupling.
 void test_api_core_gossip_coupling_oom_sweep()
 {
-    // We use a sweep to find the allocation threshold where topic_new succeeds but topic_couple fails.
     for (std::size_t n = 0U; n < 100U; n++) {
         test_platform_t platform{};
         platform_init(&platform);

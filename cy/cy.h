@@ -417,6 +417,8 @@ typedef struct cy_arrival_t
 /// CY_ERR_MEMORY: Could not allocate auxiliary state, message dropped. Note that memory exhaustion may cause loss
 /// at the lower layers of the stack, which will not be detected via this API.
 /// CY_ERR_LIVENESS: No messages received for the specified timeout (disabled by default).
+///
+/// Returns NULL if the name is invalid or if there is not enough memory.
 cy_future_t* cy_subscribe(cy_t* const cy, const cy_str_t name, const size_t extent);
 
 /// A variant of subscriber that ensures that messages are delivered in the same order they are sent by the remotes,
