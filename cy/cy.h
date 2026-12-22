@@ -195,6 +195,7 @@ typedef struct cy_publisher_t cy_publisher_t;
 /// Create a new publisher on the topic. The default priority value is cy_prio_nominal, it can be changed later.
 /// The response_extent is the extent (maximum size) of the response data if the publisher expects responses;
 /// see cy_request() for details.
+/// Returns NULL if the name is invalid or if there is not enough memory.
 cy_publisher_t* cy_advertise(cy_t* const cy, const cy_str_t name);
 cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const size_t response_extent);
 

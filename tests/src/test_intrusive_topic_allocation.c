@@ -224,7 +224,7 @@ static cy_topic_t* fixture_make_topic(fixture_t* const  self,
                                       const int_fast8_t lage)
 {
     cy_topic_t*    topic = NULL;
-    const cy_err_t er    = topic_new(self->cy, &topic, cy_str(name), hash, evictions, lage, false);
+    const cy_err_t er    = topic_new(self->cy, &topic, cy_str(name), hash, evictions, lage);
     TEST_ASSERT_EQUAL_INT(CY_OK, er);
     TEST_ASSERT_NOT_NULL(topic);
     return topic;
@@ -409,8 +409,8 @@ static void test_topic_new_rejects_invalid_name(void)
 
     cy_topic_t  fake  = { 0 };
     cy_topic_t* topic = &fake;
-    TEST_ASSERT_EQUAL_INT(
-      CY_ERR_NAME, topic_new(fix.cy, &topic, (cy_str_t){ .len = 0U, .str = "" }, UINT64_C(0x101), 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME,
+                          topic_new(fix.cy, &topic, (cy_str_t){ .len = 0U, .str = "" }, UINT64_C(0x101), 0U, LAGE_MIN));
     TEST_ASSERT_NULL(topic);
 
     char overlong[CY_TOPIC_NAME_MAX + 2U];
@@ -418,14 +418,10 @@ static void test_topic_new_rejects_invalid_name(void)
     overlong[sizeof(overlong) - 1U] = '\0';
 
     topic = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME,
-                          topic_new(fix.cy,
-                                    &topic,
-                                    (cy_str_t){ .len = CY_TOPIC_NAME_MAX + 1U, .str = overlong },
-                                    UINT64_C(0x102),
-                                    0U,
-                                    LAGE_MIN,
-                                    false));
+    TEST_ASSERT_EQUAL_INT(
+      CY_ERR_NAME,
+      topic_new(
+        fix.cy, &topic, (cy_str_t){ .len = CY_TOPIC_NAME_MAX + 1U, .str = overlong }, UINT64_C(0x102), 0U, LAGE_MIN));
     TEST_ASSERT_NULL(topic);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     fixture_deinit(&fix);
@@ -440,9 +436,8 @@ static void test_topic_new_error_oom_topic_object(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(
-      CY_ERR_MEMORY,
-      topic_new(fix.cy, &out, cy_str("topic/new/oom/topic-object"), UINT64_C(0x110), 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY,
+                          topic_new(fix.cy, &out, cy_str("topic/new/oom/topic-object"), UINT64_C(0x110), 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str("topic/new/oom/topic-object")));
@@ -460,7 +455,7 @@ static void test_topic_new_error_oom_topic_name(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x111), 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x111), 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str(name)));
@@ -478,7 +473,7 @@ static void test_topic_new_error_oom_name_index_node(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x112), 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x112), 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str(name)));
@@ -816,7 +811,7 @@ static void test_topic_new_error_duplicate_name(void)
     TEST_ASSERT_NOT_NULL(mine);
 
     cy_topic_t* out = mine;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_TRUE(cy_topic_find_by_name(fix.cy, cy_str(name)) == mine);
     TEST_ASSERT_EQUAL_size_t(1U, cavl_count(fix.cy->topics_by_hash));
@@ -836,7 +831,7 @@ static void test_topic_new_error_duplicate_hash_rolls_back_name_index(void)
     TEST_ASSERT_NOT_NULL(mine);
 
     cy_topic_t* out = mine;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(failing_name), hash, 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(failing_name), hash, 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     const wkv_node_t* const existing_node = wkv_get(&fix.cy->topics_by_name, cy_str(existing_name));
     TEST_ASSERT_NOT_NULL(existing_node);
@@ -1958,7 +1953,7 @@ static void test_topic_new_oom_during_wkv_set(void)
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
     TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY,
-                          topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x3000000000000001), 0U, LAGE_MIN, false));
+                          topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x3000000000000001), 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     // The name index must not contain a dangling entry.
     TEST_ASSERT_NULL(wkv_get(&fix.cy->topics_by_name, cy_str(name)));
@@ -1987,7 +1982,7 @@ static void test_topic_new_oom_during_gossip_reader_alloc(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_size_t(1U, fix.subject_writer_destroy_count); // Acquired and then released.
     // The name index and hash index must be clean.
@@ -2015,7 +2010,7 @@ static void test_topic_new_fail_cleanup_with_existing_name_index(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN, false));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN));
     TEST_ASSERT_NULL(out);
     // The name index entry must be cleaned up.
     TEST_ASSERT_NULL(wkv_get(&fix.cy->topics_by_name, cy_str(name)));

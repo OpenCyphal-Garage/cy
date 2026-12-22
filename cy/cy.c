@@ -1569,15 +1569,13 @@ static void* wkv_cb_couple_new_topic(const wkv_event_t evt);
 // out_topic may be NULL if the reference is not immediately needed (it can be found later via indexes).
 // The log-age is -1 for newly created topics, as opposed to auto-subscription on pattern match,
 // where the lage is taken from the gossip message.
-// The matching pattern subscribers are coupled automatically. If that fails and coupling_required, the topic is
-// discarded without affecting other topics; otherwise, it is kept and the error is reported asynchronously.
+// The matching pattern subscribers are coupled automatically. Other topics are not affected on failure.
 static cy_err_t topic_new(cy_t* const        cy,
                           cy_topic_t** const out_topic,
                           const cy_str_t     resolved_name,
                           const uint64_t     hash,
                           const uint32_t     evictions,
-                          const int_fast8_t  lage,
-                          const bool         coupling_required)
+                          const int_fast8_t  lage)
 {
     if (out_topic != NULL) {
         *out_topic = NULL;
@@ -1666,9 +1664,7 @@ static cy_err_t topic_new(cy_t* const        cy,
     implicit_enlist(topic);
 
     // Route the topic-owned name to keep the substitutions stable; resolved_name may be stack-allocated.
-    const bool coupled =
-      NULL == wkv_route(&cy->subscribers_by_pattern, cy_topic_name(topic), topic, wkv_cb_couple_new_topic);
-    if (!coupled && coupling_required) {
+    if (NULL != wkv_route(&cy->subscribers_by_pattern, cy_topic_name(topic), topic, wkv_cb_couple_new_topic)) {
         goto fail;
     }
 
@@ -1681,9 +1677,6 @@ static cy_err_t topic_new(cy_t* const        cy,
         *out_topic = topic;
     }
     diag_topic_created(topic);
-    if (!coupled) {
-        ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-    }
     CY_TRACE(cy, "✨ %s topic_count=%zu", topic_repr(topic).str, cavl_count(cy->topics_by_hash));
     (void)cavl_count; // Suppress unused function warning when tracing is disabled.
     return CY_OK;
@@ -1767,8 +1760,7 @@ static cy_err_t topic_ensure(cy_t* const cy, cy_topic_t** const out_topic, const
         const uint64_t hash = rapidhash(resolved.name.str, resolved.name.len);
         const uint32_t evictions =
           (resolved.pin <= CY_SUBJECT_ID_PINNED_MAX) ? (UINT32_MAX - (uint32_t)resolved.pin) : 0U;
-        // Unlike the gossip path, coupling OOM does not discard the topic because it was explicitly requested.
-        const cy_err_t res = topic_new(cy, &topic, resolved.name, hash, evictions, LAGE_MIN, false);
+        const cy_err_t res = topic_new(cy, &topic, resolved.name, hash, evictions, LAGE_MIN);
         if (res != CY_OK) {
             return res;
         }
@@ -1797,7 +1789,7 @@ static cy_topic_t* topic_subscribe_if_matching(cy_t* const       cy,
     }
     CY_TRACE(cy, "✨'%.*s'", STRFMT_ARG(resolved_name));
     cy_topic_t* topic = NULL;
-    ON_ASYNC_ERROR_IF(cy, NULL, topic_new(cy, &topic, resolved_name, hash, evictions, lage, true));
+    ON_ASYNC_ERROR_IF(cy, NULL, topic_new(cy, &topic, resolved_name, hash, evictions, lage));
     return topic;
 }
 

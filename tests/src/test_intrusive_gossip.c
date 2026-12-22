@@ -387,7 +387,7 @@ static cy_topic_t* fixture_make_topic(fixture_t* const  self,
                                       const uint32_t    evictions)
 {
     cy_topic_t*    out = NULL;
-    const cy_err_t er  = topic_new(self->cy, &out, cy_str(name), hash, evictions, LAGE_MIN, false);
+    const cy_err_t er  = topic_new(self->cy, &out, cy_str(name), hash, evictions, LAGE_MIN);
     TEST_ASSERT_EQUAL_INT(CY_OK, er);
     TEST_ASSERT_NOT_NULL(out);
     return out;

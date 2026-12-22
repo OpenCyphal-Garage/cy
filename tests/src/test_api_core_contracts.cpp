@@ -1551,12 +1551,11 @@ void test_api_core_subscribe_larger_extent_grows_reader()
     platform_deinit(&platform);
 }
 
-/// Topic creation OOM around the wkv_route pattern coupling performed by topic_ensure after topic_new succeeds:
-/// a failed advertise leaves no topic behind; a coupling OOM keeps the topic alive and reports an async error.
+/// Topic creation OOM with a pre-existing pattern subscriber: a failed advertise leaves no topic behind;
+/// a successful one guarantees that the pattern subscriber is coupled.
 void test_api_core_subscribe_then_advertise_oom_sweep()
 {
-    bool saw_coupling_oom = false;
-    bool saw_clean_run    = false;
+    bool saw_clean_run = false;
     for (std::size_t n = 0U; (n < 100U) && !saw_clean_run; n++) {
         test_platform_t platform{};
         platform_init(&platform);
@@ -1564,8 +1563,6 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
         cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("oom/*/coupling"), 128U);
         TEST_ASSERT_NOT_NULL(sub);
 
-        // Now advertise on a topic that matches the pattern. This triggers topic_ensure -> topic_new
-        // and the subsequent wkv_route to couple the new topic with existing pattern subscribers.
         platform.alloc_counter       = 0U;
         platform.fail_after_n_allocs = n;
         cy_publisher_t* const pub    = cy_advertise(platform.cy, cy_str("oom/test/coupling"));
@@ -1573,15 +1570,11 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
 
         cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("oom/test/coupling"));
         if (pub != nullptr) {
-            TEST_ASSERT_NOT_NULL(topic); // Coupling OOM must not destroy a locally requested topic.
+            TEST_ASSERT_NOT_NULL(topic);
             const cy_substitution_set_t subs = cy_subscriber_substitutions(sub, topic);
-            if (subs.substitutions == nullptr) { // Not coupled: only permitted with an async error report.
-                TEST_ASSERT_TRUE(platform.async_error_count > 0U);
-                saw_coupling_oom = true;
-            } else {
-                TEST_ASSERT_EQUAL_size_t(1U, subs.count);
-                saw_clean_run = platform.async_error_count == 0U;
-            }
+            TEST_ASSERT_NOT_NULL(subs.substitutions);
+            TEST_ASSERT_EQUAL_size_t(1U, subs.count);
+            saw_clean_run = platform.async_error_count == 0U; // The reader may fail after the creation.
             cy_unadvertise(pub);
         } else {
             TEST_ASSERT_NULL(topic); // Clean rollback.
@@ -1590,7 +1583,6 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
         TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
         platform_deinit(&platform);
     }
-    TEST_ASSERT_TRUE(saw_coupling_oom);
     TEST_ASSERT_TRUE(saw_clean_run);
 }
 
