@@ -744,6 +744,8 @@ extern void cy_trace(cy_t* const         cy,
 /// Any of the vtable function pointers can be NULL.
 /// If multiple listeners are installed, they will be invoked in an unspecified order.
 /// Adding/removing listeners from within a callback is not supported.
+/// The callbacks are for passive observation only. Changing the library state from within a callback is outside of
+/// the normal usage contract; no guarantees are given if that is done.
 /// The application must not modify any fields in cy_diag_t except the user context.
 typedef struct cy_diag_t        cy_diag_t;
 typedef struct cy_diag_vtable_t cy_diag_vtable_t;

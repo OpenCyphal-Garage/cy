@@ -268,6 +268,11 @@ The library introduces dynamically allocated coupling objects that link a topic 
 Also, the library has to manage the lifetime of subscriptions created automatically on a pattern match;
 such subscriptions and their topics are called "implicit" and they expire automatically when there is no
 activity for a certain large predefined timeout.
+A topic also becomes implicit once it has neither local publishers nor verbatim subscribers left. The timeout is counted
+anew from that moment, because the state is still needed to acknowledge retransmissions and in case the topic is
+advertised or subscribed to again soon. Unless there is a matching pattern subscriber, network activity does not
+postpone the expiration, so the retention of unused topics is bounded. Adding a pattern subscriber does not restart
+the timeout by itself; the network activity that follows, such as the scout responses, does.
 
 ```mermaid
 classDiagram

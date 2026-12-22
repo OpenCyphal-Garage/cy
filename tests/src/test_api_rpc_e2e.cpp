@@ -22,6 +22,7 @@ constexpr std::uint8_t header_rsp_be   = 4U;
 constexpr std::uint8_t header_rsp_rel  = 5U;
 constexpr std::uint8_t header_rsp_ack  = 6U;
 constexpr std::uint8_t header_rsp_nack = 7U;
+constexpr std::uint8_t header_gossip   = 8U;
 
 constexpr std::size_t header_size      = 24U;
 constexpr cy_us_t     step_us          = 5'000;
@@ -841,6 +842,57 @@ void test_api_rpc_e2e_r29_retained_solo_ack_and_nack()
     // lane is addressed back to that lane, which response_controls_since() filters out.
 
     cleanup_case(net, now, {}, { server_sub }, { client });
+}
+
+// The client is gone right after accepting the response, and the ack is lost. The retransmission must be acked still.
+// The client hears no gossips because gossip suppression may leave a long-lived publisher without any.
+void test_api_rpc_e2e_r30_retained_ack_outlives_long_lived_client()
+{
+    std::size_t       acks_sent = 0U;
+    e2e::fault_plan_t frame_faults{};
+    e2e::fault_plan_add_drop(
+      frame_faults,
+      e2e::fault_predicate_all_of({ e2e::fault_predicate_direction(e2e::sim_node_b, e2e::sim_node_a),
+                                    e2e::fault_predicate_header_type(header_gossip) }));
+    e2e::fault_plan_add_drop(frame_faults, [&acks_sent](const e2e::frame_info_t& frame) {
+        return (frame.header_type == header_rsp_ack) && (acks_sent++ == 0U); // Drop the first one.
+    });
+
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+    e2e::sim_net_faults_set(net, &frame_faults);
+    cy_us_t now = 0;
+
+    static constexpr const char* topic_name = "rpc/r30/topic";
+    cy_publisher_t* const        client     = make_client(net, topic_name);
+    cy_priority_set(client, cy_prio_exceptional); // Ensure retry window fits inside respond deadline.
+    reliable_server_context_t server{};
+    cy_future_t* const        server_sub = make_server_subscriber_reliable(net, topic_name, server);
+    e2e::drive_for(net, now, 100'000, step_us);
+    now = 700'000'000; // Exceeds the implicit topic timeout.
+    e2e::drive_for(net, now, 100'000, step_us);
+
+    e2e::set_now(net, now);
+    const std::size_t  before  = e2e::sim_net_captures(net).size();
+    cy_future_t* const request = request_once(client, now, 30U, 1U, 220'000, 220'000);
+    TEST_ASSERT_NOT_NULL(request);
+    TEST_ASSERT_TRUE(wait_until(net, now, wait_timeout_us, [request]() { return cy_response_count(request) > 0U; }));
+    TEST_ASSERT_EQUAL_size_t(1U, acks_sent);
+    TEST_ASSERT_TRUE(response_controls_since(net, before).empty());
+    TEST_ASSERT_EQUAL_size_t(1U, server.futures.size());
+    TEST_ASSERT_FALSE(cy_future_done(server.futures.front()));
+    cy_future_destroy(request);
+    cy_unadvertise(client);
+
+    TEST_ASSERT_TRUE(wait_until_done(net, now, server.futures.front(), wait_timeout_us));
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(server.futures.front()));
+    const std::vector<response_control_t> controls = response_controls_since(net, before);
+    TEST_ASSERT_EQUAL_size_t(1U, controls.size());
+    TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, controls.at(0).header_type);
+    TEST_ASSERT_EQUAL_size_t(2U, acks_sent);
+
+    e2e::sim_net_faults_set(net, nullptr);
+    cleanup_case(net, now, { server.futures.front() }, { server_sub }, {});
 }
 
 void test_api_rpc_e2e_r07_retained_ack_seen_nack_unseen()
@@ -1865,6 +1917,7 @@ int main()
     RUN_TEST(test_api_rpc_e2e_r05_reliable_response_ack_and_duplicate_ack);
     RUN_TEST(test_api_rpc_e2e_r06_reliable_response_history_nack_and_unknown_nack);
     RUN_TEST(test_api_rpc_e2e_r29_retained_solo_ack_and_nack);
+    RUN_TEST(test_api_rpc_e2e_r30_retained_ack_outlives_long_lived_client);
     RUN_TEST(test_api_rpc_e2e_r07_retained_ack_seen_nack_unseen);
     RUN_TEST(test_api_rpc_e2e_r08_multicast_response_is_rejected);
     RUN_TEST(test_api_rpc_e2e_r09_request_callback_status_transitions);

@@ -614,6 +614,16 @@ void assert_only_capture_is_broadcast_gossip(const test_platform_t& platform,
     TEST_ASSERT_EQUAL_UINT32(evictions, capture_u32(cap, 16U));
 }
 
+void assert_topic_expires_at(test_platform_t& p, const std::uint64_t hash, const cy_us_t at)
+{
+    p.now = at - 1'000'000;
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
+    p.now = at + 1'000'000;
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    TEST_ASSERT_NULL(cy_topic_find_by_hash(p.cy, hash));
+}
+
 // The topic is learned via pattern match. It must defend its subject-ID, but neither that nor a matching scout may
 // resume its periodic gossips or postpone its local expiration.
 void test_api_implicit_topic_collision_win_triggers_one_broadcast()
@@ -641,12 +651,7 @@ void test_api_implicit_topic_collision_win_triggers_one_broadcast()
 
     dispatch_scout(p, lane, 0U, "e2e/consensus/>", p.now);
     spin_for(p, 60'000'000, 10'000);
-    p.now = learned_at + 599'000'000;
-    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
-    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
-    p.now = learned_at + 601'000'000;
-    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
-    TEST_ASSERT_NULL(cy_topic_find_by_hash(p.cy, hash));
+    assert_topic_expires_at(p, hash, learned_at + 600'000'000);
     TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
 
     cy_future_destroy(pattern);
@@ -660,17 +665,17 @@ void test_api_implicit_topic_collision_loss_triggers_one_broadcast()
 {
     test_platform_t p{};
     platform_init(p);
-    constexpr cy_us_t created_at = 30'000'000;
-    p.now                        = created_at;
-    cy_publisher_t* const pub    = cy_advertise(p.cy, cy_str(colliding_topic_b));
+    p.now                     = 30'000'000;
+    cy_publisher_t* const pub = cy_advertise(p.cy, cy_str(colliding_topic_b));
     TEST_ASSERT_NOT_NULL(pub);
     const std::uint64_t hash        = cy_topic_hash(cy_publisher_topic(pub));
     const std::uint64_t remote_hash = rapidhash(colliding_topic_a, std::strlen(colliding_topic_a));
     TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit, remote_hash % CY_SUBJECT_ID_MODULUS_16bit);
     spin_for(p, 50'000);
+    const cy_us_t orphaned_at = p.now;
     cy_unadvertise(pub);
 
-    p.now           = created_at + 300'000'000;
+    p.now           = orphaned_at + 300'000'000;
     p.capture_count = 0U;
     dispatch_gossip(p,
                     cy_lane_t{ .id = 218U, .ctx = { { 0 } }, .prio = cy_prio_nominal },
@@ -685,13 +690,214 @@ void test_api_implicit_topic_collision_loss_triggers_one_broadcast()
     assert_only_capture_is_broadcast_gossip(p, hash, 1U); // Lost, so moved to another subject-ID.
 
     spin_for(p, 60'000'000, 10'000);
-    p.now = created_at + 599'000'000;
+    assert_topic_expires_at(p, hash, orphaned_at + 600'000'000);
+    TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
+    platform_deinit(p);
+}
+
+// Nothing is ever received from the network here, so only the local use can keep the topic alive.
+void test_api_topic_expiration_counts_from_the_loss_of_last_publisher()
+{
+    test_platform_t p{};
+    platform_init(p);
+    cy_publisher_t* const pub = cy_advertise(p.cy, cy_str("api/gossip/orphan/a"));
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t hash = cy_topic_hash(cy_publisher_topic(pub));
+    p.now                    = 700'000'000;
+    cy_unadvertise(pub);
+    assert_topic_expires_at(p, hash, 1'300'000'000);
+    platform_deinit(p);
+}
+
+// Same but the last explicit user is a subscriber. The pattern subscriber doesn't count.
+void test_api_topic_expiration_counts_from_the_loss_of_last_verbatim_subscriber()
+{
+    test_platform_t p{};
+    platform_init(p);
+    cy_future_t* const    pattern  = cy_subscribe(p.cy, cy_str("api/gossip/orphan/>"), 16U);
+    cy_future_t* const    verbatim = cy_subscribe(p.cy, cy_str("api/gossip/orphan/a"), 16U);
+    cy_publisher_t* const pub      = cy_advertise(p.cy, cy_str("api/gossip/orphan/a"));
+    TEST_ASSERT_NOT_NULL(pattern);
+    TEST_ASSERT_NOT_NULL(verbatim);
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t hash = cy_topic_hash(cy_publisher_topic(pub));
+    p.now                    = 700'000'000;
+    cy_unadvertise(pub);
+    p.now = 1'400'000'000;
+    cy_future_destroy(verbatim);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy)); // Subscriber disposal is deferred until the next spin.
+    assert_topic_expires_at(p, hash, 2'000'000'000);
+
+    cy_future_destroy(pattern);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    platform_deinit(p);
+}
+
+// The least recently animated topic must expire first even if it is newer than the orphaned one.
+void test_api_orphaned_topic_does_not_delay_expiration_of_others()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const char* const     name    = "api/gossip/order/a";
+    const std::uint64_t   hash    = rapidhash(name, std::strlen(name));
+    cy_future_t* const    pattern = cy_subscribe(p.cy, cy_str("api/gossip/order/>"), 16U);
+    cy_publisher_t* const pub     = cy_advertise(p.cy, cy_str("api/gossip/orphan"));
+    TEST_ASSERT_NOT_NULL(pattern);
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t orphan = cy_topic_hash(cy_publisher_topic(pub));
+    p.now                      = 600'000'000;
+    dispatch_gossip(
+      p, cy_lane_t{ .id = 220U, .ctx = { { 0 } }, .prio = cy_prio_nominal }, nullptr, 0U, 3, hash, 0U, name, p.now);
+    p.now = 700'000'000;
+    cy_unadvertise(pub);
+    assert_topic_expires_at(p, hash, 1'200'000'000);
+    assert_topic_expires_at(p, orphan, 1'300'000'000);
+
+    cy_future_destroy(pattern);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    platform_deinit(p);
+}
+
+void test_api_late_gossip_does_not_disturb_expiration_order()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const cy_lane_t       lane    = { .id = 223U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    const char* const     name    = "api/gossip/late/a";
+    const std::uint64_t   hash    = rapidhash(name, std::strlen(name));
+    cy_future_t* const    pattern = cy_subscribe(p.cy, cy_str("api/gossip/late/>"), 16U);
+    cy_publisher_t* const pub     = cy_advertise(p.cy, cy_str("api/gossip/orphan"));
+    TEST_ASSERT_NOT_NULL(pattern);
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t orphan = cy_topic_hash(cy_publisher_topic(pub));
+    p.now                      = 100'000'000;
+    dispatch_gossip(p, lane, nullptr, 0U, 3, hash, 0U, name, p.now);
+    p.now = 200'000'000;
+    cy_unadvertise(pub);
+    p.now = 300'000'000;
+    dispatch_gossip(p, lane, nullptr, 0U, 3, hash, 0U, name, 150'000'000); // Received before the orphaning.
+    assert_topic_expires_at(p, orphan, 800'000'000);
+    assert_topic_expires_at(p, hash, 900'000'000);
+
+    cy_future_destroy(pattern);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    platform_deinit(p);
+}
+
+// Nobody needs the topic locally, so its retention must be bounded no matter how active the remote nodes are.
+// The other topic is pinned to the same subject-ID, so the messages keep arriving even without a subscriber.
+void test_api_topic_without_local_users_expires_despite_network_activity()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const cy_lane_t         lane      = { .id = 221U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    const char* const       name      = "api/gossip/unused/a";
+    constexpr std::uint32_t evictions = UINT32_MAX - 100U;
+    cy_future_t* const      other     = cy_subscribe(p.cy, cy_str("api/gossip/unused/b#100"), 16U);
+    cy_publisher_t* const   pub       = cy_advertise(p.cy, cy_str("api/gossip/unused/a#100"));
+    TEST_ASSERT_NOT_NULL(other);
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t            hash = cy_topic_hash(cy_publisher_topic(pub));
+    std::array<unsigned char, 256> wire{};
+    make_message_header(wire.data(), header_msg_be, UINT64_C(0xA5A5), hash);
+    for (std::size_t i = 0U; i < 4U; i++) {
+        wire.at(4U + i) = static_cast<unsigned char>((evictions >> (i * 8U)) & 0xFFU);
+    }
+    const cy_subject_reader_t reader = { .subject_id = 100U, .extent = 0 };
+
+    p.now = 700'000'000;
+    cy_unadvertise(pub);
+    while (p.now < 1'290'000'000) {
+        p.now += 10'000'000;
+        dispatch_gossip(p, lane, nullptr, 0U, 0, hash, evictions, name, p.now);
+        dispatch_raw(p, wire, header_bytes, lane, &reader, p.now);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    }
+    assert_topic_expires_at(p, hash, 1'300'000'000);
+
+    cy_future_destroy(other);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    platform_deinit(p);
+}
+
+void test_api_implicit_topic_expiration_is_postponed_by_network_activity_if_pattern_matched()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const cy_lane_t       lane    = { .id = 222U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    const char* const     name    = "api/gossip/matched/a";
+    cy_future_t* const    pattern = cy_subscribe(p.cy, cy_str("api/gossip/matched/>"), 16U);
+    cy_publisher_t* const pub     = cy_advertise(p.cy, cy_str(name));
+    TEST_ASSERT_NOT_NULL(pattern);
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t hash = cy_topic_hash(cy_publisher_topic(pub));
+    p.now                    = 700'000'000;
+    cy_unadvertise(pub);
+    p.now = 1'200'000'000;
+    dispatch_gossip(p, lane, nullptr, 0U, 0, hash, 0U, name, p.now);
+    p.now = 1'700'000'000;
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
     TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
-    p.now = created_at + 601'000'000;
+    std::array<unsigned char, 256> wire{};
+    make_message_header(wire.data(), header_msg_be, UINT64_C(0xA5A5), hash);
+    dispatch_raw(p, wire, header_bytes, lane, nullptr, p.now); // The messages alone are sufficient.
+    assert_topic_expires_at(p, hash, 2'300'000'000);
+
+    cy_future_destroy(pattern);
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
-    TEST_ASSERT_NULL(cy_topic_find_by_hash(p.cy, hash));
-    TEST_ASSERT_EQUAL_size_t(1U, p.capture_count);
+    platform_deinit(p);
+}
+
+// The subscriber is periodically re-created, like when scanning the network. This must not keep dead topics alive.
+void test_api_implicit_topic_expiration_is_not_postponed_by_sole_pattern_subscriber_churn()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const cy_lane_t     lane    = { .id = 224U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    const char* const   name    = "api/gossip/scan/a";
+    const std::uint64_t hash    = rapidhash(name, std::strlen(name));
+    cy_future_t*        pattern = cy_subscribe(p.cy, cy_str("api/gossip/scan/>"), 16U);
+    TEST_ASSERT_NOT_NULL(pattern);
+    p.now = 30'000'000;
+    dispatch_gossip(p, lane, nullptr, 0U, 3, hash, 0U, name, p.now);
+    for (int i = 0; i < 2; i++) {
+        cy_future_destroy(pattern);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+        TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
+        p.now += 250'000'000;
+        pattern = cy_subscribe(p.cy, cy_str("api/gossip/scan/>"), 16U);
+        TEST_ASSERT_NOT_NULL(pattern);
+    }
+    assert_topic_expires_at(p, hash, 630'000'000);
+
+    cy_future_destroy(pattern);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    platform_deinit(p);
+}
+
+void test_api_implicit_topic_expiration_is_not_postponed_by_pattern_subscriber_churn()
+{
+    test_platform_t p{};
+    platform_init(p);
+    const char* const   name    = "api/gossip/churn/a";
+    const std::uint64_t hash    = rapidhash(name, std::strlen(name));
+    cy_future_t* const  pattern = cy_subscribe(p.cy, cy_str("api/gossip/churn/>"), 16U);
+    TEST_ASSERT_NOT_NULL(pattern);
+    p.now = 30'000'000;
+    dispatch_gossip(
+      p, cy_lane_t{ .id = 219U, .ctx = { { 0 } }, .prio = cy_prio_nominal }, nullptr, 0U, 3, hash, 0U, name, p.now);
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
+
+    p.now                    = 330'000'000;
+    cy_future_t* const other = cy_subscribe(p.cy, cy_str("api/gossip/*/a"), 16U);
+    TEST_ASSERT_NOT_NULL(other);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    cy_future_destroy(other);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    assert_topic_expires_at(p, hash, 630'000'000);
+
+    cy_future_destroy(pattern);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
     platform_deinit(p);
 }
 
@@ -1294,6 +1500,14 @@ int main()
     RUN_TEST(test_api_unknown_topic_no_collision_and_collision_win_paths);
     RUN_TEST(test_api_implicit_topic_collision_win_triggers_one_broadcast);
     RUN_TEST(test_api_implicit_topic_collision_loss_triggers_one_broadcast);
+    RUN_TEST(test_api_topic_expiration_counts_from_the_loss_of_last_publisher);
+    RUN_TEST(test_api_topic_expiration_counts_from_the_loss_of_last_verbatim_subscriber);
+    RUN_TEST(test_api_orphaned_topic_does_not_delay_expiration_of_others);
+    RUN_TEST(test_api_late_gossip_does_not_disturb_expiration_order);
+    RUN_TEST(test_api_topic_without_local_users_expires_despite_network_activity);
+    RUN_TEST(test_api_implicit_topic_expiration_is_postponed_by_network_activity_if_pattern_matched);
+    RUN_TEST(test_api_implicit_topic_expiration_is_not_postponed_by_sole_pattern_subscriber_churn);
+    RUN_TEST(test_api_implicit_topic_expiration_is_not_postponed_by_pattern_subscriber_churn);
     RUN_TEST(test_api_gossip_parser_rejects_incompatibility_invalid_lage_and_short_header);
     RUN_TEST(test_api_gossip_parser_rejects_payload_truncated_and_overlong_name_length);
     RUN_TEST(test_api_gossip_parser_rejects_gossip_incompatibility_u32);
