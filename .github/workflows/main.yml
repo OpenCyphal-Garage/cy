@@ -3,22 +3,22 @@ on:
   push:
     branches:
       - main
-    paths: &paths
-      - "**"            # Include everything, then selectively ignore; last matching rule wins.
-      - "!papers/**"
-      - "!model/tlaplus/**"
-      - "!**/*.md"
-      - "!**/*.ipynb"
-      - "!**/*.png"
-      - "!**/*.pdf"
-      - "!**/.*"        # Hidden files/dirs are auxiliary entities and changes to them only should not trigger CI,
-      - "!**/.*/**"
-      - ".github/workflows/**"
-      - "**/.clang*"
+    paths-ignore: &paths-ignore
+      - "papers/**"
+      - "model/tlaplus/**"
+      - "**/*.md"
+      - "**/*.ipynb"
+      - "**/*.png"
+      - "**/*.pdf"
+      - "**/.gitignore"
+      - ".gdbinit"
+      - ".claude/**"
+      - ".idea/**"
+      - ".vscode/**"
   pull_request:
     branches:
       - main
-    paths: *paths
+    paths-ignore: *paths-ignore
 
 jobs:
   test_debug_with_static_analysis:
