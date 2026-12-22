@@ -88,6 +88,7 @@ struct test_platform_t final : api_test::test_platform_base_t
     std::size_t fail_alloc_count{ 0U };
     std::size_t fail_alloc_size{ 0U };
     std::size_t fail_after_n_allocs{ SIZE_MAX }; // Succeed for N allocations, then fail all subsequent.
+    bool        fail_once{ false };              // Modifies the above to fail only one allocation.
     std::size_t alloc_counter{ 0U };
     std::size_t async_error_count{ 0U };
     bool        fail_subject_writer_new{ false };
@@ -207,7 +208,10 @@ extern "C" void* platform_realloc(cy_platform_t* const platform, void* const ptr
             self->fail_alloc_count--;
             return nullptr;
         }
+    }
+    if (size > 0U) { // Reallocations may also fail.
         if (self->alloc_counter >= self->fail_after_n_allocs) {
+            self->fail_after_n_allocs = self->fail_once ? SIZE_MAX : self->fail_after_n_allocs;
             return nullptr;
         }
         self->alloc_counter++;
@@ -1391,6 +1395,136 @@ void test_api_core_subscribe_pattern_oom_sweep()
     }
 }
 
+/// Dispatches the gossip while failing allocations starting from the n-th one, collecting the diagnostic events.
+diag_collector_t dispatch_gossip_with_oom(test_platform_t&  platform,
+                                          const cy_str_t    name,
+                                          const std::int8_t lage,
+                                          const std::size_t n,
+                                          const bool        fail_once)
+{
+    diag_collector_t collector{};
+    cy_diag_t listener{ .next = nullptr, .user_context = CY_USER_CONTEXT_EMPTY, .vtable = &diag_listener_one_vtable };
+    listener.user_context.ptr[0] = &collector;
+    listener.user_context.ptr[1] = &collector.listener_one_calls;
+    cy_diag_add(platform.cy, &listener);
+    platform.alloc_counter       = 0U;
+    platform.fail_after_n_allocs = n;
+    platform.fail_once           = fail_once;
+    dispatch_gossip_unicast(&platform, rapidhash(name.str, name.len), 0U, lage, name, UINT64_C(0xF300), platform.now);
+    platform.fail_after_n_allocs = SIZE_MAX;
+    cy_diag_remove(platform.cy, &listener);
+    return collector;
+}
+
+std::size_t count_diag_events(const diag_collector_t& collector, const diag_event_kind_t kind, const cy_str_t name)
+{
+    const std::uint64_t hash = rapidhash(name.str, name.len);
+    return static_cast<std::size_t>(
+      std::count_if(collector.events.begin(),
+                    collector.events.begin() + static_cast<std::ptrdiff_t>(collector.count),
+                    [&](const diag_event_t& ev) { return (ev.kind == kind) && (ev.hash == hash); }));
+}
+
+/// Fail every allocation in turn while learning a topic from a gossip. The topic loses its subject-ID to the older one,
+/// so it takes the next one, displacing the bystander. If the topic cannot be created, others must not be affected.
+/// The next gossip must recover from any failure.
+void run_gossip_oom_sweep_with_bystander(const bool fail_once)
+{
+    const cy_str_t      learned   = cy_str("core/oom/learned/b");
+    const cy_str_t      older     = cy_str("core/oom/local/36488"); // Same subject-ID as learned at 0 evictions.
+    const cy_str_t      bystander = cy_str("core/oom/local/6386");  // Same subject-ID as learned at 1 eviction.
+    const std::uint64_t hash      = rapidhash(learned.str, learned.len);
+    TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit,
+                             rapidhash(older.str, older.len) % CY_SUBJECT_ID_MODULUS_16bit);
+    TEST_ASSERT_EQUAL_UINT64((hash + 1U) % CY_SUBJECT_ID_MODULUS_16bit,
+                             rapidhash(bystander.str, bystander.len) % CY_SUBJECT_ID_MODULUS_16bit);
+
+    const auto subject_id =
+      static_cast<std::uint32_t>(CY_SUBJECT_ID_PINNED_MAX + 1U + ((hash + 1U) % CY_SUBJECT_ID_MODULUS_16bit));
+    bool finished = false;
+    for (std::size_t n = 0U; !finished; n++) {
+        TEST_ASSERT_TRUE(n < 100U);
+        test_platform_t platform{};
+        platform_init(&platform);
+        const std::array<cy_publisher_t*, 2> pubs{ cy_advertise(platform.cy, older),
+                                                   cy_advertise(platform.cy, bystander) };
+        const std::array<cy_future_t*, 3>    subs{ cy_subscribe(platform.cy, cy_str("core/oom/learned/*"), 16U),
+                                                cy_subscribe(platform.cy, cy_str("core/oom/*/b"), 16U),
+                                                cy_subscribe(platform.cy, cy_str("core/*/learned/b"), 16U) };
+        TEST_ASSERT_TRUE(std::ranges::all_of(pubs, [](const cy_publisher_t* const x) { return x != nullptr; }));
+        TEST_ASSERT_TRUE(std::ranges::all_of(subs, [](const cy_future_t* const x) { return x != nullptr; }));
+        (void)dispatch_gossip_with_oom(platform, older, 10, SIZE_MAX, false); // Raise the age.
+        const std::set<std::uint32_t> readers_before = platform.active_reader_subjects;
+
+        const diag_collector_t diag    = dispatch_gossip_with_oom(platform, learned, 5, n, fail_once);
+        const bool             success = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
+        finished                       = platform.async_error_count == 0U; // The reader may fail after the creation.
+        TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::created, learned));
+        TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::reallocated, learned));
+        TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::reallocated, bystander));
+        TEST_ASSERT_EQUAL_size_t(0U, count_diag_events(diag, diag_event_kind_t::reallocated, older));
+        TEST_ASSERT_EQUAL_size_t(0U, count_diag_events(diag, diag_event_kind_t::destroyed, learned));
+        if (!success) {
+            TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+            TEST_ASSERT_TRUE(readers_before == platform.active_reader_subjects);
+        }
+        TEST_ASSERT_TRUE(success || !finished);
+        // If the topic was created, the remote yields to its new allocation.
+        dispatch_gossip_unicast(&platform, hash, success ? 1U : 0U, 5, learned, UINT64_C(0xF300), platform.now);
+        TEST_ASSERT_TRUE(platform.active_reader_subjects.contains(subject_id));
+        const cy_topic_t* const topic = cy_topic_find_by_hash(platform.cy, hash);
+        TEST_ASSERT_NOT_NULL(topic);
+        dispatch_best_effort_unicast(&platform, topic, UINT64_C(0xA5A5), { 1U, 2U, 3U }, platform.now);
+        TEST_ASSERT_TRUE(std::ranges::all_of(
+          subs, [](const cy_future_t* const x) { return cy_arrival_borrow(x).message.content != nullptr; }));
+
+        std::ranges::for_each(subs, cy_future_destroy);
+        std::ranges::for_each(pubs, cy_unadvertise);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+void test_api_core_gossip_oom_persistent_does_not_move_bystanders() { run_gossip_oom_sweep_with_bystander(false); }
+void test_api_core_gossip_oom_transient_does_not_move_bystanders() { run_gossip_oom_sweep_with_bystander(true); }
+
+/// The local topic must yield its subject-ID to the older remote one regardless of whether the latter could be learned.
+void test_api_core_gossip_oom_sweep_resolves_collision()
+{
+    const cy_str_t      learned = cy_str("core/oom/learned/b");
+    const cy_str_t      younger = cy_str("core/oom/local/36488"); // Same subject-ID as learned at 0 evictions.
+    const std::uint64_t hash    = rapidhash(learned.str, learned.len);
+    TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit,
+                             rapidhash(younger.str, younger.len) % CY_SUBJECT_ID_MODULUS_16bit);
+    const auto subject_id =
+      static_cast<std::uint32_t>(CY_SUBJECT_ID_PINNED_MAX + 1U + ((hash + 1U) % CY_SUBJECT_ID_MODULUS_16bit));
+
+    bool success = false;
+    for (std::size_t n = 0U; !success; n++) {
+        TEST_ASSERT_TRUE(n < 100U);
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_publisher_t* const pub = cy_advertise(platform.cy, younger);
+        cy_future_t* const    sub = cy_subscribe(platform.cy, cy_str("core/oom/learned/*"), 16U);
+        TEST_ASSERT_NOT_NULL(pub);
+        TEST_ASSERT_NOT_NULL(sub);
+
+        const diag_collector_t diag = dispatch_gossip_with_oom(platform, learned, 5, n, false);
+        success                     = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
+        TEST_ASSERT_EQUAL_size_t(1U, count_diag_events(diag, diag_event_kind_t::reallocated, younger));
+        for (const diag_event_t& ev : diag.events) {
+            if ((ev.kind == diag_event_kind_t::reallocated) && (ev.hash == rapidhash(younger.str, younger.len))) {
+                TEST_ASSERT_EQUAL_UINT32(1U, ev.evictions);
+                TEST_ASSERT_EQUAL_UINT32(subject_id, ev.subject_id);
+            }
+        }
+
+        cy_future_destroy(sub);
+        cy_unadvertise(pub);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+
 /// When a second subscriber is added to the same topic with a larger extent, the subject reader extent is grown.
 /// This covers line 3586 (reader_grow_extent called with larger extent).
 void test_api_core_subscribe_larger_extent_grows_reader()
@@ -1425,12 +1559,11 @@ void test_api_core_subscribe_larger_extent_grows_reader()
     platform_deinit(&platform);
 }
 
-/// Topic creation OOM around the wkv_route pattern coupling performed by topic_ensure after topic_new succeeds:
-/// a failed advertise leaves no topic behind; a coupling OOM keeps the topic alive and reports an async error.
+/// Topic creation OOM with a pre-existing pattern subscriber: a failed advertise leaves no topic behind;
+/// a successful one guarantees that the pattern subscriber is coupled.
 void test_api_core_subscribe_then_advertise_oom_sweep()
 {
-    bool saw_coupling_oom = false;
-    bool saw_clean_run    = false;
+    bool saw_clean_run = false;
     for (std::size_t n = 0U; (n < 100U) && !saw_clean_run; n++) {
         test_platform_t platform{};
         platform_init(&platform);
@@ -1438,8 +1571,6 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
         cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("oom/*/coupling"), 128U);
         TEST_ASSERT_NOT_NULL(sub);
 
-        // Now advertise on a topic that matches the pattern. This triggers topic_ensure -> topic_new
-        // and the subsequent wkv_route to couple the new topic with existing pattern subscribers.
         platform.alloc_counter       = 0U;
         platform.fail_after_n_allocs = n;
         cy_publisher_t* const pub    = cy_advertise(platform.cy, cy_str("oom/test/coupling"));
@@ -1447,15 +1578,11 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
 
         cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("oom/test/coupling"));
         if (pub != nullptr) {
-            TEST_ASSERT_NOT_NULL(topic); // Coupling OOM must not destroy a locally requested topic.
+            TEST_ASSERT_NOT_NULL(topic);
             const cy_substitution_set_t subs = cy_subscriber_substitutions(sub, topic);
-            if (subs.substitutions == nullptr) { // Not coupled: only permitted with an async error report.
-                TEST_ASSERT_TRUE(platform.async_error_count > 0U);
-                saw_coupling_oom = true;
-            } else {
-                TEST_ASSERT_EQUAL_size_t(1U, subs.count);
-                saw_clean_run = platform.async_error_count == 0U;
-            }
+            TEST_ASSERT_NOT_NULL(subs.substitutions);
+            TEST_ASSERT_EQUAL_size_t(1U, subs.count);
+            saw_clean_run = platform.async_error_count == 0U; // The reader may fail after the creation.
             cy_unadvertise(pub);
         } else {
             TEST_ASSERT_NULL(topic); // Clean rollback.
@@ -1464,7 +1591,6 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
         TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
         platform_deinit(&platform);
     }
-    TEST_ASSERT_TRUE(saw_coupling_oom);
     TEST_ASSERT_TRUE(saw_clean_run);
 }
 
@@ -1528,11 +1654,11 @@ void test_api_core_dedup_oom_on_reliable_message()
 }
 
 /// Gossip-triggered topic coupling OOM: a pattern subscriber exists, a gossip creates a new implicit topic
-/// matching the pattern, but the coupling allocation fails. Covers lines 1754-1756 (topic_subscribe_if_matching).
+/// matching the pattern, but one of the allocations fails, including the coupling.
 void test_api_core_gossip_coupling_oom_sweep()
 {
-    // We use a sweep to find the allocation threshold where topic_new succeeds but topic_couple fails.
-    for (std::size_t n = 0U; n < 100U; n++) {
+    for (std::size_t n = 0U;; n++) {
+        TEST_ASSERT_TRUE(n < 100U);
         test_platform_t platform{};
         platform_init(&platform);
         cy_test_message_reset_counters();
@@ -1769,6 +1895,9 @@ int main()
     RUN_TEST(test_api_core_advertise_oom_sweep);
     RUN_TEST(test_api_core_subscribe_oom_sweep);
     RUN_TEST(test_api_core_subscribe_pattern_oom_sweep);
+    RUN_TEST(test_api_core_gossip_oom_persistent_does_not_move_bystanders);
+    RUN_TEST(test_api_core_gossip_oom_transient_does_not_move_bystanders);
+    RUN_TEST(test_api_core_gossip_oom_sweep_resolves_collision);
     RUN_TEST(test_api_core_subscribe_larger_extent_grows_reader);
     RUN_TEST(test_api_core_subscribe_then_advertise_oom_sweep);
     RUN_TEST(test_api_core_dedup_oom_on_reliable_message);

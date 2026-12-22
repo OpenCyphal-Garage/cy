@@ -23,8 +23,8 @@ static void test_reliable_delivered_after_slot_oom(void)
     TEST_ASSERT_EQUAL_UINT64(1000U, fix.acks[0].tag);
 
     // tag 1002: slot interning OOMs -> not accepted, not acked, and the tag must not be recorded in dedup.
-    fix.fail_after      = 0U;
-    fix.new_alloc_count = 0U;
+    fix.fail_after  = 0U;
+    fix.alloc_count = 0U;
     inject_message(&fix, topic, true, 1002U, 20U);
     TEST_ASSERT_EQUAL_size_t(1U, fix.ack_count);
     TEST_ASSERT_FALSE(dedup_check(find_dedup(topic, UINT64_C(0xBEEF)), 1002U));
@@ -60,7 +60,7 @@ static void test_reliable_state_oom_then_delivered(void)
     // Alloc order on first contact is dedup_t, reordering_t, slot; fail_after=1 fails the reordering_t alloc only.
     const uint64_t remote = UINT64_C(0xBEEF);
     fix.fail_after        = 1U;
-    fix.new_alloc_count   = 0U;
+    fix.alloc_count       = 0U;
     inject_message_from(&fix, topic, remote, true, 1000U, 10U);
     fix.fail_after = SIZE_MAX;
 
@@ -277,7 +277,7 @@ static void test_reliable_uncommitted_dedup_entry_reaped(void)
     // Reordering-state OOM: the dedup entry is created (and touched) but the tag is not committed, and no state.
     const uint64_t remote = UINT64_C(0xBEEF);
     fix.fail_after        = 1U;
-    fix.new_alloc_count   = 0U;
+    fix.alloc_count       = 0U;
     inject_message_from(&fix, topic, remote, true, 1000U, 10U);
     fix.fail_after = SIZE_MAX;
     TEST_ASSERT_NOT_NULL(find_dedup(topic, remote));

@@ -1,6 +1,6 @@
 // Regression tests for H2: topics created locally (cy_advertise / verbatim cy_subscribe) after a matching pattern
 // subscription must couple to the pre-existing pattern roots, exactly like topics learned from gossip do.
-// Also verifies the keep-topic-on-coupling-OOM policy specific to the local creation path.
+// Also verifies that the local topic creation fails if the coupling runs out of memory.
 
 #include <cy.c> // NOLINT(bugprone-suspicious-include)
 #include "intrusive_message_fixture.h"
@@ -192,16 +192,15 @@ static void test_pinned_local_advertise_couples(void)
     fixture_teardown(&fix);
 }
 
-// Sweep every allocation failure point across cy_advertise with a pre-existing pattern subscription:
-// - advertise either fails cleanly (no topic left behind) or succeeds with the topic alive;
-// - a coupling OOM keeps the topic and reports an async error instead of destroying it;
-// - re-subscribing the pattern repairs the missing coupling (the only self-heal path);
-// - no leaks in any iteration.
-static void test_coupling_oom_keeps_topic(void)
+// Sweep every allocation failure point across the local topic creation with two pre-existing pattern subscriptions:
+// - the operation either fails or succeeds with the topic coupled to all patterns;
+// - a failure leaves no topic behind, unless it is the verbatim subscriber itself that could not be coupled;
+// - a failure is recoverable by retrying.
+static void run_coupling_oom_sweep(const bool subscribe)
 {
-    bool saw_coupling_oom = false;
-    bool saw_clean_run    = false;
-    for (size_t n = 0U; (n < 64U) && !saw_clean_run; n++) {
+    bool saw_clean_run = false;
+    for (size_t n = 0U; !saw_clean_run; n++) {
+        TEST_ASSERT_TRUE(n < 64U);
         msg_fixture_t fix;
         fixture_init(&fix);
         async_error_sink_t sink = { 0U };
@@ -209,41 +208,43 @@ static void test_coupling_oom_keeps_topic(void)
         diag.user_context.ptr[0] = &sink;
         cy_diag_add(fix.cy, &diag);
 
-        cy_future_t* const pat = cy_subscribe(fix.cy, cy_str("oom/*"), 64U);
-        TEST_ASSERT_NOT_NULL(pat);
+        cy_future_t* const pat_one = cy_subscribe(fix.cy, cy_str("oom/*"), 64U);
+        cy_future_t* const pat_any = cy_subscribe(fix.cy, cy_str("oom/>"), 64U);
+        TEST_ASSERT_NOT_NULL(pat_one);
+        TEST_ASSERT_NOT_NULL(pat_any);
 
-        fix.new_alloc_count       = 0U;
-        fix.fail_after            = n;
-        cy_publisher_t* const pub = cy_advertise(fix.cy, cy_str("oom/t"));
-        fix.fail_after            = SIZE_MAX;
-
-        cy_topic_t* const topic = cy_topic_find_by_name(fix.cy, cy_str("oom/t"));
-        if (pub == NULL) {
-            TEST_ASSERT_NULL(topic); // Clean rollback: a failed advertise leaves no topic behind.
-        } else {
-            TEST_ASSERT_NOT_NULL(topic); // Coupling/reader OOM must NOT destroy a locally requested topic.
-            if (count_couplings(topic) == 0U) {
-                TEST_ASSERT_TRUE(sink.count > 0U);
-                saw_coupling_oom = true;
-                // Re-subscribing the same pattern couples the topic that was orphaned by the OOM.
-                cy_future_t* const pat2 = cy_subscribe(fix.cy, cy_str("oom/*"), 64U);
-                TEST_ASSERT_NOT_NULL(pat2);
-                TEST_ASSERT_EQUAL_size_t(1U, count_couplings(topic));
-                inject_message(&fix, topic, false, 100U, 77U);
-                TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(pat2));
-                cy_future_destroy(pat2);
+        cy_publisher_t* pub = NULL;
+        cy_future_t*    sub = NULL;
+        fix.alloc_count     = 0U;
+        fix.fail_after      = n;
+        for (size_t attempt = 0U; (pub == NULL) && (sub == NULL); attempt++) {
+            TEST_ASSERT_TRUE(attempt < 2U);
+            const cy_topic_t* const leftover = cy_topic_iter_first(fix.cy);
+            TEST_ASSERT_TRUE((leftover == NULL) || (subscribe && (count_couplings(leftover) == 2U)));
+            if (subscribe) {
+                sub = cy_subscribe(fix.cy, cy_str("oom/t"), 64U);
             } else {
-                TEST_ASSERT_EQUAL_size_t(1U, count_couplings(topic));
-                saw_clean_run = sink.count == 0U;
+                pub = cy_advertise(fix.cy, cy_str("oom/t"));
             }
-            cy_unadvertise(pub);
+            saw_clean_run  = (attempt == 0U) && ((pub != NULL) || (sub != NULL)) && (sink.count == 0U);
+            fix.fail_after = SIZE_MAX;
         }
-        cy_future_destroy(pat);
+        cy_topic_t* const topic = cy_topic_find_by_name(fix.cy, cy_str("oom/t"));
+        TEST_ASSERT_NOT_NULL(topic);
+        TEST_ASSERT_EQUAL_size_t(subscribe ? 3U : 2U, count_couplings(topic));
+        inject_message(&fix, topic, false, 100U, 77U);
+        TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(pat_one));
+        TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(pat_any));
+
+        cy_unadvertise(pub);
+        cy_future_destroy(sub);
+        cy_future_destroy(pat_one);
+        cy_future_destroy(pat_any);
         fixture_teardown(&fix);
     }
-    TEST_ASSERT_TRUE(saw_coupling_oom);
-    TEST_ASSERT_TRUE(saw_clean_run);
 }
+static void test_coupling_oom_fails_advertise(void) { run_coupling_oom_sweep(false); }
+static void test_coupling_oom_fails_subscribe(void) { run_coupling_oom_sweep(true); }
 
 // Lifecycle: destroying the pattern subscriber decouples and releases the reader while the publisher lives on;
 // once the publisher is also gone, the pattern-only topic demotes to implicit and is retired on timeout.
@@ -285,55 +286,6 @@ static void test_lifecycle_decouple_and_retire(void)
     fixture_teardown(&fix);
 }
 
-// With two matching patterns, a coupling OOM can leave a partial subset coupled (one root hears the topic, the other
-// does not). The topic survives with an async error, and re-subscribing both patterns repairs the missing coupling.
-static void test_partial_coupling_oom_reports_and_repairs(void)
-{
-    bool saw_partial = false;
-    for (size_t n = 0U; (n < 64U) && !saw_partial; n++) {
-        msg_fixture_t fix;
-        fixture_init(&fix);
-        async_error_sink_t sink = { 0U };
-        cy_diag_t diag = { .next = NULL, .user_context = CY_USER_CONTEXT_EMPTY, .vtable = &async_error_counter_vtable };
-        diag.user_context.ptr[0] = &sink;
-        cy_diag_add(fix.cy, &diag);
-
-        cy_future_t* const pat_one = cy_subscribe(fix.cy, cy_str("mp/*"), 64U);
-        cy_future_t* const pat_any = cy_subscribe(fix.cy, cy_str("mp/>"), 64U);
-        TEST_ASSERT_NOT_NULL(pat_one);
-        TEST_ASSERT_NOT_NULL(pat_any);
-
-        fix.new_alloc_count       = 0U;
-        fix.fail_after            = n;
-        cy_publisher_t* const pub = cy_advertise(fix.cy, cy_str("mp/t"));
-        fix.fail_after            = SIZE_MAX;
-
-        cy_topic_t* const topic = cy_topic_find_by_name(fix.cy, cy_str("mp/t"));
-        if ((pub != NULL) && (topic != NULL) && (count_couplings(topic) == 1U)) {
-            saw_partial = true;
-            TEST_ASSERT_TRUE(sink.count > 0U);
-            // Re-subscribing both patterns couples the missing root (idempotent for the one already coupled).
-            cy_future_t* const rep_one = cy_subscribe(fix.cy, cy_str("mp/*"), 64U);
-            cy_future_t* const rep_any = cy_subscribe(fix.cy, cy_str("mp/>"), 64U);
-            TEST_ASSERT_NOT_NULL(rep_one);
-            TEST_ASSERT_NOT_NULL(rep_any);
-            TEST_ASSERT_EQUAL_size_t(2U, count_couplings(topic));
-            inject_message(&fix, topic, false, 100U, 88U);
-            TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(pat_one));
-            TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(pat_any));
-            cy_future_destroy(rep_one);
-            cy_future_destroy(rep_any);
-        }
-        if (pub != NULL) {
-            cy_unadvertise(pub);
-        }
-        cy_future_destroy(pat_one);
-        cy_future_destroy(pat_any);
-        fixture_teardown(&fix);
-    }
-    TEST_ASSERT_TRUE(saw_partial);
-}
-
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -345,8 +297,8 @@ int main(void)
     RUN_TEST(test_pattern_then_verbatim_subscribe_couples);
     RUN_TEST(test_substitutions_on_local_topic);
     RUN_TEST(test_pinned_local_advertise_couples);
-    RUN_TEST(test_coupling_oom_keeps_topic);
-    RUN_TEST(test_partial_coupling_oom_reports_and_repairs);
+    RUN_TEST(test_coupling_oom_fails_advertise);
+    RUN_TEST(test_coupling_oom_fails_subscribe);
     RUN_TEST(test_lifecycle_decouple_and_retire);
     return UNITY_END();
 }
