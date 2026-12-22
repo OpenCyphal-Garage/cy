@@ -2084,6 +2084,7 @@ typedef struct
 static void* wkv_cb_topic_scout_response(const wkv_event_t evt)
 {
     cy_topic_t* const topic = (cy_topic_t*)evt.node->value;
+    // A destroyed verbatim subscriber is reaped after the next platform spin; a stray reply until then is harmless.
     if (!is_implicit(topic)) {
         cy_t* const                     cy  = topic->cy;
         const scout_response_context_t* ctx = (const scout_response_context_t*)evt.context;
