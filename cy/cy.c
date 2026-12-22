@@ -72,8 +72,9 @@ struct cy_tree_t
 
 #define GOSSIP_PERIOD_DITHER_RATIO 8
 
-// A topic created based on a pattern subscription will be deleted after it's been idle for this long.
-// Here, "idle" means no messages received from this topic and no gossips seen on the network.
+// A topic will be deleted after it's been idle for this long.
+// Here, "idle" means no local publishers or verbatim subscribers, and, if there are pattern subscribers,
+// also no messages received from this topic and no gossips seen on the network.
 #define IMPLICIT_TOPIC_DEFAULT_TIMEOUT_us (600 * MEGA)
 
 // Used to derive the actual ack timeout; see the publisher.
@@ -93,6 +94,7 @@ struct cy_tree_t
 // Small values introduce the risk of the server reading a NACK for a retried reliable response where the original
 // response was an ACK; some applications, in particular those that don't use streaming, are tolerant to this which
 // enables memory savings.
+// Values above the implicit topic timeout may not be honored because the state is destroyed along with its topic.
 #ifndef CY_CONFIG_REQUEST_ACK_RETENTION_us
 #define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME
 #endif
@@ -971,7 +973,7 @@ struct cy_topic_t
     wkv_node_t* index_name;
 
     // All lists that this topic is a member of. Lists are used for ordering with fast constant-time insertion/removal.
-    cy_list_member_t list_implicit; // Last animated topic is at the end of the list.
+    cy_list_member_t list_implicit; // Last animated topic is at the head of the list.
 
     olga_event_t gossip_event;
     uint64_t     gossip_counter; // Reset on init and when CRDT needs repair.
@@ -997,7 +999,7 @@ struct cy_topic_t
 
     // Event timestamps used for state management.
     cy_us_t ts_origin;   // An approximation of when the topic was first seen on the network.
-    cy_us_t ts_animated; // Last time the topic saw activity that prevents it from being retired.
+    cy_us_t ts_animated; // Last time the topic saw activity that prevents it from being retired. Implicit only.
 
     // Subscriber association set.
     // The set of remote-IDs that confirm reception of reliable multicast publications on this topic.
@@ -1280,13 +1282,21 @@ static void unschedule_gossip(cy_topic_t* const topic);
 static void schedule_gossip_periodic(cy_topic_t* const topic, const cy_us_t now, const bool suppressed);
 static void schedule_gossip_urgent(cy_topic_t* const topic, const cy_us_t now);
 
+// Move the topic to the head of the list of implicit topics; the oldest one will be eventually pushed to the tail.
+// The list must be ordered by ts_animated, so message timestamps are not used because they may be out of order.
+static void implicit_enlist(cy_topic_t* const topic)
+{
+    topic->ts_animated = cy_now(topic->cy);
+    enlist_head(&topic->cy->list_implicit, &topic->list_implicit);
+}
+
 // Automatically adds/removes it into the implicit list as needed, and manages gossiping commencement.
 static void topic_sync_implicit(cy_topic_t* const topic)
 {
     const bool implicit = topic_validate_is_implicit(topic);
     if (implicit != is_implicit(topic)) { // do not enlist if already there to avoid moving it
         if (implicit) {
-            enlist_head(&topic->cy->list_implicit, &topic->list_implicit);
+            implicit_enlist(topic);
             unschedule_gossip(topic);
             CY_TRACE(topic->cy, "🧛 %s demoted to implicit", topic_repr(topic).str);
         } else {
@@ -1298,13 +1308,11 @@ static void topic_sync_implicit(cy_topic_t* const topic)
     CY_ASSERT(implicit == is_implicit(topic));
 }
 
-// Move the topic to the head of the doubly-linked list of implicit topics.
-// The oldest implicit topic will be eventually pushed to the tail of the list.
-static void implicit_animate(cy_topic_t* const topic, const cy_us_t now)
+// Without local subscribers the network activity is ignored, otherwise the remotes could keep unused topics forever.
+static void implicit_animate(cy_topic_t* const topic)
 {
-    topic->ts_animated = now;
-    if (is_implicit(topic)) {
-        enlist_head(&topic->cy->list_implicit, &topic->list_implicit); // move to the head of the list
+    if (is_implicit(topic) && (topic->couplings != NULL)) {
+        implicit_enlist(topic);
     }
 }
 
@@ -1593,10 +1601,9 @@ static cy_err_t topic_new(cy_t* const        cy,
     topic->evictions = evictions;
     topic->hash      = hash;
 
-    const cy_us_t now  = cy_now(cy);
-    topic->ts_origin   = now - lage_to_us(lage);
-    topic->ts_animated = now;
-    topic->couplings   = NULL;
+    const cy_us_t now = cy_now(cy);
+    topic->ts_origin  = now - lage_to_us(lage);
+    topic->couplings  = NULL;
 
     topic->assoc_slack_limit  = 2;
     topic->assoc_count        = 0;
@@ -1655,7 +1662,7 @@ static cy_err_t topic_new(cy_t* const        cy,
     }
 
     // Initially, all topics are considered implicit until proven otherwise. See topic_sync_implicit().
-    enlist_head(&cy->list_implicit, &topic->list_implicit);
+    implicit_enlist(topic);
 
     // Allocate a subject-ID for the topic. For pinned topics, topic_allocate handles the early return
     // (no subject-ID index insertion since multiple pinned topics may share a subject-ID).
@@ -1961,7 +1968,7 @@ static void on_gossip_known_topic(cy_t* const          cy,
                                   const int8_t         lage,
                                   const gossip_scope_t scope)
 {
-    implicit_animate(mine, ts);
+    implicit_animate(mine);
     const int_fast8_t mine_lage = topic_lage(mine, ts);
     if (mine->evictions != evictions) {
         const bool win = (mine_lage > lage) || ((mine_lage == lage) && (mine->evictions > evictions));
@@ -3593,7 +3600,7 @@ static bool on_message(cy_t* const           cy,
                        const bool            reliable,
                        const cy_lane_t       lane)
 {
-    implicit_animate(topic, message.timestamp);
+    implicit_animate(topic);
 
     // Reliable transfers may be duplicated in case of ACK loss.
     // Non-reliable transfers are deduplicated by the transport, which makes them much more efficient.
