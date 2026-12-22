@@ -4471,7 +4471,6 @@ static cy_err_t remap_parse(cy_t* const cy, cy_str_t remap)
 
 cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t remap)
 {
-    // Home is required. Namespace may be empty.
     if ((platform == NULL) || (platform->vtable == NULL) || (platform->cy != NULL) ||
         !is_valid_subject_id_modulus(platform->subject_id_modulus) || (home.len == 0) || (home.str == NULL) ||
         !str_valid(remap)) {

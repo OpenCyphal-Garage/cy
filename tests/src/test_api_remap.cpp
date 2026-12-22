@@ -16,8 +16,6 @@ struct test_platform_t final : api_test::test_platform_base_t
 {
     std::size_t fail_after{ SIZE_MAX };
     std::size_t alloc_count{ 0U };
-    std::size_t nonzero_request_count{ 0U };
-    bool        reject_nonzero_requests{ false };
 };
 
 test_platform_t* platform_from(cy_platform_t* const platform)
@@ -99,15 +97,8 @@ extern "C" cy_us_t platform_now(cy_platform_t* const platform) { return platform
 extern "C" void* platform_realloc(cy_platform_t* const platform, void* const ptr, const std::size_t size)
 {
     test_platform_t* const self = platform_from(platform);
-    if (size > 0U) {
-        self->nonzero_request_count++;
-        if (self->reject_nonzero_requests) {
-            return nullptr;
-        }
-        if (self->alloc_count >= self->fail_after) {
-            return nullptr;
-        }
-        self->alloc_count++;
+    if ((size > 0U) && (self->alloc_count++ >= self->fail_after)) {
+        return nullptr;
     }
     return api_test::core_heap_realloc<test_platform_t>(platform, ptr, size);
 }
@@ -225,6 +216,21 @@ void test_remap_empty_entries()
     assert_remap_string(cy_str("=ns a=b =/"), "", "b");
     assert_remap_string(cy_str("= a=b =ns"), "ns", "ns/b");
     assert_remap_string(cy_str("=ns a=b a="), "ns", "ns/b"); // Empty remap target is not valid.
+}
+
+void test_remap_splits_at_the_first_equal_sign() { assert_remap_string(cy_str("a=b=c"), "", "b=c"); }
+
+void test_remap_namespace_length_limit()
+{
+    const std::string longest(CY_TOPIC_NAME_MAX, 'n');
+    test_platform_t   p{};
+    platform_init(&p, cy_str(("=" + longest).c_str()));
+    assert_namespace(cy_namespace(p.cy), longest.c_str());
+    platform_deinit(&p);
+
+    platform_prepare(&p);
+    TEST_ASSERT_NULL(cy_new(&p.platform, cy_str("test"), cy_str(("=n" + longest).c_str())));
+    platform_deinit(&p);
 }
 
 void test_remap_namespace_position_is_arbitrary()
@@ -561,11 +567,11 @@ void test_unremap_succeeds_when_all_nonzero_allocations_fail()
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_remap(p.cy, cy_str("alpha/one"), cy_str("first")));
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_remap(p.cy, cy_str("alpha/two"), cy_str("second")));
 
-    p.nonzero_request_count   = 0U;
-    p.reject_nonzero_requests = true;
+    p.alloc_count = 0U;
+    p.fail_after  = 0U;
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_unremap(p.cy, cy_str("alpha/one")));
-    TEST_ASSERT_GREATER_THAN_size_t(0U, p.nonzero_request_count);
-    p.reject_nonzero_requests = false;
+    TEST_ASSERT_GREATER_THAN_size_t(0U, p.alloc_count);
+    p.fail_after = SIZE_MAX;
 
     std::array<char, CY_TOPIC_NAME_MAX + 1U> buf{};
     assert_resolved(cy_resolve(p.cy, cy_str("alpha/one"), buf.size(), buf.data()), "alpha/one");
@@ -758,6 +764,8 @@ int main()
     RUN_TEST(test_remap_namespace_with_multiple_equal_signs);
     RUN_TEST(test_remap_last_entry_takes_precedence);
     RUN_TEST(test_remap_empty_entries);
+    RUN_TEST(test_remap_splits_at_the_first_equal_sign);
+    RUN_TEST(test_remap_namespace_length_limit);
     RUN_TEST(test_remap_namespace_position_is_arbitrary);
     RUN_TEST(test_remap_insert_and_resolve_exact);
     RUN_TEST(test_remap_no_prefix_match);
