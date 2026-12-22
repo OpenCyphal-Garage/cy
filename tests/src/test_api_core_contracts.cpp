@@ -88,6 +88,7 @@ struct test_platform_t final : api_test::test_platform_base_t
     std::size_t fail_alloc_count{ 0U };
     std::size_t fail_alloc_size{ 0U };
     std::size_t fail_after_n_allocs{ SIZE_MAX }; // Succeed for N allocations, then fail all subsequent.
+    bool        fail_once{ false };              // Modifies the above to fail only one allocation.
     std::size_t alloc_counter{ 0U };
     std::size_t async_error_count{ 0U };
     bool        fail_subject_writer_new{ false };
@@ -208,6 +209,7 @@ extern "C" void* platform_realloc(cy_platform_t* const platform, void* const ptr
             return nullptr;
         }
         if (self->alloc_counter >= self->fail_after_n_allocs) {
+            self->fail_after_n_allocs = self->fail_once ? SIZE_MAX : self->fail_after_n_allocs;
             return nullptr;
         }
         self->alloc_counter++;
@@ -1391,6 +1393,121 @@ void test_api_core_subscribe_pattern_oom_sweep()
     }
 }
 
+/// Dispatches the gossip while failing allocations starting from the n-th one, collecting the diagnostic events.
+diag_collector_t dispatch_gossip_with_oom(test_platform_t&  platform,
+                                          const cy_str_t    name,
+                                          const std::int8_t lage,
+                                          const std::size_t n,
+                                          const bool        fail_once)
+{
+    diag_collector_t collector{};
+    cy_diag_t listener{ .next = nullptr, .user_context = CY_USER_CONTEXT_EMPTY, .vtable = &diag_listener_one_vtable };
+    listener.user_context.ptr[0] = &collector;
+    listener.user_context.ptr[1] = &collector.listener_one_calls;
+    cy_diag_add(platform.cy, &listener);
+    platform.alloc_counter       = 0U;
+    platform.fail_after_n_allocs = n;
+    platform.fail_once           = fail_once;
+    dispatch_gossip_unicast(&platform, rapidhash(name.str, name.len), 0U, lage, name, UINT64_C(0xF300), platform.now);
+    platform.fail_after_n_allocs = SIZE_MAX;
+    cy_diag_remove(platform.cy, &listener);
+    return collector;
+}
+
+std::size_t count_diag_events(const diag_collector_t& collector, const diag_event_kind_t kind, const cy_str_t name)
+{
+    const std::uint64_t hash = rapidhash(name.str, name.len);
+    return static_cast<std::size_t>(
+      std::count_if(collector.events.begin(),
+                    collector.events.begin() + static_cast<std::ptrdiff_t>(collector.count),
+                    [&](const diag_event_t& ev) { return (ev.kind == kind) && (ev.hash == hash); }));
+}
+
+/// Fail every allocation in turn while learning a topic from a gossip. The topic loses its subject-ID to the older one,
+/// so it takes the next one, displacing the bystander. If the topic cannot be created, others must not be affected.
+void run_gossip_oom_sweep_with_bystander(const bool fail_once)
+{
+    const cy_str_t      learned   = cy_str("core/oom/learned/b");
+    const cy_str_t      older     = cy_str("core/oom/local/36488"); // Same subject-ID as learned at 0 evictions.
+    const cy_str_t      bystander = cy_str("core/oom/local/6386");  // Same subject-ID as learned at 1 eviction.
+    const std::uint64_t hash      = rapidhash(learned.str, learned.len);
+    TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit,
+                             rapidhash(older.str, older.len) % CY_SUBJECT_ID_MODULUS_16bit);
+    TEST_ASSERT_EQUAL_UINT64((hash + 1U) % CY_SUBJECT_ID_MODULUS_16bit,
+                             rapidhash(bystander.str, bystander.len) % CY_SUBJECT_ID_MODULUS_16bit);
+
+    bool success = false;
+    for (std::size_t n = 0U; !success; n++) {
+        TEST_ASSERT_TRUE(n < 100U);
+        test_platform_t platform{};
+        platform_init(&platform);
+        const std::array<cy_publisher_t*, 2> pubs{ cy_advertise(platform.cy, older),
+                                                   cy_advertise(platform.cy, bystander) };
+        const std::array<cy_future_t*, 3>    subs{ cy_subscribe(platform.cy, cy_str("core/oom/learned/*"), 16U),
+                                                cy_subscribe(platform.cy, cy_str("core/oom/*/b"), 16U),
+                                                cy_subscribe(platform.cy, cy_str("core/*/learned/b"), 16U) };
+        TEST_ASSERT_TRUE(std::ranges::all_of(pubs, [](const cy_publisher_t* const x) { return x != nullptr; }));
+        TEST_ASSERT_TRUE(std::ranges::all_of(subs, [](const cy_future_t* const x) { return x != nullptr; }));
+        (void)dispatch_gossip_with_oom(platform, older, 10, SIZE_MAX, false); // Raise the age.
+        const std::set<std::uint32_t> readers_before = platform.active_reader_subjects;
+
+        const diag_collector_t diag = dispatch_gossip_with_oom(platform, learned, 5, n, fail_once);
+        success                     = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
+        TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::created, learned));
+        TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::reallocated, learned));
+        TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::reallocated, bystander));
+        TEST_ASSERT_EQUAL_size_t(0U, count_diag_events(diag, diag_event_kind_t::reallocated, older));
+        TEST_ASSERT_EQUAL_size_t(0U, count_diag_events(diag, diag_event_kind_t::destroyed, learned));
+        if (!success) {
+            TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+            TEST_ASSERT_TRUE(readers_before == platform.active_reader_subjects);
+            (void)dispatch_gossip_with_oom(platform, learned, 5, SIZE_MAX, false); // The failure is recoverable.
+        }
+        const cy_topic_t* const topic = cy_topic_find_by_hash(platform.cy, hash);
+        TEST_ASSERT_NOT_NULL(topic);
+        dispatch_best_effort_unicast(&platform, topic, UINT64_C(0xA5A5), { 1U, 2U, 3U }, platform.now);
+        TEST_ASSERT_TRUE(std::ranges::all_of(
+          subs, [](const cy_future_t* const x) { return cy_arrival_borrow(x).message.content != nullptr; }));
+
+        std::ranges::for_each(subs, cy_future_destroy);
+        std::ranges::for_each(pubs, cy_unadvertise);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+void test_api_core_gossip_oom_persistent_does_not_move_bystanders() { run_gossip_oom_sweep_with_bystander(false); }
+void test_api_core_gossip_oom_transient_does_not_move_bystanders() { run_gossip_oom_sweep_with_bystander(true); }
+
+/// The local topic must yield its subject-ID to the older remote one regardless of whether the latter could be learned.
+void test_api_core_gossip_oom_sweep_resolves_collision()
+{
+    const cy_str_t      learned = cy_str("core/oom/learned/b");
+    const cy_str_t      younger = cy_str("core/oom/local/36488"); // Same subject-ID as learned at 0 evictions.
+    const std::uint64_t hash    = rapidhash(learned.str, learned.len);
+    TEST_ASSERT_EQUAL_UINT64(hash % CY_SUBJECT_ID_MODULUS_16bit,
+                             rapidhash(younger.str, younger.len) % CY_SUBJECT_ID_MODULUS_16bit);
+
+    bool success = false;
+    for (std::size_t n = 0U; !success; n++) {
+        TEST_ASSERT_TRUE(n < 100U);
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_publisher_t* const pub = cy_advertise(platform.cy, younger);
+        cy_future_t* const    sub = cy_subscribe(platform.cy, cy_str("core/oom/learned/*"), 16U);
+        TEST_ASSERT_NOT_NULL(pub);
+        TEST_ASSERT_NOT_NULL(sub);
+
+        const diag_collector_t diag = dispatch_gossip_with_oom(platform, learned, 5, n, false);
+        success                     = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
+        TEST_ASSERT_EQUAL_size_t(1U, count_diag_events(diag, diag_event_kind_t::reallocated, younger));
+
+        cy_future_destroy(sub);
+        cy_unadvertise(pub);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+
 /// When a second subscriber is added to the same topic with a larger extent, the subject reader extent is grown.
 /// This covers line 3586 (reader_grow_extent called with larger extent).
 void test_api_core_subscribe_larger_extent_grows_reader()
@@ -1769,6 +1886,9 @@ int main()
     RUN_TEST(test_api_core_advertise_oom_sweep);
     RUN_TEST(test_api_core_subscribe_oom_sweep);
     RUN_TEST(test_api_core_subscribe_pattern_oom_sweep);
+    RUN_TEST(test_api_core_gossip_oom_persistent_does_not_move_bystanders);
+    RUN_TEST(test_api_core_gossip_oom_transient_does_not_move_bystanders);
+    RUN_TEST(test_api_core_gossip_oom_sweep_resolves_collision);
     RUN_TEST(test_api_core_subscribe_larger_extent_grows_reader);
     RUN_TEST(test_api_core_subscribe_then_advertise_oom_sweep);
     RUN_TEST(test_api_core_dedup_oom_on_reliable_message);

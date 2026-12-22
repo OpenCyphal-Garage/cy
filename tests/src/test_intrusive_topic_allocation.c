@@ -16,6 +16,7 @@ typedef struct
 
     size_t fail_alloc_count;
     size_t fail_alloc_size;
+    size_t fail_alloc_skip; // Let this many matching allocations succeed first.
     bool   fail_subject_send;
     bool   fail_subject_writer_new;
     bool   fail_subject_reader_new;
@@ -46,8 +47,11 @@ static void* fixture_realloc(cy_platform_t* const platform, void* const ptr, con
     fixture_t* const self = fixture_from(platform);
     if ((ptr == NULL) && (size > 0U) && (self->fail_alloc_count > 0U) &&
         ((self->fail_alloc_size == 0U) || (self->fail_alloc_size == size))) {
-        self->fail_alloc_count--;
-        return NULL;
+        if (self->fail_alloc_skip == 0U) {
+            self->fail_alloc_count--;
+            return NULL;
+        }
+        self->fail_alloc_skip--;
     }
     return guarded_heap_realloc(&self->heap, ptr, size);
 }
@@ -220,7 +224,7 @@ static cy_topic_t* fixture_make_topic(fixture_t* const  self,
                                       const int_fast8_t lage)
 {
     cy_topic_t*    topic = NULL;
-    const cy_err_t er    = topic_new(self->cy, &topic, cy_str(name), hash, evictions, lage);
+    const cy_err_t er    = topic_new(self->cy, &topic, cy_str(name), hash, evictions, lage, false);
     TEST_ASSERT_EQUAL_INT(CY_OK, er);
     TEST_ASSERT_NOT_NULL(topic);
     return topic;
@@ -232,6 +236,16 @@ static cy_topic_t* fixture_make_explicit_topic(fixture_t* const self, const char
     topic->pub_count        = 1U;
     topic_sync_implicit(topic);
     return topic;
+}
+
+// Fails the next single-substitution coupling allocation of a new topic. The gossip shard writer and reader registry
+// entries are allocated earlier and may be of the same size.
+static void fixture_fail_new_topic_coupling(fixture_t* const self)
+{
+    self->fail_alloc_size  = sizeof(cy_topic_coupling_t) + sizeof(cy_substitution_t);
+    self->fail_alloc_count = 1U;
+    self->fail_alloc_skip =
+      ((sizeof(writer_t) == self->fail_alloc_size) ? 1U : 0U) + ((sizeof(reader_t) == self->fail_alloc_size) ? 1U : 0U);
 }
 
 static size_t topic_coupling_count(const cy_topic_t* const topic)
@@ -395,8 +409,8 @@ static void test_topic_new_rejects_invalid_name(void)
 
     cy_topic_t  fake  = { 0 };
     cy_topic_t* topic = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME,
-                          topic_new(fix.cy, &topic, (cy_str_t){ .len = 0U, .str = "" }, UINT64_C(0x101), 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(
+      CY_ERR_NAME, topic_new(fix.cy, &topic, (cy_str_t){ .len = 0U, .str = "" }, UINT64_C(0x101), 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(topic);
 
     char overlong[CY_TOPIC_NAME_MAX + 2U];
@@ -404,10 +418,14 @@ static void test_topic_new_rejects_invalid_name(void)
     overlong[sizeof(overlong) - 1U] = '\0';
 
     topic = &fake;
-    TEST_ASSERT_EQUAL_INT(
-      CY_ERR_NAME,
-      topic_new(
-        fix.cy, &topic, (cy_str_t){ .len = CY_TOPIC_NAME_MAX + 1U, .str = overlong }, UINT64_C(0x102), 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME,
+                          topic_new(fix.cy,
+                                    &topic,
+                                    (cy_str_t){ .len = CY_TOPIC_NAME_MAX + 1U, .str = overlong },
+                                    UINT64_C(0x102),
+                                    0U,
+                                    LAGE_MIN,
+                                    false));
     TEST_ASSERT_NULL(topic);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     fixture_deinit(&fix);
@@ -422,8 +440,9 @@ static void test_topic_new_error_oom_topic_object(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY,
-                          topic_new(fix.cy, &out, cy_str("topic/new/oom/topic-object"), UINT64_C(0x110), 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(
+      CY_ERR_MEMORY,
+      topic_new(fix.cy, &out, cy_str("topic/new/oom/topic-object"), UINT64_C(0x110), 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str("topic/new/oom/topic-object")));
@@ -441,7 +460,7 @@ static void test_topic_new_error_oom_topic_name(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x111), 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x111), 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str(name)));
@@ -458,7 +477,7 @@ static void test_topic_new_error_oom_name_index_node(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x112), 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x112), 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_EQUAL_size_t(0U, cavl_count(fix.cy->topics_by_hash));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str(name)));
@@ -513,8 +532,7 @@ static void test_topic_subscribe_if_matching_oom_coupling_rolls_back_topic(void)
     const cy_str_t name                = cy_str("topic/auto/oom/coupling/x");
     const uint64_t hash                = rapidhash(name.str, name.len);
     const size_t   async_errors_before = fix.async_error_count;
-    fix.fail_alloc_size                = sizeof(cy_topic_coupling_t) + sizeof(cy_substitution_t);
-    fix.fail_alloc_count               = 1U;
+    fixture_fail_new_topic_coupling(&fix);
 
     TEST_ASSERT_NULL(topic_subscribe_if_matching(fix.cy, name, hash, 0U, LAGE_MIN));
     TEST_ASSERT_NULL(cy_topic_find_by_hash(fix.cy, hash));
@@ -797,7 +815,7 @@ static void test_topic_new_error_duplicate_name(void)
     TEST_ASSERT_NOT_NULL(mine);
 
     cy_topic_t* out = mine;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     TEST_ASSERT_TRUE(cy_topic_find_by_name(fix.cy, cy_str(name)) == mine);
     TEST_ASSERT_EQUAL_size_t(1U, cavl_count(fix.cy->topics_by_hash));
@@ -817,7 +835,7 @@ static void test_topic_new_error_duplicate_hash_rolls_back_name_index(void)
     TEST_ASSERT_NOT_NULL(mine);
 
     cy_topic_t* out = mine;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(failing_name), hash, 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, topic_new(fix.cy, &out, cy_str(failing_name), hash, 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     const wkv_node_t* const existing_node = wkv_get(&fix.cy->topics_by_name, cy_str(existing_name));
     TEST_ASSERT_NOT_NULL(existing_node);
@@ -1957,7 +1975,7 @@ static void test_topic_new_oom_during_wkv_set(void)
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
     TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY,
-                          topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x3000000000000001), 0U, LAGE_MIN));
+                          topic_new(fix.cy, &out, cy_str(name), UINT64_C(0x3000000000000001), 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     // The name index must not contain a dangling entry.
     TEST_ASSERT_NULL(wkv_get(&fix.cy->topics_by_name, cy_str(name)));
@@ -2002,7 +2020,7 @@ static void test_topic_new_oom_during_gossip_reader_alloc(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     // The writer that was acquired should have been released in the cleanup path.
     // The name index and hash index must be clean.
@@ -2029,7 +2047,7 @@ static void test_topic_new_fail_cleanup_with_existing_name_index(void)
 
     cy_topic_t  fake = { 0 };
     cy_topic_t* out  = &fake;
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, topic_new(fix.cy, &out, cy_str(name), hash, 0U, LAGE_MIN, false));
     TEST_ASSERT_NULL(out);
     // The name index entry must be cleaned up (the branch at line 1655 handles this).
     TEST_ASSERT_NULL(wkv_get(&fix.cy->topics_by_name, cy_str(name)));
@@ -2055,8 +2073,7 @@ static void test_topic_subscribe_if_matching_partial_coupling_oom_rolls_back(voi
     const size_t   async_errors_before = fix.async_error_count;
 
     // The first coupling uses two substitutions, the second uses one. Fail only the later allocation.
-    fix.fail_alloc_size  = sizeof(cy_topic_coupling_t) + sizeof(cy_substitution_t);
-    fix.fail_alloc_count = 1U;
+    fixture_fail_new_topic_coupling(&fix);
 
     TEST_ASSERT_NULL(topic_subscribe_if_matching(fix.cy, name, hash, 0U, LAGE_MIN));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, name));

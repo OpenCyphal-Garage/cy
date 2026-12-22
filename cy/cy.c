@@ -259,7 +259,7 @@ static cy_us_t lage_to_us(const int_fast8_t lage)
     return (INT64_C(1) << clamped) * MEGA; // NOLINT(*-signed-bitwise)
 }
 
-// The limits are inclusive. Returns min unless min < max.
+// The range is [min, max). Returns min unless min < max.
 static int64_t random_int(const cy_t* const cy, const int64_t min, const int64_t max)
 {
     if (min < max) {
@@ -1563,16 +1563,21 @@ static void topic_allocate(cy_topic_t* const topic, const uint32_t new_evictions
 #endif
 }
 
+static void* wkv_cb_couple_new_topic(const wkv_event_t evt);
+
 // UB if the topic under this name already exists.
 // out_topic may be NULL if the reference is not immediately needed (it can be found later via indexes).
 // The log-age is -1 for newly created topics, as opposed to auto-subscription on pattern match,
 // where the lage is taken from the gossip message.
+// The matching pattern subscribers are coupled automatically. If that fails and coupling_required, the topic is
+// discarded without side effects; otherwise, it is kept and the error is reported asynchronously.
 static cy_err_t topic_new(cy_t* const        cy,
                           cy_topic_t** const out_topic,
                           const cy_str_t     resolved_name,
                           const uint64_t     hash,
                           const uint32_t     evictions,
-                          const int_fast8_t  lage)
+                          const int_fast8_t  lage,
+                          const bool         coupling_required)
 {
     if (out_topic != NULL) {
         *out_topic = NULL;
@@ -1648,22 +1653,24 @@ static cy_err_t topic_new(cy_t* const        cy,
     const uint32_t shard_subject = topic_gossip_shard_subject_id(cy, topic->hash);
     topic->gossip_writer         = writer_acquire(cy, shard_subject);
     if (topic->gossip_writer == NULL) {
-        err = CY_ERR_MEMORY;
-        cavl2_remove(&cy->topics_by_hash, &topic->index_hash);
         goto fail;
     }
     topic->gossip_reader = reader_acquire(cy, shard_subject, CY_AUX_SUBJECT_EXTENT);
     if (topic->gossip_reader == NULL) {
-        writer_release(cy, topic->gossip_writer);
-        topic->gossip_writer = NULL;
-        err                  = CY_ERR_MEMORY;
-        cavl2_remove(&cy->topics_by_hash, &topic->index_hash);
         goto fail;
     }
 
     // Initially, all topics are considered implicit until proven otherwise. See topic_sync_implicit().
     implicit_enlist(topic);
 
+    // Route the topic-owned name to keep the substitutions stable; resolved_name may be stack-allocated.
+    const bool coupled =
+      NULL == wkv_route(&cy->subscribers_by_pattern, cy_topic_name(topic), topic, wkv_cb_couple_new_topic);
+    if (!coupled && coupling_required) {
+        goto fail;
+    }
+
+    // This must be the last step because the displacement of other topics cannot be undone on failure.
     // Allocate a subject-ID for the topic. For pinned topics, topic_allocate handles the early return
     // (no subject-ID index insertion since multiple pinned topics may share a subject-ID).
     // For non-pinned topics, this may displace another local topic through collision arbitration.
@@ -1672,11 +1679,27 @@ static cy_err_t topic_new(cy_t* const        cy,
         *out_topic = topic;
     }
     diag_topic_created(topic);
+    if (!coupled) {
+        ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
+    }
     CY_TRACE(cy, "✨ %s topic_count=%zu", topic_repr(topic).str, cavl_count(cy->topics_by_hash));
     (void)cavl_count; // Suppress unused function warning when tracing is disabled.
     return CY_OK;
 
 fail:
+    while (topic->couplings != NULL) {
+        cy_topic_coupling_t* const cpl = topic->couplings;
+        topic->couplings               = cpl->next;
+        mem_free(cy, cpl);
+    }
+    delist(&cy->list_implicit, &topic->list_implicit);
+    if (topic->gossip_reader != NULL) {
+        reader_release(cy, topic->gossip_reader);
+    }
+    if (topic->gossip_writer != NULL) {
+        writer_release(cy, topic->gossip_writer);
+    }
+    cavl2_remove_if(&cy->topics_by_hash, &topic->index_hash);
     if ((topic->index_name != NULL) && (topic->index_name->value == topic)) {
         topic->index_name->value = NULL;
         wkv_del(&cy->topics_by_name, topic->index_name);
@@ -1742,16 +1765,11 @@ static cy_err_t topic_ensure(cy_t* const cy, cy_topic_t** const out_topic, const
         const uint64_t hash = rapidhash(resolved.name.str, resolved.name.len);
         const uint32_t evictions =
           (resolved.pin <= CY_SUBJECT_ID_PINNED_MAX) ? (UINT32_MAX - (uint32_t)resolved.pin) : 0U;
-        const cy_err_t res = topic_new(cy, &topic, resolved.name, hash, evictions, LAGE_MIN);
+        // Unlike the gossip path, coupling OOM does not discard the topic because it was explicitly requested.
+        const cy_err_t res = topic_new(cy, &topic, resolved.name, hash, evictions, LAGE_MIN, false);
         if (res != CY_OK) {
             return res;
         }
-        // Couple pre-existing pattern subscribers, routing the topic-owned name to keep substitutions stable.
-        // Unlike the gossip path, coupling OOM does not destroy the topic because it was explicitly requested.
-        if (NULL != wkv_route(&cy->subscribers_by_pattern, cy_topic_name(topic), topic, wkv_cb_couple_new_topic)) {
-            ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-        }
-        topic_sync_subject_reader(topic);
     }
     if (out_topic != NULL) {
         *out_topic = topic;
@@ -1776,28 +1794,8 @@ static cy_topic_t* topic_subscribe_if_matching(cy_t* const       cy,
         return NULL; // No match.
     }
     CY_TRACE(cy, "✨'%.*s'", STRFMT_ARG(resolved_name));
-    // Create the new topic.
     cy_topic_t* topic = NULL;
-    {
-        const cy_err_t res = topic_new(cy, &topic, resolved_name, hash, evictions, lage);
-        if (res != CY_OK) {
-            ON_ASYNC_ERROR(cy, NULL, res);
-            return NULL;
-        }
-    }
-    // Attach subscriptions using topic-owned name to keep substitutions stable.
-    // Using the resolved_name here would be deadly since it is stack-allocated.
-    if (NULL != wkv_route(&cy->subscribers_by_pattern, cy_topic_name(topic), topic, wkv_cb_couple_new_topic)) {
-        ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-        // Earlier callbacks may have already coupled some subscriber roots before the failing callback returns.
-        while (topic->couplings != NULL) {
-            topic_decouple_subscriber_root(topic, topic->couplings->root);
-        }
-        topic_destroy(topic);
-        return NULL;
-    }
-    // Create the transport subscription once at the end, considering the parameters from all subscribers.
-    topic_sync_subject_reader(topic);
+    ON_ASYNC_ERROR_IF(cy, NULL, topic_new(cy, &topic, resolved_name, hash, evictions, lage, true));
     return topic;
 }
 
