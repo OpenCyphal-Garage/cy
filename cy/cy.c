@@ -1570,7 +1570,7 @@ static void* wkv_cb_couple_new_topic(const wkv_event_t evt);
 // The log-age is -1 for newly created topics, as opposed to auto-subscription on pattern match,
 // where the lage is taken from the gossip message.
 // The matching pattern subscribers are coupled automatically. If that fails and coupling_required, the topic is
-// discarded without side effects; otherwise, it is kept and the error is reported asynchronously.
+// discarded without affecting other topics; otherwise, it is kept and the error is reported asynchronously.
 static cy_err_t topic_new(cy_t* const        cy,
                           cy_topic_t** const out_topic,
                           const cy_str_t     resolved_name,
@@ -1594,6 +1594,9 @@ static cy_err_t topic_new(cy_t* const        cy,
     topic->index_subject_id = TREE_NULL;
     topic->index_name       = NULL;
     topic->list_implicit    = LIST_MEMBER_NULL;
+    topic->gossip_writer    = NULL;
+    topic->gossip_reader    = NULL;
+    topic->couplings        = NULL;
 
     topic->cy   = cy;
     topic->name = mem_alloc(cy, resolved_name.len + 1);
@@ -1608,7 +1611,6 @@ static cy_err_t topic_new(cy_t* const        cy,
 
     const cy_us_t now = cy_now(cy);
     topic->ts_origin  = now - lage_to_us(lage);
-    topic->couplings  = NULL;
 
     topic->assoc_slack_limit  = 2;
     topic->assoc_count        = 0;

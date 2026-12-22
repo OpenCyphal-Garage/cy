@@ -208,6 +208,8 @@ extern "C" void* platform_realloc(cy_platform_t* const platform, void* const ptr
             self->fail_alloc_count--;
             return nullptr;
         }
+    }
+    if (size > 0U) { // Reallocations may also fail.
         if (self->alloc_counter >= self->fail_after_n_allocs) {
             self->fail_after_n_allocs = self->fail_once ? SIZE_MAX : self->fail_after_n_allocs;
             return nullptr;
@@ -1425,6 +1427,7 @@ std::size_t count_diag_events(const diag_collector_t& collector, const diag_even
 
 /// Fail every allocation in turn while learning a topic from a gossip. The topic loses its subject-ID to the older one,
 /// so it takes the next one, displacing the bystander. If the topic cannot be created, others must not be affected.
+/// The next gossip must recover from any failure.
 void run_gossip_oom_sweep_with_bystander(const bool fail_once)
 {
     const cy_str_t      learned   = cy_str("core/oom/learned/b");
@@ -1436,8 +1439,10 @@ void run_gossip_oom_sweep_with_bystander(const bool fail_once)
     TEST_ASSERT_EQUAL_UINT64((hash + 1U) % CY_SUBJECT_ID_MODULUS_16bit,
                              rapidhash(bystander.str, bystander.len) % CY_SUBJECT_ID_MODULUS_16bit);
 
-    bool success = false;
-    for (std::size_t n = 0U; !success; n++) {
+    const auto subject_id =
+      static_cast<std::uint32_t>(CY_SUBJECT_ID_PINNED_MAX + 1U + ((hash + 1U) % CY_SUBJECT_ID_MODULUS_16bit));
+    bool finished = false;
+    for (std::size_t n = 0U; !finished; n++) {
         TEST_ASSERT_TRUE(n < 100U);
         test_platform_t platform{};
         platform_init(&platform);
@@ -1451,8 +1456,9 @@ void run_gossip_oom_sweep_with_bystander(const bool fail_once)
         (void)dispatch_gossip_with_oom(platform, older, 10, SIZE_MAX, false); // Raise the age.
         const std::set<std::uint32_t> readers_before = platform.active_reader_subjects;
 
-        const diag_collector_t diag = dispatch_gossip_with_oom(platform, learned, 5, n, fail_once);
-        success                     = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
+        const diag_collector_t diag    = dispatch_gossip_with_oom(platform, learned, 5, n, fail_once);
+        const bool             success = cy_topic_find_by_hash(platform.cy, hash) != nullptr;
+        finished                       = platform.async_error_count == 0U; // The reader may fail after the creation.
         TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::created, learned));
         TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::reallocated, learned));
         TEST_ASSERT_EQUAL_size_t(success ? 1U : 0U, count_diag_events(diag, diag_event_kind_t::reallocated, bystander));
@@ -1461,8 +1467,11 @@ void run_gossip_oom_sweep_with_bystander(const bool fail_once)
         if (!success) {
             TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
             TEST_ASSERT_TRUE(readers_before == platform.active_reader_subjects);
-            (void)dispatch_gossip_with_oom(platform, learned, 5, SIZE_MAX, false); // The failure is recoverable.
         }
+        TEST_ASSERT_TRUE(success || !finished);
+        // If the topic was created, the remote yields to its new allocation.
+        dispatch_gossip_unicast(&platform, hash, success ? 1U : 0U, 5, learned, UINT64_C(0xF300), platform.now);
+        TEST_ASSERT_TRUE(platform.active_reader_subjects.contains(subject_id));
         const cy_topic_t* const topic = cy_topic_find_by_hash(platform.cy, hash);
         TEST_ASSERT_NOT_NULL(topic);
         dispatch_best_effort_unicast(&platform, topic, UINT64_C(0xA5A5), { 1U, 2U, 3U }, platform.now);
