@@ -58,7 +58,7 @@ static struct config_t load_config(const int argc, char* const argv[])
 static void on_message(cy_future_t* const subscriber)
 {
     if (!cy_future_done(subscriber)) { // Message not available yet, this is an error update.
-        char subscriber_name[CY_TOPIC_NAME_MAX];
+        char subscriber_name[CY_TOPIC_NAME_MAX + 1U];
         cy_subscriber_name(subscriber, subscriber_name);
         (void)fprintf(stderr, "➡️ '%s' request error: %d...\n", subscriber_name, cy_future_error(subscriber));
         return;
@@ -68,7 +68,7 @@ static void on_message(cy_future_t* const subscriber)
     // Liveness monitoring is an optional feature that is enabled via cy_subscriber_timeout_set().
     // If disabled, the future may only be done when a new message is pending.
     if (arrival.message.content == NULL) {
-        char subscriber_name[CY_TOPIC_NAME_MAX];
+        char subscriber_name[CY_TOPIC_NAME_MAX + 1U];
         cy_subscriber_name(subscriber, subscriber_name);
         (void)fprintf(stderr,
                       "➡️ '%s' liveness timeout: no messages in %.3f seconds\n",
