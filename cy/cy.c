@@ -4450,6 +4450,7 @@ static cy_str_t remap_parse_namespace(cy_str_t remap)
     return out;
 }
 
+// Given conflicting entries, the last one takes precedence.
 static cy_err_t remap_parse(cy_t* const cy, cy_str_t remap)
 {
     for (cy_str_t token = token_next(&remap); token.len > 0U; token = token_next(&remap)) {
@@ -4463,7 +4464,7 @@ static cy_err_t remap_parse(cy_t* const cy, cy_str_t remap)
         const cy_str_t from = { .len = eq, .str = token.str };
         const cy_str_t to   = { .len = token.len - eq - 1U, .str = &token.str[eq + 1U] };
         if (cy_remap(cy, from, to) == CY_ERR_MEMORY) { // Other errors indicate an invalid pair, which is ignored.
-            return CY_ERR_MEMORY;
+            return CY_ERR_MEMORY;                      // The only hard stop is a memory error.
         }
     }
     return CY_OK;

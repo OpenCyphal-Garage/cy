@@ -70,8 +70,8 @@ int main(void)
     if (platform == NULL) { ... }
 
     // Set up the local Cyphal node instance.
-    // Every node needs a home, which should be unique across the network.
-    // The namespace and remapping configuration are optional and are given in a single string, which is empty here.
+    // Every node needs a home, which should be unique across the network (often it includes node's UID in hex).
+    // The namespace and remapping configuration are given in a single remap string, as will be explained below.
     cy_t* cy = cy_new(platform, cy_str("my_node_name"), cy_str(""));  // platform, home, and remap.
     if (cy == NULL) { ... }
 
@@ -273,57 +273,50 @@ arrive; see the API docs for details.
 
 The examples folder contains a simple subscriber example `example_echo.c`.
 
-### 🗺️ Name remapping
+### 🗺️ Name remapping and namespacing
 
 Conventionally, topic names are hardcoded in the application, especially in embedded systems, like `my/topic` above.
-Integration of a node into a network requires some way of altering such names to match the actual network configuration.
-This can be done via namespacing as introduced earlier, and via name remapping.
-Readers familiar with ROS will feel right at home with these concepts.
+Integration of a node into a network requires some way of altering such names to match the actual topic names in
+the network, which is done by changing the node's namespace and/or by remapping its topics individually.
+Readers familiar with ROS will feel right at home with these concepts:
 
-The namespace and the remappings are specified once when the node is created; both are optional.
-In the very beginning of this tutorial we created a node with neither; here's an expanded example:
+- Remapping replaces the hardcoded topic names with the specified values before any other transformation.
+- The namespace is prepended to every topic a node is joining that does not begin with a `/` or `~`.
+- The home replaces the leading `~` in the topic name, if any.
 
-```c++
-// Map the hardcoded topic name "camera/left" to the actual topic name "/head/camera/upper_left" on the network, etc.
-cy_str_t remap_config = cy_str("camera/left=/head/camera/upper_left  camera/right=/head/camera/upper_right");
-cy_t* cy = cy_new(platform, cy_str("my_node_name"), remap_config);
-if (cy == NULL) { ... }
-```
+The namespace and the remappings are specified when the node is created using a single *remap string*,
+which contains whitespace-separated `from=to` pairs mapping topic names
+(where `to` can be relative (`zoo`), absolute (`/zoo`), homeful (`~/zoo`), etc.),
+and `=ns` specifying the namespace.
+Given conflicting entries, later ones take precedence,
+which enables defaults/overrides by prepending/appending entries.
 
-The `from` name will be matched against the hardcoded names used in the application,
-and the `to` name can be arbitrary: relative, absolute (`/zoo`), homeful (`~/zoo`), etc.
-The remap string may contain an arbitrary number of such from-to pairs, separated with whitespace;
-topics created by the application will be checked against the remap arguments and if a match is found,
-the remap will be applied.
+Additional remappings can be introduced later via `cy_remap()` and removed using `cy_unremap()`,
+but the namespace cannot be altered once the node is live.
+The remap string is always supplied externally: via config params, CLI options, environment variables, etc.
+See name resolution examples in the API docs in `cy.h`.
 
-The example above is not super useful because both names are hardcoded, but this is for illustration purposes only.
-Software nodes can read the remap string from a configuration file, CLI options, or an environment variable,
-while embedded nodes can read it from the non-volatile configuration memory.
-
-The namespace is specified in the same string as an entry that starts with an equals sign:
-
-```c++
-// Set the namespace to "sensors".
-cy_str_t remap_config = cy_str("=sensors temperature=/environment/temperature");
-cy_t* cy = cy_new(platform, cy_str("my_node_name"), remap_config);
-if (cy == NULL) { ... }
-```
-
-By convention, software nodes read this string from the environment variable `CYPHAL_REMAP`:
+In the very beginning of this tutorial we created a node with an empty remap string; below is an expanded example
+(some nodes, in particular in embedded devices, may use something else instead of `getenv` here).
+By convention, software nodes may read the remap string from the environment variable `CYPHAL_REMAP`, where supported.
 
 ```c++
 cy_t* cy = cy_new(platform, cy_str("my_node_name"), cy_str(getenv("CYPHAL_REMAP")));  // cy_str() is NULL-safe
 if (cy == NULL) { ... }
 ```
 
-Later entries are guaranteed to override the earlier ones.
-This allows one to supply or override any part of the configuration by appending to it:
+Run the node with namespace `ns`, map the hardcoded topic name `camera/left` to `/head/camera/upper_left`, etc:
 
-```bash
-CYPHAL_REMAP="$CYPHAL_REMAP =my_namespace camera/left=/my/camera" ./my_node
+```shell
+CYPHAL_REMAP="=ns  camera/left=/head/camera/upper_left  camera/right=/head/camera/upper_right" ./my_node
 ```
 
->NB: The convention of only one environment variable is significantly simplified compared to the original Cyphal v1.0.
+Provide defaults/overrides by prepending/appending to the remap string:
+
+```bash
+CYPHAL_REMAP="$CYPHAL_REMAP =my_namespace_override camera/left=/my/camera_override" ./my_node
+CYPHAL_REMAP="=default_namespace camera/left=/my/camera_default $CYPHAL_REMAP" ./my_node
+```
 
 ### 🔄 RPC & streaming
 
@@ -455,7 +448,7 @@ a node that subscribes to either will receive messages from both and filter out 
 
 A topic name may not be empty, therefore `#1234` is invalid because the part before `#` is empty.
 
-## 🚌 Compatibility with Cyphal/CAN v1.0
+### 🚌 Compatibility with Cyphal/CAN v1.0
 
 Cyphal v1.1 is wire-compatible with Cyphal/CAN v1.0.
 To join a Cyphal/CAN v1.0 subject, use pinned topics like `1234#1234`, where 1234 is the desired subject-ID;
@@ -469,7 +462,7 @@ Cyphal v1.1 has no RPC in the same way as Cyphal/CAN v1.0 does.
 To use RPC in a legacy CAN network, access the underlying libcanard instance directly via `cy_can_canard()`
 and use its service API. The instance is shared with Cy, so certain usage constraints apply; see the docs.
 
-## 🚁 Compatibility with UAVCAN v0 / DroneCAN
+### 🚁 Compatibility with UAVCAN v0 / DroneCAN
 
 The `cy_can` transport layer exposes a small sidecar API for legacy UAVCAN v0 / DroneCAN interoperability:
 `cy_can_v0_subscribe()` and `cy_can_v0_publish()`.
