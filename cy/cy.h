@@ -508,8 +508,8 @@ typedef struct cy_substitution_set_t
 ///     cy_substitution_set_t set = cy_subscriber_substitutions(subscriber, cy_topic_find_by_hash(cy, topic_hash));
 ///     cy_substitution_set_t set = cy_subscriber_substitutions(subscriber, cy_topic_find_by_name(cy, topic_name));
 ///
-/// On invalid usage or if there is no match, returns empty/NULL substitutions. If the match involves no substitutions
-/// (e.g., "abc/>" and "abc"; also verbatim subscribers), the count is zero but the pointer is not NULL.
+/// On invalid usage or if the pattern does not match, returns empty/NULL substitutions. If no substitutions are needed
+/// (e.g., "abc/>" matching "abc"; always for verbatim subscribers), the count is zero but the pointer is not NULL.
 ///
 /// Complexity is linear in the number of subscribers on a topic unless this is a verbatim subscriber,
 /// in which case the complexity is constant (a single flag check).
