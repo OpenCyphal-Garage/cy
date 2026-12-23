@@ -941,8 +941,6 @@ cy_str_t cy_udp_posix_home(const cy_platform_t* base, const char* const prefix)
     return cy_name_join(cy_str(prefix), cy_str(uid), CY_TOPIC_NAME_MAX, g_home);
 }
 
-cy_str_t cy_udp_posix_namespace(void) { return cy_str(getenv("CYPHAL_NAMESPACE")); }
-
 cy_udp_posix_stats_t cy_udp_posix_stats(const cy_platform_t* base)
 {
     if (base != NULL) {

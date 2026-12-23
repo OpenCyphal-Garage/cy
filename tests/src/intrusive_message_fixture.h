@@ -178,7 +178,7 @@ static inline void fixture_init(msg_fixture_t* const self)
     self->now                              = 1000000;
     self->rand_state                       = UINT64_C(0xFEEDFACECAFEBEEF);
     self->fail_after                       = SIZE_MAX;
-    self->cy                               = cy_new(&self->platform, cy_str("home"), cy_str(""), cy_str(""));
+    self->cy                               = cy_new(&self->platform, cy_str("home"), cy_str(""));
     TEST_ASSERT_NOT_NULL(self->cy);
 }
 
