@@ -3256,7 +3256,7 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
 // Subscribers operating in the ordered mode use this instance, one per (remote node & topic) per subscription,
 // to enforce strictly-increasing order of message tags (modulo 2**64) from each remote node.
 //
-// Missing messages are waited for for up to the reordering_window, after which they are considered lost and the gap
+// Missing messages are waited for according to the reordering_window, then they are considered lost and the gap
 // is closed by advancing the expected tag; if missing messages show up later, they are considered late and dropped.
 // Each subscription must have its own instance because they may use different settings (e.g., reordering window).
 //

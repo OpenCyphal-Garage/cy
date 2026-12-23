@@ -430,7 +430,7 @@ cy_future_t* cy_subscribe(cy_t* const cy, const cy_str_t name, const size_t exte
 /// are forcibly ejected to the application; it must be non-negative. Force ejection implies that if late missing
 /// messages arrive later, they will be dropped since ejecting them would violate the ordering constraint.
 /// This is not a hard limit: a message may be held longer if the ones preceding it also arrive late, or ejected sooner
-/// if there are too many messages waiting.
+/// if a much newer message arrives.
 cy_future_t* cy_subscribe_ordered(cy_t* const    cy,
                                   const cy_str_t name,
                                   const size_t   extent,
