@@ -561,7 +561,7 @@ static void v_unicast_extent_set(cy_platform_t* const base, const size_t extent)
     // reliable delivery for unicast. To minimize the impact, we liberally increase the size at every update.
     if (extent > owner->unicast_port.extent) {
         owner->unicast_port.extent = extent * 2; // increase to minimize disturbance
-        CY_TRACE(owner->base.cy, "📏 Unicast response extent increased to %zu bytes", owner->unicast_port.extent);
+        CY_TRACE(owner->base.cy, "📏 Unicast extent increased to %zu bytes", owner->unicast_port.extent);
     }
 }
 

@@ -946,6 +946,16 @@ static void reader_grow_extent(cy_t* const cy, reader_t* const r, const size_t n
     }
 }
 
+// Any message may arrive via unicast instead of its subject, so this must fit the largest message expected by any user.
+// Never shrinks because that would require keeping track of the users.
+static void unicast_grow_extent(cy_t* const cy, const size_t new_extent)
+{
+    if (new_extent > cy->unicast_extent) {
+        cy->unicast_extent = new_extent;
+        cy->platform->vtable->unicast_extent_set(cy->platform, new_extent);
+    }
+}
+
 // =====================================================================================================================
 //                                                      TOPICS
 // =====================================================================================================================
@@ -2141,15 +2151,7 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
         pub->topic->pub_count++;
         topic_sync_implicit(pub->topic);
         CY_ASSERT(!is_implicit(pub->topic));
-        const size_t response_extent_with_header = response_extent + HEADER_BYTES;
-        if (response_extent_with_header > cy->unicast_extent) {
-            // Currently, we only increase the extent and leave it at the max. Ideally we should also shrink it when
-            // publishers are destroyed. One way to do it without scanning all publishers is to round up the extent
-            // of each to a power of 2 and keep a count of how many publishers are at each power-of-2 level (capped
-            // 2**32): size_t publisher_counts_by_extent_pow2[32];
-            cy->unicast_extent = response_extent_with_header;
-            cy->platform->vtable->unicast_extent_set(cy->platform, cy->unicast_extent);
-        }
+        unicast_grow_extent(cy, response_extent + HEADER_BYTES);
     } else {
         mem_free(cy, pub);
     }
@@ -3841,6 +3843,7 @@ static subscriber_t* subscribe(cy_t* const cy, const cy_str_t name, const subscr
         subscriber_destroy(sub);
         return NULL;
     }
+    unicast_grow_extent(cy, params.extent_pure + HEADER_BYTES);
     sub->verbatim = resolved.verbatim; // Cache once, is useful.
     // liveness monitoring is disabled by default
     CY_TRACE(cy,
@@ -4533,8 +4536,7 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
 
     cy->respond_futures_by_tag = NULL;
 
-    cy->unicast_extent = HEADER_BYTES + 100U; // Arbitrary initial size; will be refined when publishers are created.
-    cy->platform->vtable->unicast_extent_set(platform, cy->unicast_extent);
+    unicast_grow_extent(cy, CY_AUX_SUBJECT_EXTENT); // Increased later by publishers and subscribers.
 
     cy->ts_started             = platform->vtable->now(platform);
     cy->implicit_topic_timeout = IMPLICIT_TOPIC_DEFAULT_TIMEOUT_us;

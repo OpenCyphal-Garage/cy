@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -601,6 +602,100 @@ void test_api_pubsub_e2e_b12_transient_ack_send_media_failures_on_receiver_side_
     e2e::cleanup_case(net, now, futures, { sub }, { pub }, step_us, 40'000, 20'000U);
 }
 
+// The payload delivered via a unicast retransmission must not be truncated below the extent of the subscriber.
+void unicast_retransmission_case(const std::uint64_t             seed,
+                                 const char* const               sub_name,
+                                 const std::vector<std::size_t>& sub_extents,
+                                 const std::size_t               expected_size)
+{
+    constexpr std::size_t payload_size = 1000U;
+
+    bool              drop_subject  = false;
+    std::size_t       unicast_count = 0U;
+    e2e::fault_plan_t faults{};
+    e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& frame) {
+        unicast_count += (is_rel_a_to_b(frame) && frame.unicast) ? 1U : 0U;
+        return drop_subject && is_rel_a_to_b(frame) && !frame.unicast;
+    });
+
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), seed));
+    e2e::sim_net_faults_set(net, &faults);
+    cy_us_t now = 0;
+
+    cy_publisher_t* const     pub = make_publisher(net, "e2e/b13/topic");
+    std::vector<cy_future_t*> subs{};
+    for (const std::size_t extent : sub_extents) {
+        subs.push_back(cy_subscribe(e2e::sim_net_cy(net, e2e::sim_node_b), cy_str(sub_name), extent));
+        TEST_ASSERT_NOT_NULL(subs.back());
+        e2e::drive_for(net, now, 200'000, step_us);
+    }
+
+    std::vector<unsigned char> payload(payload_size);
+    for (std::size_t i = 0U; i < payload.size(); i++) {
+        payload.at(i) = static_cast<unsigned char>(i * 7U);
+    }
+
+    // The first message establishes the association; the second one is delivered only via unicast.
+    std::vector<cy_future_t*> futures{};
+    for (const bool drop : { false, true }) {
+        drop_subject = drop;
+        e2e::set_now(net, now);
+        const cy_bytes_t msg = { .size = payload.size(), .data = payload.data(), .next = nullptr };
+        futures.push_back(cy_publish_reliable(pub, now + publish_deadline, msg));
+        TEST_ASSERT_NOT_NULL(futures.back());
+        TEST_ASSERT_TRUE(e2e::wait_all_futures(net, now, futures, future_wait_us, step_us));
+        e2e::assert_future_error(futures, CY_OK);
+        TEST_ASSERT_EQUAL(drop, unicast_count > 0U);
+        for (cy_future_t* const sub : subs) {
+            const cy_arrival_t arrival = cy_arrival_move(sub);
+            TEST_ASSERT_NOT_NULL(arrival.message.content);
+            std::vector<unsigned char> received(cy_message_size(arrival.message.content));
+            TEST_ASSERT_EQUAL_size_t(expected_size, received.size());
+            TEST_ASSERT_EQUAL_size_t(received.size(),
+                                     cy_message_read(arrival.message.content, 0U, received.size(), received.data()));
+            TEST_ASSERT_EQUAL_MEMORY(payload.data(), received.data(), received.size());
+            cy_message_refcount_dec(arrival.message.content);
+        }
+    }
+
+    e2e::cleanup_case(net, now, futures, subs, { pub }, step_us, 40'000, 20'000U);
+}
+
+void test_api_pubsub_e2e_b13_unicast_retransmission_is_not_truncated()
+{
+    unicast_retransmission_case(0xB131U, "e2e/b13/topic", { 1000U }, 1000U);
+    unicast_retransmission_case(0xB132U, "e2e/b13/topic", { 10U, 1000U }, 1000U); // The reader extent is increased.
+    unicast_retransmission_case(0xB133U, "e2e/>", { 1000U }, 1000U);
+    unicast_retransmission_case(0xB134U, "e2e/b13/topic", { 700U }, 700U);
+}
+
+// Scout replies are sent via unicast, so the unicast extent must accommodate the longest topic name.
+void test_api_pubsub_e2e_b14_scout_discovers_longest_topic_name()
+{
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK,
+                          e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), 0xB14U));
+    cy_us_t now = 0;
+
+    const std::string     name = "e2e/" + std::string(CY_TOPIC_NAME_MAX - 4U, 'x');
+    cy_publisher_t* const pub  = make_publisher(net, ("/" + name).c_str());
+    e2e::drive_for(net, now, 30'000'000, step_us); // Wait for the initial gossip burst to end.
+    cy_t* const cy = e2e::sim_net_cy(net, e2e::sim_node_b);
+    TEST_ASSERT_NULL(cy_topic_find_by_name(cy, cy_str(name.c_str())));
+
+    e2e::sim_net_clear_captures(net);
+    cy_future_t* const sub = cy_subscribe(cy, cy_str("/e2e/>"), 64U);
+    TEST_ASSERT_NOT_NULL(sub);
+    e2e::drive_for(net, now, 100'000, step_us);
+    TEST_ASSERT_TRUE(std::ranges::any_of(e2e::sim_net_captures(net), [](const e2e::frame_capture_t& x) {
+        return x.frame.unicast && (x.frame.source == e2e::sim_node_a);
+    }));
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_name(cy, cy_str(name.c_str())));
+
+    e2e::cleanup_case(net, now, {}, { sub }, { pub }, step_us, 40'000, 20'000U);
+}
+
 } // namespace
 
 extern "C" void setUp()
@@ -626,5 +721,7 @@ int main()
     RUN_TEST(test_api_pubsub_e2e_b10_partition_longer_than_deadline_expected_failures);
     RUN_TEST(test_api_pubsub_e2e_b11_late_ack_after_failure_does_not_resurrect_future);
     RUN_TEST(test_api_pubsub_e2e_b12_transient_ack_send_media_failures_on_receiver_side_modeled_as_ack_egress_loss);
+    RUN_TEST(test_api_pubsub_e2e_b13_unicast_retransmission_is_not_truncated);
+    RUN_TEST(test_api_pubsub_e2e_b14_scout_discovers_longest_topic_name);
     return UNITY_END();
 }

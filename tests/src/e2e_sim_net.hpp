@@ -66,7 +66,7 @@ struct sim_subject_writer_t final
 struct sim_subject_reader_t final
 {
     cy_subject_reader_t   base{};
-    std::size_t           extent{ 0U };
+    std::size_t           extent{ 0U }; // Separate from the base to ensure that the platform is notified.
     sim_subject_reader_t* next{ nullptr };
 };
 
@@ -88,6 +88,7 @@ struct sim_node_t final
     std::uint64_t random_state{ UINT64_C(0x1020304050607080) };
 
     sim_subject_reader_t* readers{ nullptr };
+    std::size_t           unicast_extent{ 0U };
     cy_diag_t             diag_listener{};
 
     std::set<std::uint32_t> active_reader_subjects;

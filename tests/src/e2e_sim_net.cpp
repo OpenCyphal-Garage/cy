@@ -342,7 +342,13 @@ void deliver_frame(sim_net_t& net, const queued_frame_t& frame)
     sim_node_t& dst = net.nodes.at(frame.frame.destination);
     dst.now         = std::max(dst.now, frame.frame.deliver_time);
 
-    cy_message_t* const msg = cy_test_message_make(&dst.message_heap, frame.frame.wire.data(), frame.frame.wire.size());
+    const sim_subject_reader_t* const reader = frame.frame.unicast ? nullptr : find_reader(dst, frame.frame.subject_id);
+    if (!frame.frame.unicast && (reader == nullptr)) {
+        return;
+    }
+    const std::size_t   extent = (reader != nullptr) ? reader->extent : dst.unicast_extent;
+    cy_message_t* const msg =
+      cy_test_message_make(&dst.message_heap, frame.frame.wire.data(), std::min(frame.frame.wire.size(), extent));
     if (msg == nullptr) {
         capture_diag(
           net, dst.index, diag_kind_t::async_error, nullptr, 0U, 0U, 0U, CY_ERR_MEMORY, 0U, cy_str_t{ 0, nullptr });
@@ -360,17 +366,7 @@ void deliver_frame(sim_net_t& net, const queued_frame_t& frame)
     const std::size_t copy_size = std::min(sizeof(lane.ctx.state), sizeof(lane.id));
     std::memcpy(lane.ctx.state, &lane.id, copy_size);
 
-    if (frame.frame.unicast) {
-        cy_on_message(&dst.platform, lane, nullptr, mts);
-        return;
-    }
-
-    const sim_subject_reader_t* const reader = find_reader(dst, frame.frame.subject_id);
-    if (reader != nullptr) {
-        cy_on_message(&dst.platform, lane, &reader->base.subject_id, mts);
-    } else {
-        cy_message_refcount_dec(msg);
-    }
+    cy_on_message(&dst.platform, lane, (reader != nullptr) ? &reader->base.subject_id : nullptr, mts);
 }
 
 extern "C" cy_subject_writer_t* sim_subject_writer_new(cy_platform_t* const platform, const std::uint32_t subject_id)
@@ -431,6 +427,7 @@ extern "C" cy_subject_reader_t* sim_subject_reader_new(cy_platform_t* const plat
       static_cast<sim_subject_reader_t*>(guarded_heap_alloc(&self->core_heap, sizeof(sim_subject_reader_t)));
     if (out != nullptr) {
         out->base.subject_id = subject_id;
+        out->base.extent     = extent;
         out->extent          = extent;
         out->next            = self->readers;
         self->readers        = out;
@@ -499,8 +496,7 @@ extern "C" cy_err_t sim_unicast_send(cy_platform_t* const   platform,
 
 extern "C" void sim_unicast_extent_set(cy_platform_t* const platform, const std::size_t extent)
 {
-    (void)platform;
-    (void)extent;
+    node_from(platform)->unicast_extent = extent;
 }
 
 extern "C" cy_err_t sim_spin(cy_platform_t* const platform, const cy_us_t deadline)

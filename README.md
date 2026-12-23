@@ -173,7 +173,7 @@ The examples folder contains a simple publisher example `example_time_pub.c`.
 `cy_subscribe()` covers most use cases:
 
 ```c++
-size_t extent = 1024 * 100;         // max message size in bytes; excess truncated
+size_t extent = 1024 * 100;         // max message size in bytes; excess may be truncated
 cy_future_t* subscription = cy_subscribe(cy, cy_str("my/topic"), extent);
 if (subscription == NULL) { ... }   // handle error
 ```
