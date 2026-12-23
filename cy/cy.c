@@ -947,7 +947,9 @@ static void reader_grow_extent(cy_t* const cy, reader_t* const r, const size_t n
 }
 
 // Any message may arrive via unicast instead of its subject, so this must fit the largest message expected by any user.
-// Never shrinks because that would require keeping track of the users.
+// Currently, we only increase the extent and leave it at the max. Ideally we should also shrink it when publishers and
+// subscribers are destroyed. One way to do it without scanning all of them is to round up the extent of each to a power
+// of 2 and keep a count of how many users are at each power-of-2 level (capped 2**32): size_t users_by_extent_pow2[32];
 static void unicast_grow_extent(cy_t* const cy, const size_t new_extent)
 {
     if (new_extent > cy->unicast_extent) {
