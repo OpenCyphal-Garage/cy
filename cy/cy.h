@@ -426,9 +426,11 @@ cy_future_t* cy_subscribe(cy_t* const cy, const cy_str_t name, const size_t exte
 /// originate from distinct remotes, as that would require global synchronization which is outside of the scope of
 /// the session layer.
 ///
-/// The reordering window specifies the maximum amount of time to delay messages received out of order before they
+/// The reordering window specifies how long to wait for missing messages before the ones received out of order
 /// are forcibly ejected to the application; it must be non-negative. Force ejection implies that if late missing
-/// messages apply later, they will be dropped since ejecting them would violate the ordering constraint.
+/// messages arrive later, they will be dropped since ejecting them would violate the ordering constraint.
+/// This is not a hard limit: a message may be held longer if the ones preceding it also arrive late, or ejected sooner
+/// if there are too many messages waiting.
 cy_future_t* cy_subscribe_ordered(cy_t* const    cy,
                                   const cy_str_t name,
                                   const size_t   extent,
@@ -459,8 +461,8 @@ uint64_t cy_arrival_count(const cy_future_t* const future);
 /// A non-positive value disables the liveness timeout; it is disabled by default.
 /// When enabled, lack of messages for this long resolves the future with CY_ERR_LIVENESS.
 ///
-/// When used with ordered subscribers, out of order messages may be interned for up to the reordering_window prior
-/// to ejection, which may cause liveness timeout to be reported even though there are pending interned messages.
+/// When used with ordered subscribers, out of order messages may be interned for some time prior to ejection (see the
+/// reordering window), which may cause liveness timeout to be reported even though there are pending interned messages.
 /// A related edge case to be aware of is when an interned message is ejected, given large enough ejection delay,
 /// the liveness timeout may fire immediately afterward since it is measured relative to the original arrival timestamp.
 ///

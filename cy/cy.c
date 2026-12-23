@@ -3003,9 +3003,9 @@ typedef struct
     // The reordering mode ensures that the application sees a monotonically increasing sequence of message tags
     // per remote publisher.
     // If less than zero, no frame reordering will be used -- they will be ejected in the order of arrival.
-    // Otherwise, out-of-order arrivals will be interned for up to this time waiting for the missing frames
-    // to show up to fill the gaps. If the gaps are not filled within this time window, the interned frames
-    // will be ejected in the order of arrival, and the missing frames even if arrive later will be dropped.
+    // Otherwise, out-of-order arrivals will be interned while waiting for the missing frames to show up
+    // to fill the gaps. If the gaps are not filled within this time window, the interned frames will be
+    // ejected in the order of their tags, and the missing frames even if arrive later will be dropped.
     cy_us_t reordering_window;
 
     // Future will materialize with CY_ERR_LIVENESS if no new messages were seen in this time.
