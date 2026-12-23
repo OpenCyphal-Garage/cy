@@ -463,6 +463,60 @@ void test_api_pubsub_e2e_a09_response_frame_metadata_is_parsed_per_response_head
     e2e::cleanup_case(net, now, { request_future }, { server_sub }, { client }, step_us, 40'000, 20'000U);
 }
 
+// "x/>" matches "x" regardless of whether the subscriber or the topic comes first, and of who creates the topic.
+void test_api_pubsub_e2e_a10_trailing_any_matches_zero_segments()
+{
+    for (const bool sub_first : { false, true }) {
+        for (const std::size_t pub_node : { e2e::sim_node_a, e2e::sim_node_b }) {
+            e2e::sim_net_t net{};
+            TEST_ASSERT_EQUAL_INT(
+              CY_OK, e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), 0xA10U));
+            cy_us_t now = 0;
+
+            cy_t* const               cy = e2e::sim_net_cy(net, e2e::sim_node_b);
+            std::vector<cy_future_t*> subs{};
+            const auto                subscribe = [&]() {
+                for (const char* const name : { "a10/topic/>", "a10/*/>", "a10/topic/*/>" }) {
+                    subs.push_back(cy_subscribe(cy, cy_str(name), 64U));
+                    TEST_ASSERT_NOT_NULL(subs.back());
+                }
+            };
+            if (sub_first) {
+                subscribe();
+            }
+            cy_publisher_t* const pub = make_publisher(net, "a10/topic");
+            cy_publisher_t* const pub_extra =
+              cy_advertise(e2e::sim_net_cy(net, pub_node), cy_str("a10/topic")); // May create a local topic.
+            TEST_ASSERT_NOT_NULL(pub_extra);
+            e2e::drive_for(net, now, 30'000'000, step_us);
+            if (!sub_first) {
+                subscribe();
+                e2e::drive_for(net, now, 200'000, step_us);
+            }
+
+            e2e::set_now(net, now);
+            TEST_ASSERT_EQUAL_INT(CY_OK, publish_best_effort(pub, 110U, 1U, now));
+            e2e::drive_for(net, now, 100'000, step_us);
+            TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(subs.at(0)));
+            TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(subs.at(1)));
+            TEST_ASSERT_EQUAL_UINT64(0U, cy_arrival_count(subs.at(2)));
+
+            const cy_topic_t* const     topic = cy_topic_find_by_name(cy, cy_str("a10/topic"));
+            const cy_substitution_set_t empty = cy_subscriber_substitutions(subs.at(0), topic);
+            TEST_ASSERT_EQUAL_size_t(0U, empty.count);
+            TEST_ASSERT_NOT_NULL(empty.substitutions); // Distinguishes an empty set from no match.
+            const cy_substitution_set_t one = cy_subscriber_substitutions(subs.at(1), topic);
+            TEST_ASSERT_EQUAL_size_t(1U, one.count);
+            TEST_ASSERT_EQUAL_size_t(0U, one.substitutions[0].ordinal);
+            TEST_ASSERT_EQUAL_size_t(5U, one.substitutions[0].str.len);
+            TEST_ASSERT_EQUAL_STRING_LEN("topic", one.substitutions[0].str.str, 5U);
+            TEST_ASSERT_NULL(cy_subscriber_substitutions(subs.at(2), topic).substitutions);
+
+            e2e::cleanup_case(net, now, {}, subs, { pub, pub_extra }, step_us, 40'000, 20'000U);
+        }
+    }
+}
+
 } // namespace
 
 extern "C" void setUp()
@@ -485,5 +539,6 @@ int main()
     RUN_TEST(test_api_pubsub_e2e_a07_late_subscriber_join_post_subscribe_only);
     RUN_TEST(test_api_pubsub_e2e_a08_unsubscribe_resubscribe_during_active_publishing);
     RUN_TEST(test_api_pubsub_e2e_a09_response_frame_metadata_is_parsed_per_response_header_layout);
+    RUN_TEST(test_api_pubsub_e2e_a10_trailing_any_matches_zero_segments);
     return UNITY_END();
 }

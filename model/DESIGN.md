@@ -31,7 +31,7 @@ For the description of the CRDT consensus algorithm and the topic allocation pro
 
 The transport delivers deduplicated messages, but duplication due to retransmission in case of lost acks may still occur (for the transport such messages are seen as distinct). To mitigate, additional deduplication is performed at the session layer only for reliable messages based on their 64-bit unique tags.
 
-The session layer is designed to be mostly invariant to the delivery method used: multicast, unicast, or broadcast. This allows senders to choose the preferred delivery method ad-hoc.
+The session layer is designed to be mostly invariant to the delivery method used: multicast, unicast, or broadcast. This allows senders to choose the preferred delivery method ad-hoc. Therefore, the maximum message size accepted via unicast must be no less than via multicast.
 
 The reliable delivery logic is built on the assumption that any given message may be sent either in reliable mode (requiring recipients to acknowledge) or in best-effort mode. Once a message is sent in either mode, it may no longer be transmitted again in a different mode. This assumption is valid for any practical application and slightly simplifies the construction of the reliable delivery machinery. Indeed, the library itself does not even provide an interface that would allow the application to transmit a message again using a different mode: once a message is sent, the tag is incremented, meaning that any subsequent transmissions will be seen by the network as separate messages, thus ensuring that the application cannot violate the assumption.
 

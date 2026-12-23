@@ -153,6 +153,53 @@ static void test_api_can_reliable_publish_success(void)
     can_test_node_destroy(&b);
 }
 
+static void test_api_can_reliable_retransmission_via_unicast_is_not_truncated(void)
+{
+    uint8_t payload[500];
+    can_test_fill_payload(payload, sizeof(payload), 7U);
+
+    can_test_bus_t  bus;
+    can_test_node_t a;
+    can_test_node_t b;
+    can_test_bus_init(&bus);
+    can_test_node_prepare(&a, &bus, 1U, true, false);
+    can_test_node_prepare(&b, &bus, 1U, true, false);
+    can_test_node_make_platform(&a, 256U, 0U);
+    can_test_node_make_platform(&b, 256U, 0U);
+    can_test_node_make_cy(&a, "reliable_unicast_a");
+    can_test_node_make_cy(&b, "reliable_unicast_b");
+
+    cy_publisher_t* const pub = cy_advertise(a.cy, cy_str("reliable/unicast"));
+    cy_future_t* const    sub = cy_subscribe(b.cy, cy_str("reliable/unicast"), sizeof(payload));
+    TEST_ASSERT_NOT_NULL(pub);
+    TEST_ASSERT_NOT_NULL(sub);
+    can_test_spin_pair(&a, &b, 20U, spin_slice_us);
+
+    // The first transmission of the second message is lost; it is then retransmitted to the only known subscriber.
+    for (size_t i = 0U; i < 2U; i++) {
+        a.drop_tx[0]           = i > 0U;
+        cy_future_t* const fut = cy_publish_reliable(
+          pub, cy_now(a.cy) + (100 * spin_slice_us), (cy_bytes_t){ sizeof(payload), payload, NULL });
+        TEST_ASSERT_NOT_NULL(fut);
+        can_test_spin_pair(&a, &b, 1U, spin_slice_us);
+        TEST_ASSERT_EQUAL(i == 0U, cy_future_done(sub));
+        a.drop_tx[0] = false;
+        TEST_ASSERT_TRUE(can_test_spin_pair_until_future_done(&a, &b, fut, 500U, spin_slice_us));
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(fut));
+        const cy_arrival_t arrival = cy_arrival_move(sub);
+        TEST_ASSERT_NOT_NULL(arrival.message.content);
+        can_test_assert_message_equals(arrival.message.content, payload, sizeof(payload));
+        cy_message_refcount_dec(arrival.message.content);
+        cy_future_destroy(fut);
+    }
+
+    cy_unadvertise(pub);
+    cy_future_destroy(sub);
+    can_test_spin_pair(&a, &b, 4U, spin_slice_us);
+    can_test_node_destroy(&a);
+    can_test_node_destroy(&b);
+}
+
 static void test_api_can_reliable_publish_times_out_when_ack_is_lost(void)
 {
     const uint8_t payload[] = { 9U, 8U, 7U, 6U };
@@ -398,6 +445,7 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_api_can_reliable_publish_success);
+    RUN_TEST(test_api_can_reliable_retransmission_via_unicast_is_not_truncated);
     RUN_TEST(test_api_can_reliable_publish_times_out_when_ack_is_lost);
     RUN_TEST(test_api_can_request_response_streaming_and_reliable_response);
     RUN_TEST(test_api_can_response_rejects_invalid_remote_node_ids);

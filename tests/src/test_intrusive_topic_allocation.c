@@ -24,6 +24,7 @@ typedef struct
     size_t    subject_reader_destroy_count;
     size_t    subject_writer_destroy_count;
     size_t    async_error_count;
+    size_t    unicast_extent;
     cy_diag_t diag;
 
     subject_tracker_t active_readers;
@@ -143,8 +144,7 @@ static cy_err_t fixture_unicast_send(cy_platform_t* const   platform,
 
 static void fixture_unicast_extent_set(cy_platform_t* const platform, const size_t extent)
 {
-    (void)platform;
-    (void)extent;
+    fixture_from(platform)->unicast_extent = extent;
 }
 
 static cy_err_t fixture_spin(cy_platform_t* const platform, const cy_us_t deadline)
@@ -396,9 +396,41 @@ static void test_cy_advertise_client_validation_oom_and_extent_growth(void)
     const size_t          before = fix.cy->unicast_extent;
     cy_publisher_t* const pub    = cy_advertise_client(fix.cy, cy_str("topic/ad/ok"), before + 1U);
     TEST_ASSERT_NOT_NULL(pub);
-    TEST_ASSERT_TRUE(fix.cy->unicast_extent > before);
+    TEST_ASSERT_EQUAL_size_t(before + 1U + HEADER_BYTES, fix.unicast_extent);
     cy_unadvertise(pub);
 
+    fixture_deinit(&fix);
+}
+
+static void test_unicast_extent_fits_every_subscriber(void)
+{
+    fixture_t fix;
+    fixture_init(&fix);
+    TEST_ASSERT_EQUAL_size_t(CY_AUX_SUBJECT_EXTENT, fix.unicast_extent);
+
+    cy_future_t* const small = cy_subscribe(fix.cy, cy_str("topic/sub/small"), 1U);
+    TEST_ASSERT_NOT_NULL(small);
+    TEST_ASSERT_EQUAL_size_t(CY_AUX_SUBJECT_EXTENT, fix.unicast_extent);
+
+    // Messages may still arrive via unicast even if there is no subject reader.
+    cy_publisher_t* const pub = cy_advertise(fix.cy, cy_str("topic/sub/verbatim"));
+    TEST_ASSERT_NOT_NULL(pub);
+    fix.fail_subject_reader_new = true;
+    cy_future_t* const verbatim = cy_subscribe(fix.cy, cy_str("topic/sub/verbatim"), 1000U);
+    TEST_ASSERT_NOT_NULL(verbatim);
+    TEST_ASSERT_EQUAL_size_t(1000U + HEADER_BYTES, fix.unicast_extent);
+    fix.fail_subject_reader_new = false;
+
+    cy_future_t* const pattern = cy_subscribe_ordered(fix.cy, cy_str("topic/*/pattern"), 2000U, 0);
+    TEST_ASSERT_NOT_NULL(pattern);
+    TEST_ASSERT_EQUAL_size_t(2000U + HEADER_BYTES, fix.unicast_extent);
+
+    cy_future_destroy(pattern);
+    cy_future_destroy(verbatim);
+    cy_future_destroy(small);
+    cy_unadvertise(pub);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(fix.cy));
+    TEST_ASSERT_EQUAL_size_t(2000U + HEADER_BYTES, fix.unicast_extent);
     fixture_deinit(&fix);
 }
 
@@ -2072,6 +2104,7 @@ int main(void)
     RUN_TEST(test_cy_new_broadcast_reader_oom_drains_remap);
     RUN_TEST(test_cy_new_broadcast_writer_oom_drains_remap);
     RUN_TEST(test_cy_advertise_client_validation_oom_and_extent_growth);
+    RUN_TEST(test_unicast_extent_fits_every_subscriber);
     RUN_TEST(test_topic_new_rejects_invalid_name);
     RUN_TEST(test_topic_new_error_oom_topic_object);
     RUN_TEST(test_topic_new_error_oom_topic_name);

@@ -946,6 +946,18 @@ static void reader_grow_extent(cy_t* const cy, reader_t* const r, const size_t n
     }
 }
 
+// Any message may arrive via unicast instead of its subject, so this must fit the largest message expected by any user.
+// Currently, we only increase the extent and leave it at the max. Ideally we should also shrink it when publishers and
+// subscribers are destroyed. One way to do it without scanning all of them is to round up the extent of each to a power
+// of 2 and keep a count of how many users are at each power-of-2 level (capped 2**32): size_t users_by_extent_pow2[32];
+static void unicast_grow_extent(cy_t* const cy, const size_t new_extent)
+{
+    if (new_extent > cy->unicast_extent) {
+        cy->unicast_extent = new_extent;
+        cy->platform->vtable->unicast_extent_set(cy->platform, new_extent);
+    }
+}
+
 // =====================================================================================================================
 //                                                      TOPICS
 // =====================================================================================================================
@@ -2141,15 +2153,7 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
         pub->topic->pub_count++;
         topic_sync_implicit(pub->topic);
         CY_ASSERT(!is_implicit(pub->topic));
-        const size_t response_extent_with_header = response_extent + HEADER_BYTES;
-        if (response_extent_with_header > cy->unicast_extent) {
-            // Currently, we only increase the extent and leave it at the max. Ideally we should also shrink it when
-            // publishers are destroyed. One way to do it without scanning all publishers is to round up the extent
-            // of each to a power of 2 and keep a count of how many publishers are at each power-of-2 level (capped
-            // 2**32): size_t publisher_counts_by_extent_pow2[32];
-            cy->unicast_extent = response_extent_with_header;
-            cy->platform->vtable->unicast_extent_set(cy->platform, cy->unicast_extent);
-        }
+        unicast_grow_extent(cy, response_extent + HEADER_BYTES);
     } else {
         mem_free(cy, pub);
     }
@@ -2898,7 +2902,7 @@ cy_future_t* cy_request(cy_publisher_t* const pub,
     const bool insert_ok = future_index_insert(&fut->base, &topic->request_futures_by_tag, fut->publish->key);
     CY_ASSERT(insert_ok); // cannot fail by design, tags are per-topic unique
     (void)insert_ok;
-    future_deadline_arm(&fut->base, delivery_deadline + response_timeout);
+    future_deadline_arm(&fut->base, delivery_deadline + response_timeout); // Overflow is impractical, not checked.
 
     // Set up the publish future afterward because in theory it may trigger a callback immediately.
     cy_future_context_set(fut->publish, (cy_user_context_t){ { fut } });
@@ -3001,9 +3005,9 @@ typedef struct
     // The reordering mode ensures that the application sees a monotonically increasing sequence of message tags
     // per remote publisher.
     // If less than zero, no frame reordering will be used -- they will be ejected in the order of arrival.
-    // Otherwise, out-of-order arrivals will be interned for up to this time waiting for the missing frames
-    // to show up to fill the gaps. If the gaps are not filled within this time window, the interned frames
-    // will be ejected in the order of arrival, and the missing frames even if arrive later will be dropped.
+    // Otherwise, out-of-order arrivals will be interned while waiting for the missing frames to show up
+    // to fill the gaps. If the gaps are not filled within this time window, the interned frames will be
+    // ejected in the order of their tags, and the missing frames even if arrive later will be dropped.
     cy_us_t reordering_window;
 
     // Future will materialize with CY_ERR_LIVENESS if no new messages were seen in this time.
@@ -3254,7 +3258,7 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
 // Subscribers operating in the ordered mode use this instance, one per (remote node & topic) per subscription,
 // to enforce strictly-increasing order of message tags (modulo 2**64) from each remote node.
 //
-// Missing messages are waited for for up to the reordering_window, after which they are considered lost and the gap
+// Missing messages are waited for according to the reordering_window, then they are considered lost and the gap
 // is closed by advancing the expected tag; if missing messages show up later, they are considered late and dropped.
 // Each subscription must have its own instance because they may use different settings (e.g., reordering window).
 //
@@ -3717,7 +3721,7 @@ static size_t subscription_extent_w_overhead(const cy_topic_t* const topic)
         cpl = cpl->next;
     }
     CY_TRACE(topic->cy, "📬 %s extent=%zu", topic_repr(topic).str, total);
-    return total + HEADER_BYTES;
+    return total + HEADER_BYTES; // Overflow is impractical, not checked.
 }
 
 // Returns non-NULL on OOM, which aborts the traversal early.
@@ -3841,6 +3845,7 @@ static subscriber_t* subscribe(cy_t* const cy, const cy_str_t name, const subscr
         subscriber_destroy(sub);
         return NULL;
     }
+    unicast_grow_extent(cy, params.extent_pure + HEADER_BYTES);
     sub->verbatim = resolved.verbatim; // Cache once, is useful.
     // liveness monitoring is disabled by default
     CY_TRACE(cy,
@@ -4533,8 +4538,7 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
 
     cy->respond_futures_by_tag = NULL;
 
-    cy->unicast_extent = HEADER_BYTES + 100U; // Arbitrary initial size; will be refined when publishers are created.
-    cy->platform->vtable->unicast_extent_set(platform, cy->unicast_extent);
+    unicast_grow_extent(cy, CY_AUX_SUBJECT_EXTENT); // Increased later by publishers and subscribers.
 
     cy->ts_started             = platform->vtable->now(platform);
     cy->implicit_topic_timeout = IMPLICIT_TOPIC_DEFAULT_TIMEOUT_us;
