@@ -2900,7 +2900,7 @@ cy_future_t* cy_request(cy_publisher_t* const pub,
     const bool insert_ok = future_index_insert(&fut->base, &topic->request_futures_by_tag, fut->publish->key);
     CY_ASSERT(insert_ok); // cannot fail by design, tags are per-topic unique
     (void)insert_ok;
-    future_deadline_arm(&fut->base, delivery_deadline + response_timeout);
+    future_deadline_arm(&fut->base, delivery_deadline + response_timeout); // Overflow is impractical, not checked.
 
     // Set up the publish future afterward because in theory it may trigger a callback immediately.
     cy_future_context_set(fut->publish, (cy_user_context_t){ { fut } });
@@ -3719,7 +3719,7 @@ static size_t subscription_extent_w_overhead(const cy_topic_t* const topic)
         cpl = cpl->next;
     }
     CY_TRACE(topic->cy, "📬 %s extent=%zu", topic_repr(topic).str, total);
-    return total + HEADER_BYTES;
+    return total + HEADER_BYTES; // Overflow is impractical, not checked.
 }
 
 // Returns non-NULL on OOM, which aborts the traversal early.

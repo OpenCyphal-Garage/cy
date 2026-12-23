@@ -560,7 +560,7 @@ static void v_unicast_extent_set(cy_platform_t* const base, const size_t extent)
     // frame arrival, cause some in-progress transfers to be lost, but it's exceedingly unlikely and we normally use
     // reliable delivery for unicast. To minimize the impact, we liberally increase the size at every update.
     if (extent > owner->unicast_port.extent) {
-        owner->unicast_port.extent = extent * 2; // increase to minimize disturbance
+        owner->unicast_port.extent = extent * 2; // Minimize disturbance; overflow is impractical, not checked.
         CY_TRACE(owner->base.cy, "📏 Unicast extent increased to %zu bytes", owner->unicast_port.extent);
     }
 }
