@@ -2527,10 +2527,10 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
     return &fut->base;
 }
 
-// How many most recently received seqnos to keep in the bitmap.
-// The value is a compromise between practically possible delays and memory usage; ideally we want <=64B per remote.
-// Duplicates older than this are nacked.
-#define REQUEST_FUTURE_HISTORY 192
+// How many most recently received seqnos to keep in the bitmap; older responses are ignored, see DESIGN.md.
+// A lost response can be recovered until a response that is newer by this many is received. The server must not make
+// assumptions about this value. It is chosen to fit into a 256-byte o1heap block, which is not much for a stream.
+#define REQUEST_FUTURE_HISTORY 1536
 
 // An instance is stored per remote node that replied to a request using reliable delivery.
 // We use it to keep track of which responses have been seen and acknowledged in case our ack gets lost
@@ -2542,7 +2542,7 @@ typedef struct
     uint64_t  seqno_top;
     bitmap_t  seqno_acked[BITMAP_WORDS(REQUEST_FUTURE_HISTORY)]; // bit 0 = seqno_top, bit 1 = seqno_top-1, ...
 } request_future_remote_t;
-static_assert((sizeof(void*) > 4) || (sizeof(request_future_remote_t) <= (64 - 8)), "o1heap block spill");
+static_assert((sizeof(void*) > 4) || (sizeof(request_future_remote_t) <= (256 - 8)), "o1heap block spill");
 
 typedef struct
 {
@@ -2555,7 +2555,7 @@ typedef struct
 // Per-remote states are never removed while the future lives, assuming futures are short-lived and/or the
 // responder set is mostly constant; after handoff the record is query-only and can no longer grow. States:
 //   solo         -- remote solo_remote_id acked seqno 0; the common single-responder shape, no tree, no second alloc
-//   !solo, tree  -- promoted: per-remote bitmaps, same rule as the live path
+//   !solo, tree  -- promoted: per-remote bitmaps, answers NACK to everything that is not there
 //   !solo, NULL  -- nothing acked, answers NACK to everything
 typedef struct
 {
@@ -2606,13 +2606,6 @@ static cy_tree_t* request_future_remote_cavl_factory(void* const user)
     }
     return (cy_tree_t*)node;
 }
-
-typedef enum
-{
-    response_rx_ack,
-    response_rx_nack,
-    response_rx_silent, // Transient local drop: no ACK/NACK, keep the future pending.
-} response_rx_t;
 
 static int32_t request_ack_cavl_compare(const void* const user, const cy_tree_t* const node)
 {
@@ -2679,19 +2672,20 @@ static bool request_ack_test(const request_ack_t* const self, const uint64_t rem
            bitmap_test_bounded(remote->seqno_acked, REQUEST_FUTURE_HISTORY, remote->seqno_top - seqno);
 }
 
+// Returns true if the response should be acknowledged, false if we should stay silent.
 // Sets out_fresh iff the response is genuinely new and must reach the app.
 // The solo slot encodes exactly "R acked seqno 0", so it can only be claimed while the record is still empty.
-static response_rx_t request_ack_admit(request_ack_t* const self,
-                                       cy_topic_t* const    topic,
-                                       const uint64_t       remote_id,
-                                       const uint64_t       seqno,
-                                       bool* const          out_fresh)
+static bool request_ack_admit(request_ack_t* const self,
+                              cy_topic_t* const    topic,
+                              const uint64_t       remote_id,
+                              const uint64_t       seqno,
+                              bool* const          out_fresh)
 {
     cy_t* const cy = topic->cy;
     *out_fresh     = false;
     if (self->solo) {
         if ((self->u.solo_remote_id == remote_id) && (seqno == 0)) {
-            return response_rx_ack; // Duplicate of the inlined ack; no promotion needed.
+            return true; // Duplicate of the inlined ack; no promotion needed.
         }
         cy_tree_t*                              promoted = NULL;
         request_future_remote_factory_context_t solo_ctx = { .cy = cy, .remote_id = self->u.solo_remote_id };
@@ -2703,7 +2697,7 @@ static response_rx_t request_ack_admit(request_ack_t* const self,
                                                          request_future_remote_cavl_factory);
         if (node == NULL) {
             ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-            return response_rx_silent; // Still solo, nothing lost.
+            return false; // Still solo, nothing lost.
         }
         // A zero-allocated node means "known, nothing acked", so the inlined ack must be re-stated explicitly.
         bitmap_set(node->seqno_acked, 0); // seqno_top is already zero, and the inlined ack was for seqno 0.
@@ -2713,7 +2707,7 @@ static response_rx_t request_ack_admit(request_ack_t* const self,
         self->solo             = true;
         self->u.solo_remote_id = remote_id;
         *out_fresh             = true;
-        return response_rx_ack;
+        return true;
     }
     // Generic per-remote path: find or create the remote state, then update its seqno frontier bitmap.
     request_future_remote_factory_context_t factory_ctx = { .cy = cy, .remote_id = remote_id };
@@ -2721,7 +2715,7 @@ static response_rx_t request_ack_admit(request_ack_t* const self,
       &self->u.tree, &remote_id, request_future_remote_cavl_compare, &factory_ctx, request_future_remote_cavl_factory);
     if (remote == NULL) {
         ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-        return response_rx_silent;
+        return false;
     }
     if (seqno > remote->seqno_top) { // Pushes the frontier, need to shift the bitmap.
         bitmap_shift(remote->seqno_acked, REQUEST_FUTURE_HISTORY, (intmax_t)(seqno - remote->seqno_top));
@@ -2730,16 +2724,18 @@ static response_rx_t request_ack_admit(request_ack_t* const self,
     } else { // earlier seqno below the frontier, which might be new if delivered out of order
         const uint64_t dist = remote->seqno_top - seqno;
         if (dist >= REQUEST_FUTURE_HISTORY) {
-            return response_rx_nack; // too old, exceeds history, probably sender misbehaving, do not accept
+            // Too old, we don't know if it was accepted. An ACK could confirm a lost response; a NACK could end a live
+            // stream because it means that we are no longer listening. Silence only costs a few useless retries.
+            return false;
         }
         if (bitmap_test(remote->seqno_acked, (size_t)dist)) {
-            return response_rx_ack; // duplicate, probably lost ack
+            return true; // duplicate, probably lost ack
         }
         bitmap_set(remote->seqno_acked, (size_t)dist); // genuinely new response just arrived out of order
     }
     CY_ASSERT(remote->seqno_top >= seqno);
     *out_fresh = true;
-    return response_rx_ack;
+    return true;
 }
 
 // Hand over to the topic to answer retransmits after the future is gone. Allocation-free: dispose must be infallible.
@@ -2771,12 +2767,14 @@ static void request_publish_callback(cy_future_t* const fut)
     }
 }
 
+// Returns true if the response is accepted, now or earlier; otherwise, it should not be replied to: we may be unable to
+// accept it, but we are still listening, so a NACK would be wrong.
 // Invalidates the future because it may be destroyed.
-static response_rx_t request_on_response(request_future_t* const self,
-                                         const uint64_t          seqno,
-                                         const cy_message_ts_t   message,
-                                         const bool              reliable,
-                                         const cy_lane_t         lane)
+static bool request_on_response(request_future_t* const self,
+                                const uint64_t          seqno,
+                                const cy_message_ts_t   message,
+                                const bool              reliable,
+                                const cy_lane_t         lane)
 {
     CY_ASSERT(seqno <= SEQNO48_MASK);
     CY_ASSERT(message.timestamp >= 0);
@@ -2790,15 +2788,15 @@ static response_rx_t request_on_response(request_future_t* const self,
             self->ack = request_ack_new(cy, self->base.key);
             if (self->ack == NULL) {
                 ON_ASYNC_ERROR(cy, self->topic, CY_ERR_MEMORY);
-                return response_rx_silent;
+                return false;
             }
         }
-        bool                fresh   = false;
-        const response_rx_t verdict = request_ack_admit(self->ack, self->topic, lane.id, seqno, &fresh);
+        bool       fresh       = false;
+        const bool acknowledge = request_ack_admit(self->ack, self->topic, lane.id, seqno, &fresh);
         if (!fresh) {
-            return verdict; // Duplicate, too old, or transient failure; the application must not see it.
+            return acknowledge; // Duplicate, too old, or transient failure; the application must not see it.
         }
-        CY_ASSERT(verdict == response_rx_ack); // A fresh response is always acked; the fall-through relies on it.
+        CY_ASSERT(acknowledge); // A fresh response is always acked; the fall-through relies on it.
     }
 
     // At this point, the response is known to be unique. Rewrite the last stored response.
@@ -2815,7 +2813,7 @@ static response_rx_t request_on_response(request_future_t* const self,
     // Notify the application that a new response is available.
     self->error = CY_OK;
     future_notify(&self->base); // Invalidates self; expect disposal.
-    return response_rx_ack;
+    return true;
 }
 
 static bool request_future_done(const cy_future_t* const base)
@@ -5046,7 +5044,7 @@ void cy_on_message(cy_platform_t* const  platform,
             const uint64_t seqno       = deserialize_u48(&header[2]);
             const uint64_t hash        = deserialize_u64(&header[8]);
             const uint64_t message_tag = deserialize_u64(&header[16]);
-            // If the future is available (and topic), let it decide whether to ACK, NACK, or stay silent.
+            // If the future is available (and topic), let it decide whether to ACK or stay silent.
             // A naive solution would destroy futures immediately when the application no longer needs them
             // and nack all responses for which no live future is found, but this is not correct because in the
             // edge case when we ack a response and destroy the future immediately afterward with the subsequent loss
@@ -5056,28 +5054,24 @@ void cy_on_message(cy_platform_t* const  platform,
             // over to the topic as a compact record that outlives it and answers retransmits on its own.
             // Note that futures that acknowledged no responses leave no record since the outcome is always the
             // same -- always nack. This is an implementation detail that does not affect wire semantics of course.
-            response_rx_t     response = response_rx_nack;
-            cy_topic_t* const topic    = cy_topic_find_by_hash(cy, hash);
+            bool              listening = false;
+            bool              accepted  = false;
+            cy_topic_t* const topic     = cy_topic_find_by_hash(cy, hash);
             if (topic != NULL) {
                 request_future_t* const future =
                   (request_future_t*)future_index_lookup(topic->request_futures_by_tag, message_tag);
                 if (future != NULL) {
-                    response = request_on_response(future, seqno, message, reliable, lane);
+                    listening = true;
+                    accepted  = request_on_response(future, seqno, message, reliable, lane);
                 } else if (reliable) { // The future may be gone but its ack record may still answer for it.
                     const request_ack_t* const ack =
                       (request_ack_t*)cavl2_find(topic->request_acks_by_tag, &message_tag, request_ack_cavl_compare);
-                    response = request_ack_test(ack, lane.id, seqno) ? response_rx_ack : response_rx_nack;
+                    accepted = request_ack_test(ack, lane.id, seqno);
                 }
             }
-            if (reliable && (response != response_rx_silent)) {
-                send_response_ack(cy,
-                                  lane,
-                                  message_tag,
-                                  seqno,
-                                  tag,
-                                  hash,
-                                  response == response_rx_ack,
-                                  message.timestamp + ACK_TX_TIMEOUT);
+            if (reliable && (accepted || !listening)) {
+                send_response_ack(
+                  cy, lane, message_tag, seqno, tag, hash, accepted, message.timestamp + ACK_TX_TIMEOUT);
             }
             break;
         }

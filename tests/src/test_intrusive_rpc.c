@@ -784,7 +784,7 @@ static void test_request_on_response_best_effort_overwrite_and_callback(void)
     const cy_lane_t lane_b = make_lane(99U);
 
     const cy_message_ts_t first = make_message(&fixture, fixture.now + 10U, 1U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 7U, first, false, lane_a));
+    TEST_ASSERT_TRUE(request_on_response(fut, 7U, first, false, lane_a));
     TEST_ASSERT_EQUAL_size_t(callback_base + 1U, cap.count);
     TEST_ASSERT_TRUE(cap.last_done);
     TEST_ASSERT_EQUAL_INT(CY_OK, cap.last_error);
@@ -797,7 +797,7 @@ static void test_request_on_response_best_effort_overwrite_and_callback(void)
     assert_message_counters(0U, 1U);
 
     const cy_message_ts_t second = make_message(&fixture, fixture.now + 20U, 2U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, second, false, lane_b));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, second, false, lane_b));
     TEST_ASSERT_EQUAL_size_t(callback_base + 2U, cap.count);
     TEST_ASSERT_TRUE(cap.last_done);
     TEST_ASSERT_EQUAL_INT(CY_OK, cap.last_error);
@@ -830,7 +830,7 @@ static void test_request_future_destroy_releases_last_response(void)
     const cy_lane_t   lane = make_lane(77U);
 
     const cy_message_ts_t msg = make_message(&fixture, fixture.now + 5U, 0x31U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 1U, msg, false, lane));
+    TEST_ASSERT_TRUE(request_on_response(fut, 1U, msg, false, lane));
     cy_message_refcount_dec(msg.content); // release local copy
     assert_message_counters(0U, 1U);
 
@@ -850,8 +850,8 @@ static void test_request_future_dispose_hands_over_and_releases_last_response(vo
     const cy_lane_t   lane = make_lane(88U);
 
     const cy_message_ts_t msg = make_message(&fixture, fixture.now + 6U, 0x41U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 9U, msg, true, lane)); // creates the ack record
-    cy_message_refcount_dec(msg.content);                                                  // release local copy
+    TEST_ASSERT_TRUE(request_on_response(fut, 9U, msg, true, lane)); // creates the ack record
+    cy_message_refcount_dec(msg.content);                            // release local copy
     assert_message_counters(0U, 1U);
     TEST_ASSERT_NOT_NULL(fut->ack);
 
@@ -881,35 +881,37 @@ static void test_request_on_response_reliable_dedup_and_ordering(void)
     cy_topic_t        topic;
     request_future_t* fut  = make_request_future(&fixture, &topic, UINT64_C(1002), 20000);
     const cy_lane_t   lane = make_lane(123U);
+    const uint64_t    top  = REQUEST_FUTURE_HISTORY + 100U;
 
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 10U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 300U, msg, true, lane));
+    TEST_ASSERT_TRUE(request_on_response(fut, top, msg, true, lane));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(1U, fut->response_count);
 
     request_future_remote_t* const remote = request_remote_find(fut, lane.id);
     TEST_ASSERT_NOT_NULL(remote);
-    TEST_ASSERT_EQUAL_UINT64(300U, remote->seqno_top);
+    TEST_ASSERT_EQUAL_UINT64(top, remote->seqno_top);
     TEST_ASSERT_TRUE(bitmap_test(remote->seqno_acked, 0U));
 
     msg = make_message(&fixture, fixture.now + 2U, 11U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 300U, msg, true, lane)); // duplicate
+    TEST_ASSERT_TRUE(request_on_response(fut, top, msg, true, lane)); // duplicate
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(1U, fut->response_count);
 
     msg = make_message(&fixture, fixture.now + 3U, 12U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 299U, msg, true, lane)); // out-of-order new
+    TEST_ASSERT_TRUE(request_on_response(fut, top - 1U, msg, true, lane)); // out-of-order new
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(2U, fut->response_count);
     TEST_ASSERT_TRUE(bitmap_test(remote->seqno_acked, 1U));
 
     msg = make_message(&fixture, fixture.now + 4U, 13U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 299U, msg, true, lane)); // duplicate
+    TEST_ASSERT_TRUE(request_on_response(fut, top - 1U, msg, true, lane)); // duplicate
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(2U, fut->response_count);
 
     msg = make_message(&fixture, fixture.now + 5U, 14U);
-    TEST_ASSERT_EQUAL_INT(response_rx_nack, request_on_response(fut, 108U, msg, true, lane)); // too old
+    TEST_ASSERT_FALSE( // too old, neither ACK nor NACK would be truthful
+      request_on_response(fut, top - REQUEST_FUTURE_HISTORY, msg, true, lane));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(2U, fut->response_count);
 
@@ -935,7 +937,7 @@ static void test_request_ack_record_ack_seen_nack_unseen(void)
     request_future_t* fut = make_indexed_request_future(&fixture, &topic, message_tag, 20000, topic_hash);
 
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 20U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 5U, msg, true, make_lane(remote_id)));
+    TEST_ASSERT_TRUE(request_on_response(fut, 5U, msg, true, make_lane(remote_id)));
     cy_message_refcount_dec(msg.content);
 
     cy_future_destroy(&fut->base); // `fut` is freed here; only the record survives.
@@ -998,7 +1000,7 @@ static void test_request_ack_solo_claim_and_duplicate(void)
 
     cy_message_ts_t msg          = make_message(&fixture, fixture.now + 1U, 1U);
     const size_t    frags_before = guarded_heap_allocated_fragments(&fixture.heap);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, lane));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, lane));
     const size_t frags_after = guarded_heap_allocated_fragments(&fixture.heap);
     cy_message_refcount_dec(msg.content); // release before asserting so a failure cannot leak into tearDown
     TEST_ASSERT_EQUAL_size_t(frags_before + 1U, frags_after); // the record only -- no per-remote node
@@ -1007,7 +1009,7 @@ static void test_request_ack_solo_claim_and_duplicate(void)
 
     // A duplicate of seqno 0 is acked straight from the inlined slot and must not promote.
     msg = make_message(&fixture, fixture.now + 2U, 2U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, lane));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, lane));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_TRUE(request_ack_is_solo(fut, lane.id));
     TEST_ASSERT_EQUAL_UINT64(1U, fut->response_count); // deduplicated, the app saw it once
@@ -1037,12 +1039,12 @@ static void test_request_ack_solo_promotes_same_remote(void)
     const cy_lane_t   lane = make_lane(0xA2U);
 
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 1U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, lane));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, lane));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_TRUE(request_ack_is_solo(fut, lane.id));
 
     msg = make_message(&fixture, fixture.now + 2U, 2U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 3U, msg, true, lane));
+    TEST_ASSERT_TRUE(request_on_response(fut, 3U, msg, true, lane));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_FALSE(request_ack_is_solo(fut, lane.id));
     const request_future_remote_t* const remote = request_remote_find(fut, lane.id);
@@ -1055,7 +1057,7 @@ static void test_request_ack_solo_promotes_same_remote(void)
 
     // The original seqno-0 ack is still honoured after promotion.
     msg = make_message(&fixture, fixture.now + 3U, 3U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, lane));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, lane));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(2U, fut->response_count); // seqno 0 and 3 only
 
@@ -1077,12 +1079,12 @@ static void test_request_ack_solo_promotes_second_remote(void)
     const cy_lane_t   s   = make_lane(0xB3U);
 
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 1U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, r));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, r));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_TRUE(request_ack_is_solo(fut, r.id));
 
     msg = make_message(&fixture, fixture.now + 2U, 2U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, s));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, s));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_FALSE(request_ack_is_solo(fut, r.id));
 
@@ -1097,10 +1099,10 @@ static void test_request_ack_solo_promotes_second_remote(void)
 
     // Both remotes' seqno-0 acks survive.
     msg = make_message(&fixture, fixture.now + 3U, 3U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, r));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, r));
     cy_message_refcount_dec(msg.content);
     msg = make_message(&fixture, fixture.now + 4U, 4U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, s));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, s));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(2U, fut->response_count);
 
@@ -1110,13 +1112,13 @@ static void test_request_ack_solo_promotes_second_remote(void)
     fixture_assert_clean(&fixture);
 }
 
-// bitmap_shift() resets the whole bitmap when the jump is >= REQUEST_FUTURE_HISTORY. 191 keeps the old ack,
-// 192 drops it. This is the shift-side boundary, distinct from the receive-side dist>=192 rejection.
-static void test_request_ack_shift_boundary_191_192(void)
+// bitmap_shift() resets the whole bitmap when the jump is >= REQUEST_FUTURE_HISTORY. One less keeps the old ack.
+// This is the shift-side boundary, distinct from the receive-side rejection of old responses.
+static void test_request_ack_shift_boundary(void)
 {
     for (unsigned k = 0; k < 2U; k++) {
         const uint64_t jump   = (k == 0U) ? (REQUEST_FUTURE_HISTORY - 1U) : REQUEST_FUTURE_HISTORY;
-        const bool     expect = (k == 0U); // 191 -> still acked; 192 -> forgotten
+        const bool     expect = (k == 0U); // still acked vs. forgotten
         fixture_t      fixture;
         fixture_init(&fixture);
 
@@ -1125,11 +1127,11 @@ static void test_request_ack_shift_boundary_191_192(void)
         const cy_lane_t   lane = make_lane(0xA4U);
 
         cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 1U);
-        TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, lane));
+        TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, lane));
         cy_message_refcount_dec(msg.content);
 
         msg = make_message(&fixture, fixture.now + 2U, 2U);
-        TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, jump, msg, true, lane));
+        TEST_ASSERT_TRUE(request_on_response(fut, jump, msg, true, lane));
         cy_message_refcount_dec(msg.content);
         const request_future_remote_t* const remote = request_remote_find(fut, lane.id);
         TEST_ASSERT_NOT_NULL(remote);
@@ -1137,11 +1139,16 @@ static void test_request_ack_shift_boundary_191_192(void)
         TEST_ASSERT_EQUAL_INT(expect, bitmap_test_bounded(remote->seqno_acked, REQUEST_FUTURE_HISTORY, jump));
 
         msg = make_message(&fixture, fixture.now + 3U, 3U);
-        TEST_ASSERT_EQUAL_INT(expect ? response_rx_ack : response_rx_nack,
-                              request_on_response(fut, 0U, msg, true, lane));
+        TEST_ASSERT_EQUAL_INT(expect, request_on_response(fut, 0U, msg, true, lane));
         cy_message_refcount_dec(msg.content);
+        TEST_ASSERT_EQUAL_UINT64(2U, fut->response_count);
 
+        // Once the request is gone, the forgotten response is no longer ambiguous for the server: we are not listening.
         cy_future_destroy(&fut->base);
+        const request_ack_t* const ack = (request_ack_t*)topic.request_acks_by_tag;
+        TEST_ASSERT_NOT_NULL(ack);
+        TEST_ASSERT_EQUAL(expect, request_ack_test(ack, lane.id, 0U));
+        TEST_ASSERT_TRUE(request_ack_test(ack, lane.id, jump));
         reap_request_acks(&fixture, &topic);
         fixture_assert_clean(&fixture);
     }
@@ -1160,7 +1167,7 @@ static void test_request_ack_promotion_oom_preserves_state(void)
     const cy_lane_t   s   = make_lane(0xB5U);
 
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 1U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, r));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, r));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_TRUE(request_ack_is_solo(fut, r.id));
     const cy_us_t deadline_base = fut->base.timeout.deadline;
@@ -1168,7 +1175,7 @@ static void test_request_ack_promotion_oom_preserves_state(void)
     // (a) Same-remote promotion fails on the reconstruction allocation -> silent, still solo, ack intact.
     fixture_fail_alloc_size(&fixture, sizeof(request_future_remote_t), 1U);
     msg = make_message(&fixture, fixture.now + 2U, 2U);
-    TEST_ASSERT_EQUAL_INT(response_rx_silent, request_on_response(fut, 7U, msg, true, r));
+    TEST_ASSERT_FALSE(request_on_response(fut, 7U, msg, true, r));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size_count);
     TEST_ASSERT_EQUAL_size_t(1U, fixture.async_error_count);
@@ -1180,7 +1187,7 @@ static void test_request_ack_promotion_oom_preserves_state(void)
     // (b) Second-remote promotion fails while reconstructing the solo node -> silent, still solo.
     fixture_fail_alloc_size(&fixture, sizeof(request_future_remote_t), 1U);
     msg = make_message(&fixture, fixture.now + 3U, 3U);
-    TEST_ASSERT_EQUAL_INT(response_rx_silent, request_on_response(fut, 0U, msg, true, s));
+    TEST_ASSERT_FALSE(request_on_response(fut, 0U, msg, true, s));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size_count);
     TEST_ASSERT_EQUAL_size_t(2U, fixture.async_error_count);
@@ -1190,7 +1197,7 @@ static void test_request_ack_promotion_oom_preserves_state(void)
     //     and the solo remote's ack survives losslessly. The naive migration order would lose it here.
     fixture_fail_alloc_size_after(&fixture, sizeof(request_future_remote_t), 1U, 1U);
     msg = make_message(&fixture, fixture.now + 4U, 4U);
-    TEST_ASSERT_EQUAL_INT(response_rx_silent, request_on_response(fut, 0U, msg, true, s));
+    TEST_ASSERT_FALSE(request_on_response(fut, 0U, msg, true, s));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size_count);
     TEST_ASSERT_EQUAL_size_t(3U, fixture.async_error_count);
@@ -1202,11 +1209,11 @@ static void test_request_ack_promotion_oom_preserves_state(void)
 
     // (d) Retry after the partial promotion converges, and R's original ack is still honoured.
     msg = make_message(&fixture, fixture.now + 5U, 5U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, s));
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, s));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_NOT_NULL(request_remote_find(fut, s.id));
     msg = make_message(&fixture, fixture.now + 6U, 6U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fut, 0U, msg, true, r)); // duplicate -> ack
+    TEST_ASSERT_TRUE(request_on_response(fut, 0U, msg, true, r)); // duplicate -> ack
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_UINT64(2U, fut->response_count); // R@0 and S@0
 
@@ -1228,7 +1235,7 @@ static void test_request_ack_none_state_not_retained(void)
 
     fixture_fail_alloc_size(&fixture, sizeof(request_future_remote_t), 1U);
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 1U);
-    TEST_ASSERT_EQUAL_INT(response_rx_silent, request_on_response(fut, 5U, msg, true, lane)); // seqno > 0
+    TEST_ASSERT_FALSE(request_on_response(fut, 5U, msg, true, lane)); // seqno > 0
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size_count);
     TEST_ASSERT_EQUAL_size_t(1U, fixture.async_error_count);
@@ -1263,10 +1270,10 @@ static void test_request_ack_expiry_order_follows_disposal(void)
     TEST_ASSERT_TRUE(insert_ok);
 
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 1U, 1U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fa, 0U, msg, true, make_lane(0xC1U)));
+    TEST_ASSERT_TRUE(request_on_response(fa, 0U, msg, true, make_lane(0xC1U)));
     cy_message_refcount_dec(msg.content);
     msg = make_message(&fixture, fixture.now + 2U, 2U);
-    TEST_ASSERT_EQUAL_INT(response_rx_ack, request_on_response(fb, 0U, msg, true, make_lane(0xC2U)));
+    TEST_ASSERT_TRUE(request_on_response(fb, 0U, msg, true, make_lane(0xC2U)));
     cy_message_refcount_dec(msg.content);
 
     // Dispose in the reverse order and advance the clock in between, so dead_at differs.
@@ -1311,7 +1318,7 @@ static void test_request_on_response_reliable_oom_stays_pending_silent(void)
     // ack record itself. Failing sizeof(request_future_remote_t) here would not fire at all.
     cy_message_ts_t msg = make_message(&fixture, fixture.now + 10U, 30U);
     fixture_fail_alloc_size(&fixture, sizeof(request_ack_t), 1U);
-    TEST_ASSERT_EQUAL_INT(response_rx_silent, request_on_response(fut, 0U, msg, true, make_lane(1000U)));
+    TEST_ASSERT_FALSE(request_on_response(fut, 0U, msg, true, make_lane(1000U)));
     cy_message_refcount_dec(msg.content);
     TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size_count); // the injection was consumed, not absorbed elsewhere
 
@@ -1573,7 +1580,7 @@ int main(void)
     RUN_TEST(test_request_ack_solo_claim_and_duplicate);
     RUN_TEST(test_request_ack_solo_promotes_same_remote);
     RUN_TEST(test_request_ack_solo_promotes_second_remote);
-    RUN_TEST(test_request_ack_shift_boundary_191_192);
+    RUN_TEST(test_request_ack_shift_boundary);
     RUN_TEST(test_request_ack_promotion_oom_preserves_state);
     RUN_TEST(test_request_ack_none_state_not_retained);
     RUN_TEST(test_request_ack_expiry_order_follows_disposal);
