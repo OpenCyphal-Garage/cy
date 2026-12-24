@@ -544,55 +544,20 @@ static size_t bitmap_clz(const bitmap_t* const bitmap, const size_t bit_count)
     return bit_count;
 }
 
-// Shift left or right by the specified number of bits. Newly inserted bits are zeroed.
-// Positive amount shifts left, negative amount shifts right.
-static void bitmap_shift(bitmap_t* const bitmap, const size_t bit_count, const intmax_t shift_amount)
+// Shift left by the specified number of bits. Newly inserted bits are zeroed. The bit count must be a multiple of 64.
+static void bitmap_shift(bitmap_t* const bitmap, const size_t bit_count, const uint64_t amount)
 {
-    if ((bitmap != NULL) && (bit_count > 0U) && (shift_amount != 0)) {
-        const size_t words = BITMAP_WORDS(bit_count);
-        CY_ASSERT(words > 0U);
-        // Ignore non-existent bits in the tail word on input and output to prevent leakage.
-        const size_t tail = bit_count % 64U;
-        if (tail > 0U) {
-            bitmap[words - 1U] &= (1ULL << tail) - 1ULL;
-        }
-        // Compute absolute shift safely even for INT64_MIN.
-        const uintmax_t shift_mag =
-          (shift_amount >= 0) ? (uintmax_t)shift_amount : ((uintmax_t)(-(shift_amount + 1)) + 1U);
-        if (shift_mag >= bit_count) {
-            bitmap_reset(bitmap, bit_count);
-            return;
-        }
-        const size_t whole_words = (size_t)(shift_mag / 64U);
-        const size_t part_bits   = (size_t)(shift_mag % 64U);
-        if (shift_amount > 0) { // Left shift.
-            if (whole_words > 0U) {
-                for (size_t i = words; i-- > 0U;) {
-                    bitmap[i] = (i >= whole_words) ? bitmap[i - whole_words] : 0U;
-                }
-            }
-            if (part_bits > 0U) {
-                for (size_t i = words; i-- > 0U;) {
-                    const bitmap_t carry = (i > 0U) ? (bitmap[i - 1U] >> (64U - part_bits)) : 0U;
-                    bitmap[i]            = (bitmap[i] << part_bits) | carry;
-                }
-            }
-        } else { // Right shift.
-            if (whole_words > 0U) {
-                for (size_t i = 0U; i < words; i++) {
-                    bitmap[i] = ((i + whole_words) < words) ? bitmap[i + whole_words] : 0U;
-                }
-            }
-            if (part_bits > 0U) {
-                for (size_t i = 0U; i < words; i++) {
-                    const bitmap_t carry = ((i + 1U) < words) ? (bitmap[i + 1U] << (64U - part_bits)) : 0U;
-                    bitmap[i]            = (bitmap[i] >> part_bits) | carry;
-                }
-            }
-        }
-        if (tail > 0U) {
-            bitmap[words - 1U] &= (1ULL << tail) - 1ULL;
-        }
+    CY_ASSERT((bitmap != NULL) && ((bit_count % 64U) == 0U));
+    if (amount >= bit_count) {
+        bitmap_reset(bitmap, bit_count);
+        return;
+    }
+    const size_t whole_words = (size_t)(amount / 64U);
+    const size_t part_bits   = (size_t)(amount % 64U);
+    for (size_t i = BITMAP_WORDS(bit_count); i-- > 0U;) {
+        const bitmap_t here  = (i >= whole_words) ? bitmap[i - whole_words] : 0U;
+        const bitmap_t carry = (i > whole_words) ? bitmap[i - whole_words - 1U] : 0U;
+        bitmap[i]            = (part_bits > 0U) ? ((here << part_bits) | (carry >> (64U - part_bits))) : here;
     }
 }
 
@@ -2767,7 +2732,7 @@ static bool request_ack_admit(request_ack_t* const self,
         return false;
     }
     if (seqno > remote->seqno_top) { // Pushes the frontier, need to shift the bitmap.
-        bitmap_shift(remote->seqno_acked, REQUEST_FUTURE_HISTORY, (intmax_t)(seqno - remote->seqno_top));
+        bitmap_shift(remote->seqno_acked, REQUEST_FUTURE_HISTORY, seqno - remote->seqno_top);
         bitmap_set(remote->seqno_acked, 0); // 0th bit is always set, redundant but simple
         remote->seqno_top = seqno;
     } else { // earlier seqno below the frontier, which might be new if delivered out of order
@@ -3170,7 +3135,7 @@ static void subscriber_notify_error(subscriber_t* const self, const cy_err_t err
 // --------------------------------------------------------------------------------------------------------------------
 // RELIABLE MESSAGE DEDUPLICATION TO MITIGATE ACK LOSS
 
-// Must be a multiple of 64. Older messages are refused because we don't know if they are duplicates, see DESIGN.md.
+// Older messages are refused because we don't know if they are duplicates, see DESIGN.md.
 // A lost message can be recovered until a reliable message that is newer by this many is received; best-effort messages
 // on the same topic are counted as well.
 // Shouldn't be too large because every update requires bit shifting throughout; the cost is about 500 cycles more on a
@@ -3234,12 +3199,8 @@ static void dedup_commit(dedup_t* const self, const uint64_t tag)
     if (rev < DEDUP_HISTORY) {            // Out-of-order but within the window.
         CY_ASSERT(!bitmap_test(self->bitmap, (size_t)rev));
         bitmap_set(self->bitmap, (size_t)rev);
-    } else { // Push the frontier or reset.
-        if (fwd < DEDUP_HISTORY) {
-            bitmap_shift(self->bitmap, DEDUP_HISTORY, (intmax_t)fwd);
-        } else {
-            bitmap_reset(self->bitmap, DEDUP_HISTORY); // Large jump forward or session restart.
-        }
+    } else { // Push the frontier. A large jump or a session restart clears the bitmap.
+        bitmap_shift(self->bitmap, DEDUP_HISTORY, fwd);
         self->tag = tag;
         bitmap_set(self->bitmap, 0);
     }

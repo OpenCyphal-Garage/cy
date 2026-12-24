@@ -297,17 +297,12 @@ static void bitmap_ref_set(bitmap_t* const bitmap, const size_t bit)
 static void bitmap_ref_shift(bitmap_t* const       out,
                              const bitmap_t* const in,
                              const size_t          bit_count,
-                             const ptrdiff_t       shift_amount)
+                             const uint64_t        shift_amount)
 {
     const size_t words = BITMAP_WORDS(bit_count);
     memset(out, 0, words * sizeof(out[0]));
-    if ((bit_count == 0U) || (shift_amount == 0)) {
-        memcpy(out, in, words * sizeof(out[0]));
-        return;
-    }
     for (size_t dst = 0U; dst < bit_count; dst++) {
-        const ptrdiff_t src = (ptrdiff_t)dst - shift_amount;
-        if ((src >= 0) && ((size_t)src < bit_count) && bitmap_ref_test(in, (size_t)src)) {
+        if ((dst >= shift_amount) && bitmap_ref_test(in, dst - (size_t)shift_amount)) {
             bitmap_ref_set(out, dst);
         }
     }
@@ -323,11 +318,11 @@ static void assert_bitmap_words_equal(const bitmap_t* const expected,
     }
 }
 
-static void assert_bitmap_shift_case(const size_t    bit_count,
-                                     const ptrdiff_t shift_amount,
-                                     const bitmap_t  word0,
-                                     const bitmap_t  word1,
-                                     const bitmap_t  word2)
+static void assert_bitmap_shift_case(const size_t   bit_count,
+                                     const uint64_t shift_amount,
+                                     const bitmap_t word0,
+                                     const bitmap_t word1,
+                                     const bitmap_t word2)
 {
     bitmap_t source[3]   = { word0, word1, word2 };
     bitmap_t actual[3]   = { word0, word1, word2 };
@@ -434,66 +429,38 @@ static void test_bitmap_clz_branch_matrix(void)
     TEST_ASSERT_EQUAL_size_t(69U, bitmap_clz(bm128, 128U));
 }
 
-static void test_bitmap_shift_guard_noop_paths(void)
+static void test_bitmap_shift_empty_is_noop(void)
 {
-    bitmap_t bm[3]       = { UINT64_C(0xAAAAAAAAAAAAAAAA), UINT64_C(0x0123456789ABCDEF), UINT64_C(0xFEDCBA9876543210) };
-    bitmap_t snapshot[3] = { bm[0], bm[1], bm[2] };
-
-    bitmap_shift(NULL, 130U, 1);
-
-    bitmap_shift(bm, 0U, 1);
-    TEST_ASSERT_EQUAL_UINT64(snapshot[0], bm[0]);
-    TEST_ASSERT_EQUAL_UINT64(snapshot[1], bm[1]);
-    TEST_ASSERT_EQUAL_UINT64(snapshot[2], bm[2]);
-
-    bitmap_shift(bm, 130U, 0);
-    TEST_ASSERT_EQUAL_UINT64(snapshot[0], bm[0]);
-    TEST_ASSERT_EQUAL_UINT64(snapshot[1], bm[1]);
-    TEST_ASSERT_EQUAL_UINT64(snapshot[2], bm[2]);
+    bitmap_t bm[1] = { UINT64_C(0xAAAAAAAAAAAAAAAA) };
+    bitmap_shift(bm, 0U, 0U);
+    bitmap_shift(bm, 0U, 1U);
+    TEST_ASSERT_EQUAL_UINT64(UINT64_C(0xAAAAAAAAAAAAAAAA), bm[0]);
 }
 
 static void test_bitmap_shift_large_shift_clears_bitmap(void)
 {
-    bitmap_t bm[3] = { UINT64_C(0xAAAAAAAAAAAAAAAA), UINT64_C(0x0123456789ABCDEF), UINT64_C(0xFFFFFFFFFFFFFFFF) };
-
-    bitmap_shift(bm, 130U, 130);
-    TEST_ASSERT_EQUAL_UINT64(0U, bm[0]);
-    TEST_ASSERT_EQUAL_UINT64(0U, bm[1]);
-    TEST_ASSERT_EQUAL_UINT64(0U, bm[2]);
-
-    bm[0] = UINT64_C(0xAAAAAAAAAAAAAAAA);
-    bm[1] = UINT64_C(0x0123456789ABCDEF);
-    bm[2] = UINT64_C(0xFFFFFFFFFFFFFFFF);
-    bitmap_shift(bm, 130U, -130);
-    TEST_ASSERT_EQUAL_UINT64(0U, bm[0]);
-    TEST_ASSERT_EQUAL_UINT64(0U, bm[1]);
-    TEST_ASSERT_EQUAL_UINT64(0U, bm[2]);
+    static const uint64_t amounts[] = { 192U, 193U, UINT64_C(1) << 32U, (UINT64_C(1) << 32U) + 1U, UINT64_MAX };
+    for (size_t i = 0U; i < (sizeof(amounts) / sizeof(amounts[0])); i++) {
+        bitmap_t bm[3] = { UINT64_C(0xAAAAAAAAAAAAAAAA), UINT64_C(0x0123456789ABCDEF), UINT64_C(0xFFFFFFFFFFFFFFFF) };
+        bitmap_shift(bm, 192U, amounts[i]);
+        TEST_ASSERT_EQUAL_UINT64(0U, bm[0]);
+        TEST_ASSERT_EQUAL_UINT64(0U, bm[1]);
+        TEST_ASSERT_EQUAL_UINT64(0U, bm[2]);
+    }
 }
 
-static void test_bitmap_shift_left_branch_matrix(void)
+static void test_bitmap_shift_exhaustive(void)
 {
-    const bitmap_t word0 = UINT64_C(0x0123456789ABCDEF);
-    const bitmap_t word1 = UINT64_C(0x0FEDCBA987654321);
-    const bitmap_t word2 = UINT64_C(0xFFFFFFFFFFFFFFFF);
-
-    assert_bitmap_shift_case(130U, 1, word0, word1, word2);
-    assert_bitmap_shift_case(130U, 64, word0, word1, word2);
-    assert_bitmap_shift_case(130U, 65, word0, word1, word2);
-    assert_bitmap_shift_case(128U, 1, word0, word1, word2);
-    assert_bitmap_shift_case(128U, 64, word0, word1, word2);
-}
-
-static void test_bitmap_shift_right_branch_matrix(void)
-{
-    const bitmap_t word0 = UINT64_C(0x0123456789ABCDEF);
-    const bitmap_t word1 = UINT64_C(0x0FEDCBA987654321);
-    const bitmap_t word2 = UINT64_C(0xFFFFFFFFFFFFFFFF);
-
-    assert_bitmap_shift_case(130U, -1, word0, word1, word2);
-    assert_bitmap_shift_case(130U, -64, word0, word1, word2);
-    assert_bitmap_shift_case(130U, -65, word0, word1, word2);
-    assert_bitmap_shift_case(128U, -1, word0, word1, word2);
-    assert_bitmap_shift_case(128U, -64, word0, word1, word2);
+    static const size_t bit_counts[] = { 64U, 128U, 192U };
+    for (size_t i = 0U; i < (sizeof(bit_counts) / sizeof(bit_counts[0])); i++) {
+        for (uint64_t amount = 0U; amount <= 200U; amount++) {
+            assert_bitmap_shift_case(bit_counts[i],
+                                     amount,
+                                     UINT64_C(0x8123456789ABCDEF),
+                                     UINT64_C(0x8FEDCBA987654321),
+                                     UINT64_C(0xFFFFFFFFFFFFFFFF));
+        }
+    }
 }
 
 static void test_internal_helpers_branch_matrix(void)
@@ -604,10 +571,9 @@ int main(void)
     RUN_TEST(test_bitmap_new_zero_init_and_oom);
     RUN_TEST(test_bitmap_set_clear_test_cross_word);
     RUN_TEST(test_bitmap_clz_branch_matrix);
-    RUN_TEST(test_bitmap_shift_guard_noop_paths);
+    RUN_TEST(test_bitmap_shift_empty_is_noop);
     RUN_TEST(test_bitmap_shift_large_shift_clears_bitmap);
-    RUN_TEST(test_bitmap_shift_left_branch_matrix);
-    RUN_TEST(test_bitmap_shift_right_branch_matrix);
+    RUN_TEST(test_bitmap_shift_exhaustive);
     RUN_TEST(test_internal_helpers_branch_matrix);
     RUN_TEST(test_reader_grow_extent_with_larger_extent);
     return UNITY_END();
