@@ -111,9 +111,12 @@ struct cy_tree_t
 // A log is kept per publishing remote and topic; it takes a 256-byte o1heap block on 32-bit platforms.
 // Small values introduce the risk of delivering the same message twice after a loss of connectivity. Values that are
 // not several times greater than ACK_TIMEOUT_MAX introduce this risk even if only a few packets are lost. Values above
-// SESSION_LIFETIME may not be honored because the state is destroyed along with its topic.
+// SESSION_LIFETIME are not allowed because the state is destroyed along with its topic.
 #ifndef CY_CONFIG_DEDUP_RETENTION_us
 #define CY_CONFIG_DEDUP_RETENTION_us SESSION_LIFETIME
+#endif
+#if (CY_CONFIG_DEDUP_RETENTION_us) > SESSION_LIFETIME
+#error "CY_CONFIG_DEDUP_RETENTION_us is too large"
 #endif
 
 // How long completed reliable-request ACK state is retained to answer retransmits.
@@ -127,9 +130,12 @@ struct cy_tree_t
 // Small values introduce the risk of the server reading a NACK for a retried reliable response where the original
 // response was an ACK; some applications, in particular those that don't use streaming, are tolerant to this which
 // enables memory savings.
-// Values above SESSION_LIFETIME may not be honored because the state is destroyed along with its topic.
+// Values above SESSION_LIFETIME are not allowed because the state is destroyed along with its topic.
 #ifndef CY_CONFIG_REQUEST_ACK_RETENTION_us
 #define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME
+#endif
+#if (CY_CONFIG_REQUEST_ACK_RETENTION_us) > SESSION_LIFETIME
+#error "CY_CONFIG_REQUEST_ACK_RETENTION_us is too large"
 #endif
 
 // Largest backward monotonic-counter jump still treated as delayed traffic from the current session.
