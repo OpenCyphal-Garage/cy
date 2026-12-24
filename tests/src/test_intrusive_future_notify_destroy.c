@@ -561,6 +561,44 @@ static void test_publish_notify_pending_lag_destroy(void)
     fixture_deinit(&fixture);
 }
 
+// If there are too many newer messages, the subscribers would mistake a retry for a restart of the publisher and
+// deliver the message again every time, while the publisher would ignore their acks.
+static void test_publish_gives_up_beyond_max_lag(void)
+{
+    fixture_t fixture;
+    fixture_init(&fixture);
+
+    cy_publisher_t* const pub = cy_advertise(fixture.cy, cy_str("notify/publish/max_lag"));
+    TEST_ASSERT_NOT_NULL(pub);
+    cy_priority_set(pub, cy_prio_exceptional);
+    const cy_bytes_t   msg      = { .size = 1U, .data = "L", .next = NULL };
+    const cy_us_t      deadline = fixture.now + (1000 * MEGA);
+    cy_future_t* const fut      = cy_publish_reliable(pub, deadline, msg);
+    TEST_ASSERT_NOT_NULL(fut);
+
+    // There must be a margin because newer messages may overtake the retry.
+    cy_publisher_topic(pub)->pub_seqno = SESSION_COUNTER_MAX_BACKWARD_LAG / 2U;
+    for (cy_us_t timeout = cy_ack_timeout(pub); timeout < (100 * KILO); timeout *= 2) {
+        TEST_ASSERT_EQUAL_INT64(timeout, ((const publish_future_t*)fut)->ack_timeout);
+        fixture.last_multicast_header = 0xFFU;
+        fixture_spin_to(&fixture, fixture.now + timeout);
+        TEST_ASSERT_EQUAL_UINT8(header_msg_rel, fixture.last_multicast_header);
+        TEST_ASSERT_FALSE(cy_future_done(fut));
+    }
+
+    cy_publisher_topic(pub)->pub_seqno++;
+    fixture.last_multicast_header = 0xFFU;
+    fixture_spin_to(&fixture, fixture.now + MEGA);
+    TEST_ASSERT_NOT_EQUAL_UINT8(header_msg_rel, fixture.last_multicast_header);
+    TEST_ASSERT_TRUE(cy_future_done(fut));
+    TEST_ASSERT_TRUE(fixture.now < deadline);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(fut));
+
+    cy_future_destroy(fut);
+    cy_unadvertise(pub);
+    fixture_deinit(&fixture);
+}
+
 static void test_publish_callback_set_after_done_immediate_destroy(void)
 {
     fixture_t fixture;
@@ -1400,6 +1438,7 @@ int main(void)
     RUN_TEST(test_publish_notify_timeout_completion_destroy);
     RUN_TEST(test_publish_notify_pending_media_error_destroy);
     RUN_TEST(test_publish_notify_pending_lag_destroy);
+    RUN_TEST(test_publish_gives_up_beyond_max_lag);
     RUN_TEST(test_publish_callback_set_after_done_immediate_destroy);
     RUN_TEST(test_request_notify_publish_pending_error_destroy);
     RUN_TEST(test_request_notify_publish_done_fatal_destroy);

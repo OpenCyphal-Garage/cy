@@ -257,6 +257,16 @@ If the client leaves, it sends a NACK for anything that it does not remember acc
 
 A server could save some traffic by not retrying the responses that the client is unlikely to accept. Cy does not do that because it would have to guess what the client remembers, and a wrong guess means giving up on a response that could have been delivered. The tradeoff is that after a long loss of connectivity, the old responses are retried in vain until their deadlines.
 
+#### Messages
+
+A subscriber does not reply to a message that is older than its log, for the same reason: it cannot tell if it is a duplicate. Delivering it could mean that the application receives the same message twice, possibly minutes apart, which would violate the at-most-once guarantee without anyone noticing. Refusing it means that this subscriber may lose the message, but at least it does not mislead the publisher by acknowledging it.
+
+Thus, a lost message can only be recovered until the subscriber receives a message that is newer by the length of the log or more. The higher the message rate, the shorter the time that the log covers. Therefore, long delivery deadlines are of little help on high-rate topics.
+
+A publisher that has restarted also starts with an unrelated tag, because the tags are initialized randomly. A tag that is far behind the last seen one is therefore considered a new session instead of an old message. The threshold is a compromise between recognizing very old messages and the probability of ignoring a publisher that has just restarted, which is negligible because the tags are 64 bits wide.
+
+The publisher does not give up on a message until the deadline, unless it is about to reach this threshold (with a margin because newer messages may overtake a retransmission), because it does not know which messages are still remembered by which subscriber. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes even more losses.
+
 ### CRDT gossips
 
 The topic to subject-ID mapping is done via a CRDT described in the formal specification/verification model. For the CRDT to function, nodes must periodically exchange their states with each other. For the related models and theory, refer to the `model/` directory.
