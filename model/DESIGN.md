@@ -182,7 +182,7 @@ uint64 tag              # From the acknowledged message.
 
 Response tags are not used for ordering recovery since there is a seqno available, and there is no risk of reboot misattribution -- they are only needed for acknowledgement correlation and as such they are much narrower and there is no monotonicity requirement, the sender can choose values arbitrarily.
 
-For unicast, NACKs are well-defined since these interactions are unicast.
+A NACK means that the request no longer exists at the client, so the server can stop streaming. If the request exists but the client does not accept the response for any reason, it does not reply at all; see [Retransmissions](#retransmissions).
 
 The (n)ack priority level must match that of the original response.
 
@@ -232,6 +232,30 @@ utf8[<=CY_TOPIC_NAME_MAX] pattern  # Has 1 byte length prefix. The pattern is ap
 ```
 
 Currently, the name has to be non-empty. Empty-name scouts are reserved for future use.
+
+### Retransmissions
+
+A reliable message or response is retransmitted until it is acknowledged, or until there is no time left for another attempt before the deadline. The acknowledgement may be lost as well, so the receiver has to keep a log of what it has accepted recently in order to recognize duplicates. The log is finite, so a retransmission may arrive when the receiver can no longer tell if it has accepted the original. This takes many newer transmissions in between, so it mostly happens after a temporary loss of connectivity.
+
+The guiding principle is that nodes should assume as little as possible about each other. The length of the log and even its kind are private to each node. Cy uses a bitmap because it is compact; another implementation may choose a list of what is missing instead, and accept a retransmission of any age.
+
+#### Responses
+
+A client replies to a reliable response as follows:
+
+- ACK: the response is accepted, either now or earlier.
+- NACK: the request no longer exists.
+- No reply: the request exists but the response is not accepted. In particular, this applies if the response is older than the log.
+
+In the latter case, the client does not know if it has already accepted the response, so either reply could be wrong: an ACK could confirm a response that was lost, and a NACK could end a stream that is still needed. Silence is always safe. At worst, the server sends a few useless retries, and reports at the deadline that the delivery of this one response is not confirmed. Hence, the following cannot end a stream:
+
+- The connection is lost for a while, and by the time the retries get through, the client has already received much newer responses.
+- A newer response overtakes the retry of an old one in transit.
+- The log of the client is shorter or longer than the server might expect.
+
+If the client leaves, it sends a NACK for anything that it does not remember accepting, be it a new response or a retry, so the server finds out immediately.
+
+A server could save some traffic by not retrying the responses that the client is unlikely to accept. Cy does not do that because it would have to guess what the client remembers, and a wrong guess means giving up on a response that could have been delivered. The tradeoff is that after a long loss of connectivity, the old responses are retried in vain until their deadlines.
 
 ### CRDT gossips
 

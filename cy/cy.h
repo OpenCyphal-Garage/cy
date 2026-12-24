@@ -535,9 +535,10 @@ cy_err_t cy_respond(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, c
 /// The future materializes (becomes done) either on timeout, or upon (N)ACK arrival. The user can check the outcome
 /// using cy_future_error():
 /// CY_OK: ACK received, remote application accepted the response.
-/// CY_ERR_NACK: Remote replied with NACK; application did not accept the response.
-/// CY_ERR_DELIVERY: Remote did not respond before the timeout: connectivity issue, remote is down, or transient
-///                  resource exhaustion prevented acknowledgment.
+/// CY_ERR_NACK: Remote replied with NACK; the application is no longer listening.
+/// CY_ERR_DELIVERY: Remote did not respond before the timeout: connectivity issue, remote is down, or it was unable to
+///                  accept this response (e.g., lack of memory, or it is too old). This concerns only one response:
+///                  the remote is still listening as long as it acknowledges the newer ones.
 cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, const cy_bytes_t message);
 
 // =====================================================================================================================
