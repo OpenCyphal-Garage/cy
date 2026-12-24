@@ -239,6 +239,8 @@ A reliable message or response is retransmitted until it is acknowledged, or unt
 
 The guiding principle is that nodes should assume as little as possible about each other. The length of the log and even its kind are private to each node. Cy uses a bitmap because it is compact; another implementation may choose a list of what is missing instead, and accept a retransmission of any age.
 
+The log is discarded if nothing is heard from the remote for a long time. If the connectivity is lost for longer than that, then a message whose acknowledgement was lost may be delivered again. On the other hand, the logs of the remotes that are gone for good and of the completed requests are kept for this long too, so this is a tradeoff between correctness and memory. Implicit topics expire after the same time, because the logs belong to a topic and cannot outlive it. A restart of the remote is not detected by a timeout, see below.
+
 #### Responses
 
 A client replies to a reliable response as follows:

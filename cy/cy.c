@@ -72,10 +72,17 @@ struct cy_tree_t
 
 #define GOSSIP_PERIOD_DITHER_RATIO 8
 
-// A topic will be deleted after it's been idle for this long.
-// Here, "idle" means no local publishers or verbatim subscribers, and, if there are pattern subscribers,
-// also no messages received from this topic and no gossips seen on the network.
-#define IMPLICIT_TOPIC_DEFAULT_TIMEOUT_us (600 * MEGA)
+// What we remember about past messages, and about the topics that are not used locally, is discarded after this time.
+//
+// - The logs of the messages and responses received from a remote are needed to recognize duplicates. If the
+//   connectivity is lost for longer than this, a message received shortly before that may be delivered again. Larger
+//   values mean that the logs of the remotes that are gone, and of the completed requests, are kept for longer.
+//   The same applies to the states of the ordered subscribers, so this also limits the reordering window.
+//
+// - A topic will be deleted after it's been idle for this long. Here, "idle" means no local publishers or verbatim
+//   subscribers, and, if there are pattern subscribers, also no messages received from this topic and no gossips seen
+//   on the network. The logs belong to the topic, so they cannot outlive it.
+#define SESSION_LIFETIME (600 * MEGA)
 
 // Used to derive the actual ack timeout; see the publisher.
 #define ACK_BASELINE_DEFAULT_TIMEOUT_us (16 * KILO)
@@ -83,21 +90,34 @@ struct cy_tree_t
 // Pending ack transfers will timeout from the tx buffer after this time if not transmitted (interface stalled).
 #define ACK_TX_TIMEOUT MEGA
 
-// Soft states associated remotes will be discarded when stale for this long.
-#define SESSION_LIFETIME (60 * MEGA)
+// How long the log of the messages recently received from a remote is retained after its last reliable message.
+// This is a last resort knob for extremely memory-starved systems, for expert tuning only.
+//
+// A log is kept per publishing remote and topic.
+// Small values introduce the risk of delivering the same message twice after a loss of connectivity. Values that are
+// not several times greater than the interval between the retransmissions introduce this risk even if only a few
+// packets are lost. Values above SESSION_LIFETIME are not allowed because the state is destroyed along with its topic.
+#ifndef CY_CONFIG_DEDUP_RETENTION_us
+#define CY_CONFIG_DEDUP_RETENTION_us SESSION_LIFETIME
+#endif
+static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "too large"); // NOLINT(*redundant*)
 
 // How long completed reliable-request ACK state is retained to answer retransmits.
 // This is a last resort knob for extremely memory-starved systems, for expert tuning only.
+//
+// Each completed request keeps a small record if it received a reliable response, plus a log per responding remote if
+// there was more than one such response.
 //
 // Applications that are memory-constrained, request-intensive, and receive reliable responses may choose to downsize
 // this to reduce the memory pressure from retained ACK markers in case an ACK transmission has failed.
 // Small values introduce the risk of the server reading a NACK for a retried reliable response where the original
 // response was an ACK; some applications, in particular those that don't use streaming, are tolerant to this which
 // enables memory savings.
-// Values above the implicit topic timeout may not be honored because the state is destroyed along with its topic.
+// Values above SESSION_LIFETIME are not allowed because the state is destroyed along with its topic.
 #ifndef CY_CONFIG_REQUEST_ACK_RETENTION_us
 #define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME
 #endif
+static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME, "too large"); // NOLINT(*redundant*)
 
 // Largest backward monotonic-counter jump still treated as delayed traffic from the current session.
 // Anything beyond that is considered a restart of the remote, which chooses a new random 64-bit starting point.
@@ -3179,7 +3199,7 @@ static void dedup_drop_stale(cy_topic_t* const owner, const cy_us_t now)
 {
     while (true) {
         dedup_t* const dd = LIST_TAIL(owner->sub_list_dedup_by_recency, dedup_t, list_recency);
-        if ((dd == NULL) || ((dd->last_active_at + SESSION_LIFETIME) >= now)) {
+        if ((dd == NULL) || ((dd->last_active_at + (CY_CONFIG_DEDUP_RETENTION_us)) >= now)) {
             break;
         }
         CY_TRACE(owner->cy, "🧹 N%016jx tag=%016jx", (uintmax_t)dd->remote_id, (uintmax_t)dd->tag);
@@ -4525,7 +4545,7 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
     unicast_grow_extent(cy, CY_AUX_SUBJECT_EXTENT); // Increased later by publishers and subscribers.
 
     cy->ts_started             = platform->vtable->now(platform);
-    cy->implicit_topic_timeout = IMPLICIT_TOPIC_DEFAULT_TIMEOUT_us;
+    cy->implicit_topic_timeout = SESSION_LIFETIME;
     cy->ack_baseline_timeout   = ACK_BASELINE_DEFAULT_TIMEOUT_us;
 
     cy->gossip_period           = 5 * MEGA;

@@ -1377,8 +1377,7 @@ void test_api_reliable_too_old_is_refused()
     }
 }
 
-/// Dedup entries are garbage-collected after SESSION_LIFETIME (60 s) during cy_spin_once.
-/// This covers line 3060 (dedup_drop_stale CY_TRACE) via the spin-time GC path (line 4430).
+/// Dedup entries are garbage-collected during cy_spin_once if there are no messages for a long time.
 void test_api_dedup_gc_after_session_lifetime()
 {
     test_platform_t platform{};
@@ -1400,10 +1399,15 @@ void test_api_dedup_gc_after_session_lifetime()
     dispatch_message(&platform, topic, header_msg_reliable, UINT64_C(0x5001), UINT64_C(0xABC), 1000, 0x11U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count);
 
-    // Advance time past SESSION_LIFETIME (60 s). The spin-time dedup GC (line 4430) runs during cy_spin_once
-    // and will call dedup_drop_stale, removing the stale entry.
-    platform.now = 1000 + 61'000'000;
+    const std::size_t fragments = guarded_heap_allocated_fragments(&platform.core_heap);
+
+    platform.now = 1000 + 600'000'000;
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
+
+    platform.now++;
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    TEST_ASSERT_EQUAL_size_t(fragments - 1U, guarded_heap_allocated_fragments(&platform.core_heap));
 
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));

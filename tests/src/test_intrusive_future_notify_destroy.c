@@ -948,8 +948,8 @@ static void test_request_live_future_outlives_retention_window(void)
 
     // Spin well past the retention window, re-arming liveness mid-way with a fresh response so that the future
     // stays PENDING by the stated mechanism rather than merely by nobody destroying it. The sweep runs on every
-    // poll() and must not touch the live record. The two 50 s legs exceed the 60 s default retention together,
-    // while each stays short of the 60 s liveness timeout that would otherwise fire.
+    // poll() and must not touch the live record. The two legs exceed the default retention together, while each stays
+    // short of the liveness timeout that would otherwise fire.
     for (unsigned leg = 0; leg < 2U; leg++) {
         for (unsigned i = 0; i < 5U; i++) {
             fixture_spin_to(&fixture, fixture.now + (SESSION_LIFETIME / 6));
@@ -965,8 +965,8 @@ static void test_request_live_future_outlives_retention_window(void)
             cy_message_refcount_dec(second.message.content);
         }
     }
-    // Total elapsed is ~100 s, well over the 60 s liveness timeout: without the mid-way re-arm the future would
-    // have materialized long ago, so this assertion is what proves the mechanism.
+    // Total elapsed is well over the liveness timeout: without the mid-way re-arm the future would have materialized
+    // long ago, so this assertion is what proves the mechanism.
     TEST_ASSERT_FALSE(cy_future_done(fut));
     TEST_ASSERT_NOT_NULL(((const request_future_t*)fut)->ack);
 
