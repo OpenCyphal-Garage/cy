@@ -73,7 +73,7 @@ cy_publisher_t* make_publisher(e2e::sim_net_t& net, const char* const topic_name
 {
     cy_publisher_t* const pub = cy_advertise(e2e::sim_net_cy(net, e2e::sim_node_a), cy_str(topic_name));
     TEST_ASSERT_NOT_NULL(pub);
-    cy_ack_timeout_set(pub, ack_timeout_us);
+    cy_ack_timeout_set(pub, ack_timeout_us, 0);
     return pub;
 }
 

@@ -86,8 +86,25 @@ struct cy_tree_t
 #define SESSION_LIFETIME_us (600 * MEGA)
 #endif
 
-// Used to derive the actual ack timeout; see the publisher.
+// Used to derive the actual ack timeout; see the publisher. The user can change it at runtime.
 #define ACK_BASELINE_DEFAULT_TIMEOUT_us (16 * KILO)
+
+// The interval between retransmissions grows exponentially up to this limit; the user can change it at runtime.
+// It must be much shorter than SESSION_LIFETIME_us such that the remote states survive the loss of several attempts.
+// An attempt is aborted when the next one is due, so a transfer that takes longer to transmit cannot be acknowledged.
+// Longer intervals delay the delivery after a loss of connectivity, or prevent it if the deadline is near.
+// Shorter intervals cause more useless traffic while the remote is not reachable. For example, for 2400 messages sent
+// at 1 Hz with the deadline of 15 minutes, of which 600 are sent while the remote is not reachable for 10 minutes:
+//
+//      Limit [s]   Transmissions   Messages lost   Mean delivery delay after the remote is reachable again [s]
+//      none         8136           337             44
+//      60           9779             0             28
+//      30          12209             0             15
+//      10          23270             0              5
+#define ACK_TIMEOUT_MAX_DEFAULT_us (30 * MEGA)
+
+// The user cannot raise the limit above this, otherwise the remote states may expire between the attempts.
+#define ACK_TIMEOUT_MAX_CAP_us (SESSION_LIFETIME_us / 2)
 
 // Pending ack transfers will timeout from the tx buffer after this time if not transmitted (interface stalled).
 #define ACK_TX_TIMEOUT_us MEGA
@@ -189,6 +206,7 @@ struct cy_t
 
     cy_us_t ts_started;
     cy_us_t ack_baseline_timeout;
+    cy_us_t ack_timeout_max;
 
     // Access to the broadcast subject.
     cy_subject_reader_t* broad_reader;
@@ -2115,7 +2133,8 @@ struct cy_publisher_t
 {
     cy_topic_t* topic; // Many-to-one relationship, never NULL; the topic is reference counted.
     cy_prio_t   priority;
-    cy_us_t     ack_baseline_timeout;
+    cy_us_t     ack_timeout;     // Zero for default.
+    cy_us_t     ack_timeout_max; // Zero for default.
 };
 
 cy_publisher_t* cy_advertise(cy_t* const cy, const cy_str_t name) { return cy_advertise_client(cy, name, 0); }
@@ -2134,9 +2153,8 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
     if (pub == NULL) {
         return NULL;
     }
-    const cy_err_t res        = topic_ensure(cy, &pub->topic, resolved);
-    pub->priority             = cy_prio_nominal;
-    pub->ack_baseline_timeout = cy->ack_baseline_timeout;
+    const cy_err_t res = topic_ensure(cy, &pub->topic, resolved);
+    pub->priority      = cy_prio_nominal;
     if (res == CY_OK) {
         CY_ASSERT(pub->topic != NULL);
         pub->topic->pub_count++;
@@ -2229,6 +2247,7 @@ typedef struct
     // Retransmission states.
     const cy_bytes_t* data;
     cy_us_t           ack_timeout;
+    cy_us_t           ack_timeout_max;
 
     // The association set is captured at publication and it becomes the target set we require acks from.
     // If we started out with an empty set, it means that there are no known subscribers, so we will attempt to
@@ -2290,6 +2309,8 @@ static void publish_future_materialize(publish_future_t* const self, const cy_er
     future_notify(&self->base); // Invalidates the future. Expect finalization call.
 }
 
+static cy_us_t ack_timeout_next(const cy_us_t current, const cy_us_t max) { return sooner(current * 2, max); }
+
 // Decides whether there enough room for the next full backoff window.
 //
 // The final attempt has a larger window, which is exactly what we want because if the RTT is larger than
@@ -2304,11 +2325,25 @@ static void publish_future_materialize(publish_future_t* const self, const cy_er
 //  - passively wait for acks until 24, no further attempts.
 static bool ack_is_last_attempt(const cy_us_t current_ack_deadline,
                                 const cy_us_t current_ack_timeout,
+                                const cy_us_t ack_timeout_max,
                                 const cy_us_t total_deadline)
 {
-    const cy_us_t next_ack_timeout = current_ack_timeout * 2; // next retry would use exponential backoff
+    const cy_us_t next_ack_timeout = ack_timeout_next(current_ack_timeout, ack_timeout_max);
     const cy_us_t remaining_budget = total_deadline - current_ack_deadline;
     return remaining_budget < next_ack_timeout;
+}
+
+// If we are supposed to try more attempts but we are already near the deadline, it means that there is a strong
+// scheduler lag that prevented us from completing some of the attempts fully, and we can no longer rely on
+// reachability information. We may still transmit but with only a short ACK timeout.
+// If there is no lag, there is enough time left for the entire next timeout, see above; we tolerate the loss of a part
+// of it.
+static bool ack_is_late(const cy_us_t now,
+                        const cy_us_t current_ack_timeout,
+                        const cy_us_t ack_timeout_max,
+                        const cy_us_t total_deadline)
+{
+    return (total_deadline - now) <= (ack_timeout_next(current_ack_timeout, ack_timeout_max) / 2);
 }
 
 static void publish_future_timeout(cy_future_t* const base, const cy_us_t scheduled, const cy_us_t now)
@@ -2319,12 +2354,10 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     cy_topic_t* const       topic = self->owner->topic;
     cy_t* const             cy    = topic->cy;
 
-    // If we are supposed to try more attempts (data not yet destroyed) but we are already near the deadline,
-    // it means that there is a strong scheduler lag that prevented us from completing some of the attempts fully,
-    // and we can no longer rely on reachability information. We may still transmit but with only a short ACK timeout.
-    const bool sched_lag_error = (self->data != NULL) && (now >= (self->deadline - self->ack_timeout));
-    self->compromised          = self->compromised || sched_lag_error;
-    self->error                = sched_lag_error ? CY_ERR_LAG : self->error; // Weak error, may be overwritten below.
+    const bool sched_lag_error =
+      (self->data != NULL) && ack_is_late(now, self->ack_timeout, self->ack_timeout_max, self->deadline);
+    self->compromised = self->compromised || sched_lag_error;
+    self->error       = sched_lag_error ? CY_ERR_LAG : self->error; // Weak error, may be overwritten below.
 
     // Beyond the maximum lag, every retry would be mistaken for our restart and delivered again, while we would ignore
     // the acks; see on_message_ack(). Stop well before that because newer messages may overtake the retry.
@@ -2340,9 +2373,10 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
 
     // Compute next deadline and decide if it's going to be the last attempt based on the remaining time.
     CY_ASSERT(now < self->deadline);
-    self->ack_timeout *= 2;                                                       // exponential backoff
+    self->ack_timeout          = ack_timeout_next(self->ack_timeout, self->ack_timeout_max); // exponential backoff
     const cy_us_t ack_deadline = sooner(self->ack_timeout + now, self->deadline); // manage possible scheduler lag
-    const bool    last_attempt = ack_is_last_attempt(ack_deadline, self->ack_timeout, self->deadline);
+    const bool    last_attempt =
+      ack_is_last_attempt(ack_deadline, self->ack_timeout, self->ack_timeout_max, self->deadline);
     CY_ASSERT(ack_deadline > now);
 
     // We can use multicast throughout, but it may be inefficient if we only need to reach few remaining subscribers.
@@ -2452,11 +2486,12 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
     if (fut == NULL) {
         return NULL;
     }
-    fut->owner          = pub;
-    fut->deadline       = deadline;
-    fut->ack_timeout    = cy_ack_timeout(pub);
-    fut->assoc_capacity = topic->assoc_count;
-    fut->assoc_knockout = bitmap_new(cy, fut->assoc_capacity);
+    fut->owner           = pub;
+    fut->deadline        = deadline;
+    fut->ack_timeout     = cy_ack_timeout(pub);
+    fut->ack_timeout_max = cy_ack_timeout_max(pub);
+    fut->assoc_capacity  = topic->assoc_count;
+    fut->assoc_knockout  = bitmap_new(cy, fut->assoc_capacity);
     if ((fut->assoc_knockout == NULL) && (fut->assoc_capacity > 0)) {
         mem_free(cy, fut);
         return NULL;
@@ -2469,7 +2504,7 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
     const cy_us_t now          = cy_now(cy);
     const cy_us_t ack_deadline = sooner(deadline, now + fut->ack_timeout);
     const cy_us_t tx_deadline  = ack_deadline;
-    const bool    one_shot     = ack_is_last_attempt(ack_deadline, fut->ack_timeout, deadline);
+    const bool    one_shot     = ack_is_last_attempt(ack_deadline, fut->ack_timeout, fut->ack_timeout_max, deadline);
 
     // If we anticipate retransmissions, copy the data. This is wasteful. There is a way to improve it though:
     // we can extend the transport API such that we could copy once into the TX queue memory and then hold it via
@@ -2945,23 +2980,44 @@ void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority)
     }
 }
 
-static cy_us_t derive_ack_timeout(const cy_us_t ack_baseline_timeout, const cy_prio_t priority)
+static cy_us_t derive_ack_timeout(const cy_t* const cy, const cy_prio_t priority, const cy_us_t max)
 {
-    CY_ASSERT(ack_baseline_timeout > 0);
-    return ack_baseline_timeout * (1LL << (byte_t)priority); // NOLINT(*signed*)
+    return sooner(cy->ack_baseline_timeout * (1LL << (byte_t)priority), max); // NOLINT(*signed*)
 }
 
 cy_us_t cy_ack_timeout(const cy_publisher_t* const pub)
 {
-    return (pub != NULL) ? derive_ack_timeout(pub->ack_baseline_timeout, pub->priority) : BIG_BANG;
+    if (pub == NULL) {
+        return BIG_BANG;
+    }
+    const cy_us_t max = cy_ack_timeout_max(pub);
+    return (pub->ack_timeout > 0) ? sooner(pub->ack_timeout, max)
+                                  : derive_ack_timeout(pub->topic->cy, pub->priority, max);
 }
 
-void cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout)
+cy_us_t cy_ack_timeout_max(const cy_publisher_t* const pub)
 {
-    if ((pub != NULL) && (timeout > 0)) {
-        const cy_us_t baseline = timeout / (cy_us_t)(1ULL << (byte_t)pub->priority);
-        // Enforce some sensible range to avoid scheduling breakage and signed integer overflow.
-        pub->ack_baseline_timeout = sooner(SESSION_LIFETIME_us, later(1, baseline));
+    if (pub == NULL) {
+        return BIG_BANG;
+    }
+    return (pub->ack_timeout_max > 0) ? pub->ack_timeout_max : pub->topic->cy->ack_timeout_max;
+}
+
+void cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const cy_us_t timeout_max)
+{
+    if (pub != NULL) {
+        pub->ack_timeout     = later(timeout, 0);
+        pub->ack_timeout_max = sooner(later(timeout_max, 0), ACK_TIMEOUT_MAX_CAP_us);
+    }
+}
+
+void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy_us_t timeout_max)
+{
+    if (cy != NULL) {
+        cy->ack_baseline_timeout =
+          sooner((baseline > 0) ? baseline : ACK_BASELINE_DEFAULT_TIMEOUT_us, ACK_TIMEOUT_MAX_CAP_us);
+        cy->ack_timeout_max =
+          sooner((timeout_max > 0) ? timeout_max : ACK_TIMEOUT_MAX_DEFAULT_us, ACK_TIMEOUT_MAX_CAP_us);
     }
 }
 
@@ -4119,6 +4175,7 @@ typedef struct
 
     const cy_bytes_t* data;
     cy_us_t           ack_timeout;
+    cy_us_t           ack_timeout_max;
 } respond_future_t;
 
 static bool     respond_future_done(const cy_future_t* const base) { return !future_deadline_armed(base); }
@@ -4132,11 +4189,9 @@ static void respond_future_timeout(cy_future_t* const base, const cy_us_t schedu
     CY_ASSERT(self->breadcrumb.cy == base->cy);
     cy_t* const cy = base->cy;
 
-    // If we are supposed to try more attempts (data not yet destroyed) but we are already near the deadline,
-    // it means that there is a strong scheduler lag that prevented us from completing some of the attempts fully,
-    // and we can no longer rely on reachability information. We may still transmit but with only a short ACK timeout.
-    const bool sched_lag_error = (self->data != NULL) && (now >= (self->deadline - self->ack_timeout));
-    self->error                = sched_lag_error ? CY_ERR_LAG : self->error; // May be overridden below.
+    const bool sched_lag_error =
+      (self->data != NULL) && ack_is_late(now, self->ack_timeout, self->ack_timeout_max, self->deadline);
+    self->error = sched_lag_error ? CY_ERR_LAG : self->error; // May be overridden below.
 
     // Check completion.
     if ((self->data == NULL) || (now >= self->deadline)) { // This is the final poll.
@@ -4149,9 +4204,10 @@ static void respond_future_timeout(cy_future_t* const base, const cy_us_t schedu
 
     // Compute next deadline and decide if it's going to be the last attempt based on the remaining time.
     CY_ASSERT(now < self->deadline);
-    self->ack_timeout *= 2;                                                       // exponential backoff
+    self->ack_timeout          = ack_timeout_next(self->ack_timeout, self->ack_timeout_max); // exponential backoff
     const cy_us_t ack_deadline = sooner(self->ack_timeout + now, self->deadline); // manage possible scheduler lag
-    const bool    last_attempt = ack_is_last_attempt(ack_deadline, self->ack_timeout, self->deadline);
+    const bool    last_attempt =
+      ack_is_last_attempt(ack_deadline, self->ack_timeout, self->ack_timeout_max, self->deadline);
     CY_ASSERT(ack_deadline > now);
 
     // Send the message.
@@ -4241,11 +4297,12 @@ cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_
     // The transmission deadline of each attempt equals the next attempt time such that we don't enqueue duplicates.
     // If the application gave us a deadline that's too tight, that's on them -- we will still try hoping for the best.
     // Remember that the given deadline is a strict limit that we are not allowed to exceed.
-    fut->ack_timeout           = derive_ack_timeout(cy->ack_baseline_timeout, breadcrumb->priority);
+    fut->ack_timeout           = derive_ack_timeout(cy, breadcrumb->priority, cy->ack_timeout_max);
+    fut->ack_timeout_max       = cy->ack_timeout_max;
     const cy_us_t now          = cy_now(cy);
     const cy_us_t ack_deadline = sooner(deadline, now + fut->ack_timeout);
     const cy_us_t tx_deadline  = ack_deadline;
-    const bool    one_shot     = ack_is_last_attempt(ack_deadline, fut->ack_timeout, deadline);
+    const bool    one_shot     = ack_is_last_attempt(ack_deadline, fut->ack_timeout, fut->ack_timeout_max, deadline);
 
     // If we anticipate retransmissions, copy the data. This is wasteful. There is a way to improve it though:
     // we can extend the transport API such that we could copy once into the TX queue memory and then hold it via
@@ -4544,8 +4601,8 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
 
     unicast_grow_extent(cy, CY_AUX_SUBJECT_EXTENT); // Increased later by publishers and subscribers.
 
-    cy->ts_started           = platform->vtable->now(platform);
-    cy->ack_baseline_timeout = ACK_BASELINE_DEFAULT_TIMEOUT_us;
+    cy->ts_started = platform->vtable->now(platform);
+    cy_ack_timeout_default_set(cy, 0, 0);
 
     cy->gossip_period           = 5 * MEGA;
     cy->gossip_urgent_delay_max = 10 * KILO;

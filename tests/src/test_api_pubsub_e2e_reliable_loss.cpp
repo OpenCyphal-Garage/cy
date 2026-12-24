@@ -52,7 +52,7 @@ cy_publisher_t* make_publisher(e2e::sim_net_t& net, const char* const topic_name
 {
     cy_publisher_t* const pub = cy_advertise(e2e::sim_net_cy(net, e2e::sim_node_a), cy_str(topic_name));
     TEST_ASSERT_NOT_NULL(pub);
-    cy_ack_timeout_set(pub, ack_timeout_us);
+    cy_ack_timeout_set(pub, ack_timeout_us, 0);
     return pub;
 }
 
@@ -650,6 +650,121 @@ void test_api_pubsub_e2e_b15_late_retransmission_is_refused()
     }
 }
 
+// The interval between the attempts grows up to a limit, and the attempts continue until the deadline.
+void check_retransmission_interval_limit(const cy_us_t max_interval, const bool is_default)
+{
+    constexpr cy_us_t step           = ack_timeout_us; // All events are aligned with the steps, so there is no lag.
+    std::size_t       ramp_intervals = 0U;
+    cy_us_t           ramp_duration  = 0;
+    for (cy_us_t interval = ack_timeout_us; interval < max_interval; interval *= 2) {
+        ramp_intervals++;
+        ramp_duration += interval;
+    }
+    // The second deadline leaves exactly enough time for the last attempt, the first one is short of it.
+    for (const cy_us_t deadline : { ramp_duration + (max_interval * 4) - 1, ramp_duration + (max_interval * 4) }) {
+        std::vector<cy_us_t> attempts{};
+        e2e::fault_plan_t    faults{};
+        e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& frame) {
+            if (is_rel_a_to_b(frame)) {
+                attempts.push_back(frame.send_time);
+            }
+            return is_rel_a_to_b(frame);
+        });
+
+        e2e::sim_net_t net{};
+        TEST_ASSERT_EQUAL_INT(CY_OK,
+                              e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), 0xB16U));
+        e2e::sim_net_faults_set(net, &faults);
+        cy_us_t now = 0;
+
+        cy_publisher_t* const pub = make_publisher(net, "e2e/b16/topic");
+        arrival_capture_t     capture{};
+        cy_future_t* const    sub = make_subscriber(net, "e2e/b16/topic", capture);
+        if (!is_default) {
+            cy_ack_timeout_set(pub, ack_timeout_us, max_interval);
+        }
+
+        e2e::set_now(net, now);
+        cy_future_t* const fut = publish_reliable(pub, 216U, 1U, now, deadline);
+        TEST_ASSERT_NOT_NULL(fut);
+        cy_ack_timeout_set(pub, ack_timeout_us, is_default ? 1 : INT64_MAX); // The pending message is not affected.
+        while (now < deadline) {
+            TEST_ASSERT_FALSE(cy_future_done(fut));
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(fut)); // In particular, no false scheduler lag errors.
+            e2e::drive_for(net, now, step, step);
+            e2e::sim_net_clear_captures(net);
+        }
+        e2e::drive_for(net, now, step * 2, step);
+        TEST_ASSERT_TRUE(cy_future_done(fut));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(fut));
+
+        const std::size_t full_intervals = (deadline == (ramp_duration + (max_interval * 4))) ? 3U : 2U;
+        TEST_ASSERT_EQUAL_size_t(1U + ramp_intervals + full_intervals, attempts.size());
+        cy_us_t expected = ack_timeout_us;
+        for (std::size_t i = 1U; i < attempts.size(); i++) {
+            TEST_ASSERT_EQUAL_INT64(expected, attempts.at(i) - attempts.at(i - 1U));
+            expected = std::min(expected * 2, max_interval);
+        }
+
+        e2e::cleanup_case(net, now, { fut }, { sub }, { pub }, step_us, 40'000, 20'000U);
+    }
+}
+
+void test_api_pubsub_e2e_b16_retransmission_interval_is_limited()
+{
+    check_retransmission_interval_limit(30'000'000, true);
+    check_retransmission_interval_limit(1'000'000, false);
+    check_retransmission_interval_limit(100'000'000, false);
+}
+
+// The connectivity is lost right after the subscriber received the message but before the publisher received the ACK.
+// The message must not be delivered twice when the connectivity is restored, even if it takes several minutes.
+void test_api_pubsub_e2e_b17_no_duplicates_after_long_outage()
+{
+    constexpr cy_us_t step     = 50'000;
+    constexpr cy_us_t outage   = 540'000'000;
+    constexpr cy_us_t deadline = 900'000'000;
+    for (const cy_us_t reordering_window : { INT64_C(-1), INT64_C(0), INT64_C(100'000) }) {
+        std::size_t       delivered = 0U;
+        e2e::fault_plan_t faults{};
+        e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& frame) {
+            const bool drop = (frame.send_time < outage) && (is_ack_b_to_a(frame) || (delivered > 0U));
+            delivered += (!drop && is_rel_a_to_b(frame)) ? 1U : 0U;
+            return drop;
+        });
+
+        e2e::sim_net_t net{};
+        TEST_ASSERT_EQUAL_INT(CY_OK,
+                              e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), 0xB17U));
+        e2e::sim_net_faults_set(net, &faults);
+        cy_us_t now = 0;
+
+        cy_publisher_t* const pub = make_publisher(net, "e2e/b17/topic");
+        cy_t* const           cy  = e2e::sim_net_cy(net, e2e::sim_node_b);
+        cy_future_t* const    sub = (reordering_window < 0)
+                                      ? cy_subscribe(cy, cy_str("e2e/b17/topic"), 64U)
+                                      : cy_subscribe_ordered(cy, cy_str("e2e/b17/topic"), 64U, reordering_window);
+        TEST_ASSERT_NOT_NULL(sub);
+
+        e2e::set_now(net, now);
+        cy_future_t* const fut = publish_reliable(pub, 217U, 1U, now, deadline);
+        TEST_ASSERT_NOT_NULL(fut);
+        while ((now < deadline) && !cy_future_done(fut)) {
+            e2e::drive_for(net, now, step, step);
+            e2e::sim_net_clear_captures(net);
+        }
+        e2e::drive_for(net, now, step * 10, step);
+        TEST_ASSERT_TRUE(now > outage);
+        TEST_ASSERT_TRUE(now < (outage + 31'000'000)); // The interval between the retransmissions is limited.
+        TEST_ASSERT_TRUE(cy_future_done(fut));
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(fut));
+        TEST_ASSERT_EQUAL_size_t(2U, delivered);
+        TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+
+        e2e::cleanup_case(net, now, { fut }, { sub }, { pub }, step_us, 40'000, 20'000U);
+    }
+}
+
 // The payload delivered via a unicast retransmission must not be truncated below the extent of the subscriber.
 void unicast_retransmission_case(const std::uint64_t             seed,
                                  const char* const               sub_name,
@@ -772,5 +887,7 @@ int main()
     RUN_TEST(test_api_pubsub_e2e_b13_unicast_retransmission_is_not_truncated);
     RUN_TEST(test_api_pubsub_e2e_b14_scout_discovers_longest_topic_name);
     RUN_TEST(test_api_pubsub_e2e_b15_late_retransmission_is_refused);
+    RUN_TEST(test_api_pubsub_e2e_b16_retransmission_interval_is_limited);
+    RUN_TEST(test_api_pubsub_e2e_b17_no_duplicates_after_long_outage);
     return UNITY_END();
 }

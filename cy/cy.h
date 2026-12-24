@@ -303,17 +303,23 @@ cy_response_t cy_response_move(cy_future_t* const future);
 uint64_t cy_response_count(const cy_future_t* const future);
 
 /// Defaults to cy_prio_nominal for all newly created publishers.
-/// Changing the priority may affect the reliable delivery timeout, so if a specific timeout value is needed,
-/// it should be set after setting the priority.
 cy_prio_t cy_priority(const cy_publisher_t* const pub);
 void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority);
 
-/// A message will be retransmitted if there is no acknowledgment within this timeout period.
-/// This timeout is only a hint that can be altered by the library according to heuristics;
-/// in particular, each subsequent retransmission uses a larger timeout.
-/// A sensible default is automatically chosen when the publisher is created; it rarely needs to be changed.
+/// A message will be retransmitted if there is no acknowledgment within the ACK timeout.
+/// The timeout is doubled with each retransmission until it reaches the maximum, which limits the initial one as well.
+/// This is only a hint that can be altered by the library according to heuristics.
+/// Non-positive values select the defaults, see cy_ack_timeout_default_set(); they rarely need to be changed.
+/// Applies to the messages published afterward.
+///
+/// Messages that take longer than the maximum to transmit cannot be delivered reliably, so slow links may need a larger
+/// value; the transport may have a limit of its own.
+/// Smaller values speed up the recovery after a loss of connectivity, but cause more traffic while it lasts.
+/// The maximum is capped because the remotes do not remember a message forever; with large values, it may be delivered
+/// twice if just a few attempts are lost in a row.
 cy_us_t cy_ack_timeout(const cy_publisher_t* const pub);
-void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout);
+cy_us_t cy_ack_timeout_max(const cy_publisher_t* const pub);
+void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const cy_us_t timeout_max);
 
 /// Each publisher is always linked to a specific single topic.
 /// This pointer remains valid for the entire lifetime of the publisher.
@@ -562,6 +568,11 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
 /// The caller MUST ensure that all user-owned objects referencing this Cy instance are destroyed beforehand
 /// (such as publishers, subscribers, futures, etc).
 void cy_destroy(cy_t* const cy);
+
+/// The default ACK timeouts of the publishers that do not override them, and of all responses; see
+/// cy_ack_timeout_set(). The baseline is the timeout at the highest priority; it is doubled with each lower priority
+/// level. Non-positive values restore the library defaults. Applies to the messages and responses sent afterward.
+void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy_us_t timeout_max);
 
 /// See cy_name_... for name resolution details.
 /// The returned strings are NUL-terminated. The lifetime is bound to the Cy instance.

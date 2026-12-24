@@ -1338,7 +1338,7 @@ static void test_respond_notify_pending_media_error_destroy(void)
     set_destroy_callback(fut, &cap);
     fixture_fail_unicast_header(&fixture, header_rsp_rel, 1U, CY_ERR_MEDIA);
     fixture_spin_to(&fixture,
-                    fixture.now + derive_ack_timeout(fixture.cy->ack_baseline_timeout, cy_prio_exceptional) + 1);
+                    fixture.now + derive_ack_timeout(fixture.cy, cy_prio_exceptional, fixture.cy->ack_timeout_max) + 1);
 
     TEST_ASSERT_EQUAL_size_t(1U, cap.calls);
     TEST_ASSERT_TRUE(cap.saw_pending);
@@ -1362,7 +1362,8 @@ static void test_respond_notify_pending_lag_destroy(void)
 
     destroy_capture_t cap = { 0 };
     set_destroy_callback(fut, &cap);
-    fixture_spin_to(&fixture, deadline - derive_ack_timeout(fixture.cy->ack_baseline_timeout, cy_prio_exceptional) + 1);
+    fixture_spin_to(&fixture,
+                    deadline - derive_ack_timeout(fixture.cy, cy_prio_exceptional, fixture.cy->ack_timeout_max) + 1);
 
     TEST_ASSERT_EQUAL_size_t(1U, cap.calls);
     TEST_ASSERT_TRUE(cap.saw_pending);
