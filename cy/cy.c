@@ -115,7 +115,7 @@ struct cy_tree_t
 #ifndef CY_CONFIG_DEDUP_RETENTION_us
 #define CY_CONFIG_DEDUP_RETENTION_us SESSION_LIFETIME
 #endif
-static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "CY_CONFIG_DEDUP_RETENTION_us is too large");
+static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "too large"); // NOLINT(*redundant*)
 
 // How long completed reliable-request ACK state is retained to answer retransmits.
 // This is a last resort knob for extremely memory-starved systems, for expert tuning only.
@@ -132,7 +132,7 @@ static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "CY_CONFIG_DED
 #ifndef CY_CONFIG_REQUEST_ACK_RETENTION_us
 #define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME
 #endif
-static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME, "CY_CONFIG_REQUEST_ACK_RETENTION_us too large");
+static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME, "too large"); // NOLINT(*redundant*)
 
 // Largest backward monotonic-counter jump still treated as delayed traffic from the current session.
 // Anything beyond that is considered a restart of the remote, which chooses a new random 64-bit starting point.
