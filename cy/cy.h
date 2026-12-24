@@ -469,10 +469,8 @@ uint64_t cy_arrival_count(const cy_future_t* const future);
 ///
 /// When used with ordered subscribers, out of order messages may be interned for some time prior to ejection (see the
 /// reordering window), which may cause liveness timeout to be reported even though there are pending interned messages.
-/// A related edge case to be aware of is when an interned message is ejected, given large enough ejection delay,
-/// the liveness timeout may fire immediately afterward since it is measured relative to the original arrival timestamp.
 ///
-/// Takes effect immediately, implying that if the last message was received more than timeout ago (or subscriber
+/// Takes effect immediately, implying that if the last message was delivered more than timeout ago (or subscriber
 /// constructed more than timeout ago and no messages seen), the liveness error will fire on next spin.
 /// cy_subscriber_timeout_set() will reset CY_ERR_LIVENESS if set regardless of the argument.
 cy_us_t cy_subscriber_timeout(const cy_future_t* const future);

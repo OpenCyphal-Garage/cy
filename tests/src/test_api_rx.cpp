@@ -944,6 +944,43 @@ void test_api_subscriber_timeout_set_resets_and_disables_liveness()
     platform_deinit(&platform);
 }
 
+// The liveness timeout is counted from the delivery of the last message. The message timestamp may be much older if the
+// message takes long to receive or if it is held in the reordering window.
+void test_api_subscriber_liveness_is_counted_from_delivery()
+{
+    for (const bool ordered : { false, true }) {
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        platform.now           = 100'000'000;
+        cy_future_t* const sub = ordered ? cy_subscribe_ordered(platform.cy, cy_str("rx/slow"), 256U, 30'000'000)
+                                         : cy_subscribe(platform.cy, cy_str("rx/slow"), 256U);
+        TEST_ASSERT_NOT_NULL(sub);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/slow"));
+        TEST_ASSERT_NOT_NULL(topic);
+        cy_subscriber_timeout_set(sub, 5'000'000);
+
+        // The first message of an ordered subscriber is held until the window expires.
+        platform.now += 20'000'000;
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, platform.now - 20'000'000, 0x11U);
+        platform.now += ordered ? 10'000'000 : 0;
+        for (std::size_t i = 0U; i < 2U; i++) {
+            TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+            TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(sub));
+            platform.now += 4'999'999 * static_cast<cy_us_t>(1U - i);
+        }
+        cy_subscriber_timeout_set(sub, 5'000'000); // Does not count anew.
+        platform.now += 2;
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_LIVENESS, cy_future_error(sub));
+
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+
 void test_api_subscriber_ordered_liveness_can_fire_with_interned_messages()
 {
     test_platform_t platform{};
@@ -1755,6 +1792,7 @@ int main()
     RUN_TEST(test_api_subscriber_overwrite_latest_wins_and_count);
     RUN_TEST(test_api_subscriber_arrival_count_excludes_reliable_duplicates);
     RUN_TEST(test_api_subscriber_timeout_set_resets_and_disables_liveness);
+    RUN_TEST(test_api_subscriber_liveness_is_counted_from_delivery);
     RUN_TEST(test_api_subscriber_ordered_liveness_can_fire_with_interned_messages);
     RUN_TEST(test_api_subscriber_name_and_type_checks);
     RUN_TEST(test_api_subscriber_wrappers_reject_wrong_future_and_null);

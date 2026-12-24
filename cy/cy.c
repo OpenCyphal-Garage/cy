@@ -2833,7 +2833,8 @@ static bool request_on_response(request_future_t* const self,
     cy_message_refcount_inc(self->last_response.message.content);
 
     // Refresh the liveness monitor: alert the application if responses cease to arrive regularly.
-    future_deadline_arm(&self->base, message.timestamp + self->liveness_timeout);
+    // The message timestamp is not used because it is that of the first frame, which may be old.
+    future_deadline_arm(&self->base, cy_now(cy) + self->liveness_timeout);
 
     // Notify the application that a new response is available.
     self->error = CY_OK;
@@ -3069,7 +3070,8 @@ typedef struct subscriber_t
 
     uint64_t     message_count;
     cy_arrival_t last_arrival;
-    cy_err_t     error; // Most recently seen error. Updated on every error.
+    cy_us_t      last_active_at; // For liveness monitoring; the message timestamp may be much older.
+    cy_err_t     error;          // Most recently seen error. Updated on every error.
     bool         disposed;
 
     subscriber_params_t params;
@@ -3151,8 +3153,9 @@ static bool subscriber_notify(subscriber_t* const self, const cy_arrival_t arriv
     self->last_arrival = arrival;                                // overwrite last message -- queue message deep
     cy_message_refcount_inc(self->last_arrival.message.content);
     self->message_count++;
+    self->last_active_at = cy_now(self->base.cy);
     if (self->params.liveness_timeout > 0) {
-        future_deadline_arm(&self->base, arrival.message.timestamp + self->params.liveness_timeout);
+        future_deadline_arm(&self->base, self->last_active_at + self->params.liveness_timeout);
     }
     CY_ASSERT(self->base.vtable->done(&self->base));
     subscriber_notify_error(self, CY_OK);
@@ -3886,10 +3889,10 @@ static subscriber_t* subscribe(cy_t* const cy, const cy_str_t name, const subscr
     if (sub == NULL) {
         return NULL;
     }
-    sub->params                         = params;
-    sub->last_arrival.message.timestamp = cy_now(cy); // used for liveness monitoring
-    sub->last_arrival.message.content   = NULL;
-    const cy_err_t res                  = ensure_subscriber_root(cy, resolved, &sub->root);
+    sub->params                       = params;
+    sub->last_arrival.message.content = NULL;
+    sub->last_active_at               = cy_now(cy);
+    const cy_err_t res                = ensure_subscriber_root(cy, resolved, &sub->root);
     if (res != CY_OK) {
         mem_free(cy, sub);
         return NULL;
@@ -3958,7 +3961,7 @@ cy_arrival_t cy_arrival_move(cy_future_t* const future)
         subscriber_t* const self = (subscriber_t*)future;
         if (self->last_arrival.message.content != NULL) {
             const cy_arrival_t out             = self->last_arrival;
-            self->last_arrival.message.content = NULL; // message moved, everything else stays (esp. the timestamp!)
+            self->last_arrival.message.content = NULL;
             return out;
         }
     }
@@ -3980,7 +3983,6 @@ void cy_subscriber_timeout_set(cy_future_t* const future, const cy_us_t timeout)
     if (cy_is_subscriber(future)) {
         subscriber_t* const self = (subscriber_t*)future;
         CY_ASSERT(!self->disposed); // use after free
-        CY_ASSERT((self->last_arrival.message.timestamp >= 0) && (self->last_arrival.message.timestamp < INT64_MAX));
         self->params.liveness_timeout = sooner(later(0, timeout), KILO * MEGA * MEGA);
         // Any argument resets the pending liveness error. It may re-appear later.
         if (self->error == CY_ERR_LIVENESS) {
@@ -3988,7 +3990,7 @@ void cy_subscriber_timeout_set(cy_future_t* const future, const cy_us_t timeout)
         }
         // Apply the timeout immediately.
         if (self->params.liveness_timeout > 0) {
-            future_deadline_arm(future, self->last_arrival.message.timestamp + self->params.liveness_timeout);
+            future_deadline_arm(future, self->last_active_at + self->params.liveness_timeout);
         } else {
             future_deadline_disarm(future);
         }

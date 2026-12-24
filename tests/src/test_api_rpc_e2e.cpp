@@ -1054,6 +1054,53 @@ void test_api_rpc_e2e_r33_slow_response_is_acked_in_time()
     cleanup_case(net, now, { request }, { server_sub }, { client });
 }
 
+// Likewise, the liveness timeout is counted from the end of the last response, not from its first frame.
+void test_api_rpc_e2e_r34_slow_response_does_not_trip_liveness()
+{
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+    cy_us_t now = 0;
+
+    static constexpr const char* topic_name = "rpc/r34/topic";
+    cy_publisher_t* const        client     = make_client(net, topic_name);
+    server_context_t             server{};
+    server.responses_per_request  = 0U;
+    cy_future_t* const server_sub = make_server_subscriber(net, topic_name, server);
+    cy_t* const        client_cy  = e2e::sim_net_cy(net, e2e::sim_node_a);
+
+    e2e::set_now(net, now);
+    cy_future_t* const request = request_once(client, now, 34U, 1U, 1'000'000, 5'000'000);
+    TEST_ASSERT_NOT_NULL(request);
+    const request_wire_info_t req_wire = last_request_wire(net);
+    e2e::drive_for(net, now, 20'000, 1'000); // Let the request be acknowledged.
+
+    const auto payload = e2e::app_payload_pack(934U, 1U);
+    for (const std::uint8_t type : { header_rsp_be, header_rsp_rel }) { // Each takes longer than the timeout.
+        const cy_us_t first_frame_at = now + 1;
+        now += 5'500'000;
+        e2e::set_now(net, now);
+        inject_response_wire(net,
+                             type,
+                             0x45U,
+                             (type == header_rsp_rel) ? 1U : 0U,
+                             req_wire.topic_hash,
+                             req_wire.tag,
+                             std::vector<unsigned char>(payload.begin(), payload.end()),
+                             first_frame_at);
+        now += 4'999'999;
+        e2e::set_now(net, now);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(client_cy));
+        assert_request_state(request, true, CY_OK);
+        now += 2;
+        e2e::set_now(net, now);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(client_cy));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_LIVENESS, cy_future_error(request));
+    }
+    TEST_ASSERT_EQUAL_UINT64(2U, cy_response_count(request));
+
+    cleanup_case(net, now, { request }, { server_sub }, { client });
+}
+
 // r07/r14 both open with seqno 5, so neither reaches the single-responder/seqno-0 shape that a client sees in
 // practice. This is the black-box counterpart: after the future is destroyed, the retained state must still ACK
 // the exact response it accepted, and NACK a different seqno or a different responder.
@@ -2180,6 +2227,7 @@ int main()
     RUN_TEST(test_api_rpc_e2e_r32_response_retransmission_interval_is_limited);
     RUN_TEST(test_api_rpc_e2e_r35_single_response_attempt_is_not_aborted_early);
     RUN_TEST(test_api_rpc_e2e_r33_slow_response_is_acked_in_time);
+    RUN_TEST(test_api_rpc_e2e_r34_slow_response_does_not_trip_liveness);
     RUN_TEST(test_api_rpc_e2e_r29_retained_solo_ack_and_nack);
     RUN_TEST(test_api_rpc_e2e_r30_retained_ack_outlives_long_lived_client);
     RUN_TEST(test_api_rpc_e2e_r07_retained_ack_seen_nack_unseen);
