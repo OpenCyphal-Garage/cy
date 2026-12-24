@@ -102,6 +102,7 @@ struct cy_tree_t
 #define ACK_TIMEOUT_MAX (30 * MEGA)
 
 // Pending ack transfers will timeout from the tx buffer after this time if not transmitted (interface stalled).
+// Must be counted from the current time because the message timestamp is that of its first frame, which may be old.
 #define ACK_TX_TIMEOUT MEGA
 
 // How long the log of the messages recently received from a remote is retained after its last reliable message.
@@ -5025,7 +5026,7 @@ void cy_on_message(cy_platform_t* const  platform,
             // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
             const bool has_subscribers = (topic != NULL) && (topic->couplings != NULL);
             if ((reliable && accepted) || (reliable && unicast && !has_subscribers)) {
-                send_message_ack(cy, lane, tag, hash, message.timestamp + ACK_TX_TIMEOUT, accepted);
+                send_message_ack(cy, lane, tag, hash, cy_now(cy) + ACK_TX_TIMEOUT, accepted);
             }
             break;
         }
@@ -5092,8 +5093,7 @@ void cy_on_message(cy_platform_t* const  platform,
                 }
             }
             if (reliable && (accepted || !listening)) {
-                send_response_ack(
-                  cy, lane, message_tag, seqno, tag, hash, accepted, message.timestamp + ACK_TX_TIMEOUT);
+                send_response_ack(cy, lane, message_tag, seqno, tag, hash, accepted, cy_now(cy) + ACK_TX_TIMEOUT);
             }
             break;
         }
