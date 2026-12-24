@@ -2825,7 +2825,8 @@ static bool request_on_response(request_future_t* const self,
     cy_message_refcount_inc(self->last_response.message.content);
 
     // Refresh the liveness monitor: alert the application if responses cease to arrive regularly.
-    future_deadline_arm(&self->base, message.timestamp + self->liveness_timeout);
+    // The message timestamp is not used because it is that of the first frame, which may be old.
+    future_deadline_arm(&self->base, cy_now(cy) + self->liveness_timeout);
 
     // Notify the application that a new response is available.
     self->error = CY_OK;
