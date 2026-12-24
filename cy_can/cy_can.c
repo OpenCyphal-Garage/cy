@@ -333,6 +333,8 @@ static const canard_vtable_t canard_vtbl_filter = { .now = v_canard_now, .tx = v
 // =====================================================================================================================
 // SUBSCRIPTION CALLBACKS
 
+// Remotes are identified by their node-ID because CAN provides nothing better. If a publisher changes its node-ID due
+// to a collision, it becomes a new remote, so a retransmission of an already accepted message will be delivered again.
 static cy_lane_t make_lane(const uint_least8_t source_node_id, const canard_prio_t priority)
 {
     cy_lane_t lane;
