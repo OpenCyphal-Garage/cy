@@ -986,7 +986,7 @@ void test_api_rpc_e2e_r33_slow_response_is_acked_in_time()
         TEST_ASSERT_EQUAL_UINT8(expected, controls.at(0).header_type);
         const e2e::op_info_t& op = e2e::sim_net_op_fault_captures(net).back().op;
         TEST_ASSERT_TRUE(op.kind == e2e::op_kind_t::unicast_send);
-        TEST_ASSERT_EQUAL_INT64(now + 1'000'000, op.deadline);
+        TEST_ASSERT_EQUAL_INT64(now + 8'000'000, op.deadline); // Nominal priority.
     }
     TEST_ASSERT_EQUAL_UINT64(1U, cy_response_count(request));
 

@@ -101,9 +101,11 @@ struct cy_tree_t
 //      10          23270             0              5
 #define ACK_TIMEOUT_MAX (30 * MEGA)
 
-// Pending ack transfers will timeout from the tx buffer after this time if not transmitted (interface stalled).
+// Pending ack transfers will timeout from the tx buffer if not transmitted in time (interface stalled or network busy).
+// This is the baseline for the highest priority; it doubles per priority level because the less important acks may have
+// to wait longer. The limit is ACK_TIMEOUT_MAX because the next retransmission will be acknowledged separately.
 // Must be counted from the current time because the message timestamp is that of its first frame, which may be old.
-#define ACK_TX_TIMEOUT MEGA
+#define ACK_TX_BASELINE_TIMEOUT (500 * KILO)
 
 // How long the log of the messages recently received from a remote is retained after its last reliable message.
 // This is a last resort knob for extremely memory-starved systems, for expert tuning only.
@@ -4904,6 +4906,13 @@ static void on_message_ack(cy_t* const       cy,
     }
 }
 
+static cy_err_t send_ack(cy_t* const cy, const cy_lane_t lane, const byte_t header[HEADER_BYTES])
+{
+    const cy_us_t deadline = cy_now(cy) + derive_ack_timeout(ACK_TX_BASELINE_TIMEOUT, lane.prio);
+    return cy->platform->vtable->unicast(
+      cy->platform, &lane, deadline, (cy_bytes_t){ .size = HEADER_BYTES, .data = header });
+}
+
 static void send_message_ack(cy_t* const     cy,
                              const cy_lane_t lane,
                              const uint64_t  tag,
@@ -4913,10 +4922,7 @@ static void send_message_ack(cy_t* const     cy,
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_msg_ack : header_msg_nack) };
     (void)serialize_u64(&header[8], topic_hash);
     (void)serialize_u64(&header[16], tag);
-    const cy_err_t err = cy->platform->vtable->unicast(cy->platform, //
-                                                       &lane,
-                                                       cy_now(cy) + ACK_TX_TIMEOUT,
-                                                       (cy_bytes_t){ .size = sizeof(header), .data = header });
+    const cy_err_t err = send_ack(cy, lane, header);
     if (err != CY_OK) {
         CY_TRACE(cy,
                  "⚠️ %s failure T%016jx N%016jx tag=%016jx: error=%jd",
@@ -4941,10 +4947,7 @@ static void send_response_ack(cy_t* const     cy,
     (void)serialize_u48(&header[2], seqno);
     (void)serialize_u64(&header[8], hash);
     (void)serialize_u64(&header[16], message_tag);
-    const cy_err_t err = cy->platform->vtable->unicast(cy->platform, //
-                                                       &lane,
-                                                       cy_now(cy) + ACK_TX_TIMEOUT,
-                                                       (cy_bytes_t){ .size = sizeof(header), .data = header });
+    const cy_err_t err = send_ack(cy, lane, header);
     if (err != CY_OK) {
         CY_TRACE(cy,
                  "⚠️ Failed to send response %s to %016jx for seqno %016jx: %jd",

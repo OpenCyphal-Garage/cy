@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 namespace {
 constexpr std::uint8_t header_msg_best_effort = 0U;
@@ -608,14 +609,22 @@ void test_api_reliable_slow_message_is_acked_in_time()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/slow"));
     TEST_ASSERT_NOT_NULL(topic);
 
+    // The less important the message, the longer its ack may have to wait until the network is available.
     platform.now = 100'000'000;
-    for (std::size_t i = 1U; i <= 2U; i++) { // The second one is a duplicate.
-        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, platform.now - 20'000'000, 0x11U);
-        TEST_ASSERT_EQUAL_size_t(i, platform.unicast_count);
+    std::array<unsigned char, header_bytes + 1U> wire{};
+    make_message_header(wire.data(), header_msg_reliable, 0x1234U, cy_topic_hash(topic));
+    for (const auto& [prio, timeout] : { std::pair<cy_prio_t, cy_us_t>{ cy_prio_exceptional, 500'000 },
+                                         std::pair<cy_prio_t, cy_us_t>{ cy_prio_nominal, 8'000'000 },
+                                         std::pair<cy_prio_t, cy_us_t>{ cy_prio_low, 16'000'000 },
+                                         std::pair<cy_prio_t, cy_us_t>{ cy_prio_optional, 30'000'000 } }) {
+        const std::size_t before = platform.unicast_count;
+        const cy_lane_t   lane   = { .id = 0xAAU, .ctx = { { 0 } }, .prio = prio };
+        dispatch_raw(&platform, wire.data(), wire.size(), lane, nullptr, platform.now - 20'000'000);
+        TEST_ASSERT_EQUAL_size_t(before + 1U, platform.unicast_count);
         TEST_ASSERT_EQUAL_UINT8(header_msg_ack, static_cast<std::uint8_t>(platform.last_unicast[0] & 63U));
-        TEST_ASSERT_EQUAL_INT64(platform.now + 1'000'000, platform.last_unicast_deadline);
+        TEST_ASSERT_EQUAL_INT64(platform.now + timeout, platform.last_unicast_deadline);
     }
-    TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub)); // The rest are duplicates.
 
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
