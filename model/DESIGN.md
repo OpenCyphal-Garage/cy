@@ -239,6 +239,8 @@ A reliable message or response is retransmitted until it is acknowledged, or unt
 
 The guiding principle is that nodes should assume as little as possible about each other. The length of the log and even its kind are private to each node. Cy uses a bitmap because it is compact; another implementation may choose a list of what is missing instead, and accept a retransmission of any age.
 
+The interval between the attempts grows exponentially, but not beyond a limit; Cy uses 30 seconds. Without the limit, a message with a deadline of one hour would be transmitted for the last time after about 17 minutes, so it would be lost if the remote becomes reachable again later than that. The limit also bounds the delay after the remote becomes reachable again. The price is more useless traffic while it is not.
+
 #### Responses
 
 A client replies to a reliable response as follows:

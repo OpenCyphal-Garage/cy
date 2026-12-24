@@ -606,7 +606,7 @@ void test_api_pubsub_e2e_b12_transient_ack_send_media_failures_on_receiver_side_
 // received. It must not be delivered twice, and if it has not been delivered, the publisher must know.
 void test_api_pubsub_e2e_b15_late_retransmission_is_refused()
 {
-    constexpr std::uint64_t message_count = 5'000U; // Must exceed the log of the subscriber.
+    constexpr std::uint64_t message_count = 2'000U; // Must exceed the log of the subscriber.
     for (const bool lose_ack : { false, true }) {
         bool              dropped = false;
         std::uint64_t     tag     = 0U;
@@ -647,6 +647,60 @@ void test_api_pubsub_e2e_b15_late_retransmission_is_refused()
         }
 
         e2e::cleanup_case(net, now, futures, { sub }, { pub }, step_us, 40'000, 20'000U);
+    }
+}
+
+// The interval between the attempts grows up to a limit, and the attempts continue until the deadline.
+void test_api_pubsub_e2e_b16_retransmission_interval_is_limited()
+{
+    constexpr cy_us_t step         = ack_timeout_us; // All events are aligned with the steps, so there is no lag.
+    constexpr cy_us_t max_interval = 30'000'000;
+    // The intervals are 20 ms, 40 ms, ..., 20.48 s, and then they reach the limit.
+    constexpr std::size_t ramp_intervals = 11U;
+    constexpr cy_us_t     ramp_duration  = ack_timeout_us * 2047;
+    // The second deadline leaves exactly enough time for the last attempt, the first one is short of it.
+    for (const cy_us_t deadline : { ramp_duration + (max_interval * 4) - 1, ramp_duration + (max_interval * 4) }) {
+        std::vector<cy_us_t> attempts{};
+        e2e::fault_plan_t    faults{};
+        e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& frame) {
+            if (is_rel_a_to_b(frame)) {
+                attempts.push_back(frame.send_time);
+            }
+            return is_rel_a_to_b(frame);
+        });
+
+        e2e::sim_net_t net{};
+        TEST_ASSERT_EQUAL_INT(CY_OK,
+                              e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), 0xB16U));
+        e2e::sim_net_faults_set(net, &faults);
+        cy_us_t now = 0;
+
+        cy_publisher_t* const pub = make_publisher(net, "e2e/b16/topic");
+        arrival_capture_t     capture{};
+        cy_future_t* const    sub = make_subscriber(net, "e2e/b16/topic", capture);
+
+        e2e::set_now(net, now);
+        cy_future_t* const fut = publish_reliable(pub, 216U, 1U, now, deadline);
+        TEST_ASSERT_NOT_NULL(fut);
+        while (now < deadline) {
+            TEST_ASSERT_FALSE(cy_future_done(fut));
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(fut)); // In particular, no false scheduler lag errors.
+            e2e::drive_for(net, now, step, step);
+            e2e::sim_net_clear_captures(net);
+        }
+        e2e::drive_for(net, now, step * 2, step);
+        TEST_ASSERT_TRUE(cy_future_done(fut));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(fut));
+
+        const std::size_t full_intervals = (deadline == (ramp_duration + (max_interval * 4))) ? 3U : 2U;
+        TEST_ASSERT_EQUAL_size_t(1U + ramp_intervals + full_intervals, attempts.size());
+        cy_us_t expected = ack_timeout_us;
+        for (std::size_t i = 1U; i < attempts.size(); i++) {
+            TEST_ASSERT_EQUAL_INT64(expected, attempts.at(i) - attempts.at(i - 1U));
+            expected = std::min(expected * 2, max_interval);
+        }
+
+        e2e::cleanup_case(net, now, { fut }, { sub }, { pub }, step_us, 40'000, 20'000U);
     }
 }
 
@@ -772,5 +826,6 @@ int main()
     RUN_TEST(test_api_pubsub_e2e_b13_unicast_retransmission_is_not_truncated);
     RUN_TEST(test_api_pubsub_e2e_b14_scout_discovers_longest_topic_name);
     RUN_TEST(test_api_pubsub_e2e_b15_late_retransmission_is_refused);
+    RUN_TEST(test_api_pubsub_e2e_b16_retransmission_interval_is_limited);
     return UNITY_END();
 }

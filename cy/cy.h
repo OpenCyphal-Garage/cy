@@ -310,7 +310,9 @@ void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority);
 
 /// A message will be retransmitted if there is no acknowledgment within this timeout period.
 /// This timeout is only a hint that can be altered by the library according to heuristics;
-/// in particular, each subsequent retransmission uses a larger timeout.
+/// in particular, each subsequent retransmission uses a larger timeout, up to the limit of 30 seconds.
+/// Setting a larger value has the same effect as setting it to the limit.
+/// Messages that take longer than the limit to transmit cannot be delivered reliably.
 /// A sensible default is automatically chosen when the publisher is created; it rarely needs to be changed.
 cy_us_t cy_ack_timeout(const cy_publisher_t* const pub);
 void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout);

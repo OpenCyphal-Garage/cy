@@ -741,6 +741,21 @@ void test_api_core_priority_ack_and_topic_metadata()
     std::memcpy(&invalid_prio, &neg_prio, sizeof(neg_prio));
     cy_priority_set(pub, invalid_prio); // invalid no-op
     TEST_ASSERT_EQUAL_UINT8(cy_prio_high, cy_priority(pub));
+    // The timeout is limited, including when it is derived from a different priority.
+    cy_ack_timeout_set(pub, 30'000'000);
+    TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout(pub));
+    cy_ack_timeout_set(pub, 30'000'008);
+    TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout(pub));
+    for (const cy_us_t huge : { INT64_C(1'000'000'000), INT64_MAX }) {
+        cy_ack_timeout_set(pub, huge);
+        cy_priority_set(pub, cy_prio_exceptional); // Same as if it was set to the limit.
+        TEST_ASSERT_EQUAL_INT64(30'000'000 / 8, cy_ack_timeout(pub));
+        cy_priority_set(pub, cy_prio_optional);
+        TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout(pub));
+        cy_priority_set(pub, cy_prio_high);
+        TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout(pub));
+    }
+
     const cy_us_t before = cy_ack_timeout(pub);
     cy_ack_timeout_set(pub, 0); // invalid no-op
     TEST_ASSERT_EQUAL_INT64(before, cy_ack_timeout(pub));
