@@ -531,7 +531,7 @@ static void test_on_message_ack_stale_seqno_lag_ignored(void)
     memset(&topic, 0, sizeof(topic));
     topic.cy               = &fixture.cy;
     topic.pub_tag_baseline = UINT64_C(1000);
-    topic.pub_seqno        = UINT64_C(100005);
+    topic.pub_seqno        = SESSION_COUNTER_MAX_BACKWARD_LAG + 2U;
 
     const cy_lane_t lane = { .id = 42U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
     on_message_ack(&fixture.cy, &topic, UINT64_C(1001), 0, true, lane);

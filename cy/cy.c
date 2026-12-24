@@ -100,7 +100,11 @@ struct cy_tree_t
 #endif
 
 // Largest backward monotonic-counter jump still treated as delayed traffic from the current session.
-#define SESSION_COUNTER_MAX_BACKWARD_LAG 100000ULL
+// Anything beyond that is considered a restart of the remote, which chooses a new random 64-bit starting point.
+// If this is too large, a restarted remote may be ignored; the probability is about 5e-14 per restart.
+// If this is too small, very late retransmissions are mistaken for a restart. Publishers give up at half of this
+// because newer messages may overtake a retransmission; this is 5 minutes at about 1600 messages per second.
+#define SESSION_COUNTER_MAX_BACKWARD_LAG 1000000ULL
 
 #define TREE_NULL ((cy_tree_t){ NULL, { NULL, NULL }, 0 })
 
@@ -2337,9 +2341,14 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     self->compromised          = self->compromised || sched_lag_error;
     self->error                = sched_lag_error ? CY_ERR_LAG : self->error; // Weak error, may be overwritten below.
 
+    // Beyond the maximum lag, every retry would be mistaken for our restart and delivered again, while we would ignore
+    // the acks; see on_message_ack(). Stop well before that because newer messages may overtake the retry.
+    const uint64_t lag     = topic->pub_seqno - (self->base.key - topic->pub_tag_baseline);
+    const bool     too_old = lag > (SESSION_COUNTER_MAX_BACKWARD_LAG / 2U);
+
     // Check completion.
     CY_ASSERT(!self->done);
-    if ((self->data == NULL) || (now >= self->deadline)) { // This is the final poll.
+    if ((self->data == NULL) || (now >= self->deadline) || too_old) { // This is the final poll.
         publish_future_materialize(self, self->acknowledged ? CY_OK : CY_ERR_DELIVERY);
         return;
     }
@@ -3122,8 +3131,12 @@ static void subscriber_notify_error(subscriber_t* const self, const cy_err_t err
 // --------------------------------------------------------------------------------------------------------------------
 // RELIABLE MESSAGE DEDUPLICATION TO MITIGATE ACK LOSS
 
-// Must be a multiple of 64. Shouldn't be too large because every update requires bit shifting throughout.
-#define DEDUP_HISTORY 512U
+// Must be a multiple of 64. Older messages are refused because we don't know if they are duplicates, see DESIGN.md.
+// A lost message can be recovered until a reliable message that is newer by this many is received; best-effort messages
+// on the same topic are counted as well.
+// Shouldn't be too large because every update requires bit shifting throughout; the cost is about 500 cycles more on a
+// Cortex-M4 compared to 512 bits. It is chosen to fit into a 256-byte o1heap block.
+#define DEDUP_HISTORY 1536U
 
 // An instance is kept per remote node that publishes messages on a given topic, or unicast.
 // It is used for deduplication of reliable messages received from that remote; duplications occur when the remote
@@ -3142,7 +3155,7 @@ typedef struct dedup_t
     uint64_t tag;
     bitmap_t bitmap[BITMAP_WORDS(DEDUP_HISTORY)];
 } dedup_t;
-static_assert((sizeof(void*) > 4) || (sizeof(dedup_t) <= (128 - 8)), "should fit in a small o1heap block");
+static_assert((sizeof(void*) > 4) || (sizeof(dedup_t) <= (256 - 8)), "should fit in a small o1heap block");
 
 typedef struct
 {
@@ -3165,10 +3178,18 @@ static void dedup_touch(dedup_t* const self, cy_topic_t* const owner, const cy_u
     enlist_head(&owner->sub_list_dedup_by_recency, &self->list_recency);
 }
 
-// Record a not-yet-seen tag (caller checked via dedup_check). Deferred until acceptance, else a message nobody
+// True if we no longer know whether the message is a duplicate. Does not alter the state.
+static bool dedup_too_old(const dedup_t* const self, const uint64_t tag)
+{
+    const uint64_t rev = self->tag - tag; // Wrapping arithmetic.
+    return (rev >= DEDUP_HISTORY) && (rev <= SESSION_COUNTER_MAX_BACKWARD_LAG);
+}
+
+// Record a not-yet-seen tag that is not too old (caller checked). Deferred until acceptance, else a message nobody
 // accepted would be mistaken for a duplicate and falsely acked on retransmit.
 static void dedup_commit(dedup_t* const self, const uint64_t tag)
 {
+    CY_ASSERT(!dedup_too_old(self, tag));
     const uint64_t fwd = tag - self->tag; // Wrapping arithmetic.
     const uint64_t rev = self->tag - tag; // Wrapping arithmetic.
     if (rev < DEDUP_HISTORY) {            // Out-of-order but within the window.
@@ -3178,7 +3199,7 @@ static void dedup_commit(dedup_t* const self, const uint64_t tag)
         if (fwd < DEDUP_HISTORY) {
             bitmap_shift(self->bitmap, DEDUP_HISTORY, (intmax_t)fwd);
         } else {
-            bitmap_reset(self->bitmap, DEDUP_HISTORY); // Large jump in either direction --> session restart.
+            bitmap_reset(self->bitmap, DEDUP_HISTORY); // Large jump forward or session restart.
         }
         self->tag = tag;
         bitmap_set(self->bitmap, 0);
@@ -3633,6 +3654,10 @@ static bool on_message(cy_t* const           cy,
         if (dedup_check(dedup, tag)) {
             CY_TRACE(cy, "🍒 Dup N%016jx tag=%016jx", (uintmax_t)lane.id, (uintmax_t)tag);
             return true; // Already received, ack but don't process.
+        }
+        if (dedup_too_old(dedup, tag)) { // Losing a message without an ack is better than a silent duplicate.
+            CY_TRACE(cy, "⌛ Old N%016jx tag=%016jx", (uintmax_t)lane.id, (uintmax_t)tag);
+            return false; // Must not ack because it may have been lost.
         }
     }
     // Go over the matching subscribers and invoke the handlers.
