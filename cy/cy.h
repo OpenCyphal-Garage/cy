@@ -571,7 +571,8 @@ void cy_destroy(cy_t* const cy);
 
 /// The default ACK timeouts of the publishers that do not override them, and of all responses; see
 /// cy_ack_timeout_set(). The baseline is the timeout at the highest priority; it is doubled with each lower priority
-/// level. Non-positive values restore the library defaults. Applies to the messages and responses sent afterward.
+/// level. The maximum also defines how long the outgoing acknowledgments can wait until the network is available.
+/// Non-positive values restore the library defaults. Applies to the messages and responses sent afterward.
 void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy_us_t timeout_max);
 
 /// See cy_name_... for name resolution details.

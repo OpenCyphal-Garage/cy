@@ -106,9 +106,6 @@ struct cy_tree_t
 // The user cannot raise the limit above this, otherwise the remote states may expire between the attempts.
 #define ACK_TIMEOUT_MAX_CAP_us (SESSION_LIFETIME_us / 2)
 
-// Pending ack transfers will timeout from the tx buffer after this time if not transmitted (interface stalled).
-#define ACK_TX_TIMEOUT_us MEGA
-
 // How long the log of the messages recently received from a remote is retained after its last reliable message.
 //
 // A log is kept per publishing remote and topic.
@@ -4938,20 +4935,25 @@ static void on_message_ack(cy_t* const       cy,
     }
 }
 
+static cy_err_t send_ack(cy_t* const cy, const cy_lane_t lane, const byte_t header[HEADER_BYTES])
+{
+    // Acks are small, so they can wait for the network until the next retransmission is due. The deadline must be
+    // counted from the current time because the message timestamp is that of its first frame, which may be old.
+    const cy_us_t deadline = cy_now(cy) + cy->ack_timeout_max;
+    return cy->platform->vtable->unicast(
+      cy->platform, &lane, deadline, (cy_bytes_t){ .size = HEADER_BYTES, .data = header });
+}
+
 static void send_message_ack(cy_t* const     cy,
                              const cy_lane_t lane,
                              const uint64_t  tag,
                              const uint64_t  topic_hash,
-                             const cy_us_t   deadline,
                              const bool      positive)
 {
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_msg_ack : header_msg_nack) };
     (void)serialize_u64(&header[8], topic_hash);
     (void)serialize_u64(&header[16], tag);
-    const cy_err_t err = cy->platform->vtable->unicast(cy->platform, //
-                                                       &lane,
-                                                       deadline,
-                                                       (cy_bytes_t){ .size = sizeof(header), .data = header });
+    const cy_err_t err = send_ack(cy, lane, header);
     if (err != CY_OK) {
         CY_TRACE(cy,
                  "⚠️ %s failure T%016jx N%016jx tag=%016jx: error=%jd",
@@ -4969,18 +4971,14 @@ static void send_response_ack(cy_t* const     cy,
                               const uint64_t  seqno,
                               const byte_t    tag,
                               const uint64_t  hash,
-                              const bool      positive,
-                              const cy_us_t   deadline)
+                              const bool      positive)
 {
     CY_ASSERT(seqno <= SEQNO48_MASK);
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_rsp_ack : header_rsp_nack), tag };
     (void)serialize_u48(&header[2], seqno);
     (void)serialize_u64(&header[8], hash);
     (void)serialize_u64(&header[16], message_tag);
-    const cy_err_t err = cy->platform->vtable->unicast(cy->platform, //
-                                                       &lane,
-                                                       deadline,
-                                                       (cy_bytes_t){ .size = sizeof(header), .data = header });
+    const cy_err_t err = send_ack(cy, lane, header);
     if (err != CY_OK) {
         CY_TRACE(cy,
                  "⚠️ Failed to send response %s to %016jx for seqno %016jx: %jd",
@@ -5063,7 +5061,7 @@ void cy_on_message(cy_platform_t* const  platform,
             // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
             const bool has_subscribers = (topic != NULL) && (topic->couplings != NULL);
             if ((reliable && accepted) || (reliable && unicast && !has_subscribers)) {
-                send_message_ack(cy, lane, tag, hash, message.timestamp + ACK_TX_TIMEOUT_us, accepted);
+                send_message_ack(cy, lane, tag, hash, accepted);
             }
             break;
         }
@@ -5130,8 +5128,7 @@ void cy_on_message(cy_platform_t* const  platform,
                 }
             }
             if (reliable && (accepted || !listening)) {
-                send_response_ack(
-                  cy, lane, message_tag, seqno, tag, hash, accepted, message.timestamp + ACK_TX_TIMEOUT_us);
+                send_response_ack(cy, lane, message_tag, seqno, tag, hash, accepted);
             }
             break;
         }

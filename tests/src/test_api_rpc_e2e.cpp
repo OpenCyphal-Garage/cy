@@ -1010,6 +1010,50 @@ void test_api_rpc_e2e_r35_single_response_attempt_is_not_aborted_early()
     }
 }
 
+// The timestamp is that of the first frame, so it may be far in the past if the response is long and the link is slow.
+void test_api_rpc_e2e_r33_slow_response_is_acked_in_time()
+{
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+    cy_us_t now = 0;
+
+    static constexpr const char* topic_name = "rpc/r33/topic";
+    cy_publisher_t* const        client     = make_client(net, topic_name);
+    server_context_t             server{};
+    server.responses_per_request  = 0U;
+    cy_future_t* const server_sub = make_server_subscriber(net, topic_name, server);
+
+    e2e::set_now(net, now);
+    cy_future_t* const request = request_once(client, now, 33U, 1U, 220'000, 100'000'000);
+    TEST_ASSERT_NOT_NULL(request);
+    const request_wire_info_t req_wire = last_request_wire(net);
+
+    const auto    payload    = e2e::app_payload_pack(933U, 1U);
+    const cy_us_t first_seen = now + 1;
+    now += 20'000'000;
+    e2e::set_now(net, now);
+    for (const std::uint8_t expected : { header_rsp_ack, header_rsp_nack }) { // The second one is not known.
+        const std::size_t before = e2e::sim_net_captures(net).size();
+        inject_response_wire(net,
+                             header_rsp_rel,
+                             0x44U,
+                             0U,
+                             req_wire.topic_hash,
+                             req_wire.tag + ((expected == header_rsp_ack) ? 0U : 100U),
+                             std::vector<unsigned char>(payload.begin(), payload.end()),
+                             first_seen);
+        const std::vector<response_control_t> controls = response_controls_since(net, before);
+        TEST_ASSERT_EQUAL_size_t(1U, controls.size());
+        TEST_ASSERT_EQUAL_UINT8(expected, controls.at(0).header_type);
+        const e2e::op_info_t& op = e2e::sim_net_op_fault_captures(net).back().op;
+        TEST_ASSERT_TRUE(op.kind == e2e::op_kind_t::unicast_send);
+        TEST_ASSERT_EQUAL_INT64(now + 30'000'000, op.deadline);
+    }
+    TEST_ASSERT_EQUAL_UINT64(1U, cy_response_count(request));
+
+    cleanup_case(net, now, { request }, { server_sub }, { client });
+}
+
 // r07/r14 both open with seqno 5, so neither reaches the single-responder/seqno-0 shape that a client sees in
 // practice. This is the black-box counterpart: after the future is destroyed, the retained state must still ACK
 // the exact response it accepted, and NACK a different seqno or a different responder.
@@ -2135,6 +2179,7 @@ int main()
     RUN_TEST(test_api_rpc_e2e_r31_late_response_does_not_end_the_stream);
     RUN_TEST(test_api_rpc_e2e_r32_response_retransmission_interval_is_limited);
     RUN_TEST(test_api_rpc_e2e_r35_single_response_attempt_is_not_aborted_early);
+    RUN_TEST(test_api_rpc_e2e_r33_slow_response_is_acked_in_time);
     RUN_TEST(test_api_rpc_e2e_r29_retained_solo_ack_and_nack);
     RUN_TEST(test_api_rpc_e2e_r30_retained_ack_outlives_long_lived_client);
     RUN_TEST(test_api_rpc_e2e_r07_retained_ack_seen_nack_unseen);
