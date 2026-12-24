@@ -315,11 +315,11 @@ static void test_reliable_late_retransmit_never_resurrected(void)
     fixture_advance_to(&fix, fix.now + (200 * KILO));
     TEST_ASSERT_EQUAL_UINT64(3U, cy_arrival_count(sub));
 
-    // Tag 995 maps below last_ejected_lin_tag: window-dropped, no ack. The publisher then retransmits it every
-    // 10 s for 80 s total, far past SESSION_LIFETIME. Every retransmit must be refused: no ack, no delivery.
+    // Tag 995 maps below last_ejected_lin_tag: window-dropped, no ack. The publisher then retransmits it regularly
+    // for longer than SESSION_LIFETIME. Every retransmit must be refused: no ack, no delivery.
     const uint64_t tag_stale = 995U;
     for (size_t i = 0U; i < 8U; i++) {
-        fix.now += 10 * MEGA;
+        fix.now += SESSION_LIFETIME / 6;
         inject_message(&fix, topic, true, tag_stale, 99U);
         TEST_ASSERT_EQUAL_size_t(0U, count_acks_with_tag(&fix, tag_stale));
         TEST_ASSERT_EQUAL_UINT64(3U, cy_arrival_count(sub));

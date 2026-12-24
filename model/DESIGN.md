@@ -241,6 +241,8 @@ The guiding principle is that nodes should assume as little as possible about ea
 
 The interval between the attempts grows exponentially, but not beyond a limit; Cy uses 30 seconds. Without the limit, a message with a deadline of one hour would be transmitted for the last time after about 17 minutes, so it would be lost if the remote becomes reachable again later than that. The limit also bounds the delay after the remote becomes reachable again. The price is more useless traffic while it is not.
 
+The log is discarded if nothing is heard from the remote for a long time; Cy uses 10 minutes. If the connectivity is lost for longer than that, then a message whose acknowledgement was lost may be delivered again. On the other hand, the logs of the remotes that are gone for good and of the completed requests are kept for this long too, so this is a tradeoff between correctness and memory. Implicit topics expire after the same time, because the logs belong to a topic and cannot outlive it. A restart of the remote is not detected by a timeout, see below.
+
 #### Responses
 
 A client replies to a reliable response as follows:

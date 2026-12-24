@@ -1,3 +1,4 @@
+#define CY_CONFIG_DEDUP_RETENTION_us 7000000LL
 #include <cy.c> // NOLINT(bugprone-suspicious-include)
 #include <unity.h>
 #include "guarded_heap.h"
@@ -131,7 +132,7 @@ static void test_dedup_drop_stale(void)
 
     dedup_t* const dd = dedup_make_state(&owner, 0xDEADU, 1234U);
     TEST_ASSERT_FALSE(dedup_seen(dd, &owner, 1234U, 100));
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_NULL(owner.sub_list_dedup_by_recency.head);
     TEST_ASSERT_NULL(owner.sub_list_dedup_by_recency.tail);
@@ -285,12 +286,13 @@ static void test_dedup_drop_stale_not_yet(void)
 
     dedup_t* const dd = dedup_make_state(&owner, 50U, 500U);
     TEST_ASSERT_FALSE(dedup_seen(dd, &owner, 500U, 100));
-    // Exactly at the boundary: last_active_at(100) + SESSION_LIFETIME >= 100 + SESSION_LIFETIME → not stale.
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME);
+    // Exactly at the boundary: last_active_at(100) + (CY_CONFIG_DEDUP_RETENTION_us) >= 100 +
+    // CY_CONFIG_DEDUP_RETENTION_us → not stale.
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us));
     TEST_ASSERT_NOT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(1, guarded_heap_allocated_fragments(&fixture.heap));
     // One tick past → stale.
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
@@ -317,15 +319,16 @@ static void test_dedup_drop_stale_multiple(void)
     TEST_ASSERT_FALSE(dedup_seen(dd2, &owner, 2U, 200));
 
     TEST_ASSERT_EQUAL_size_t(2, guarded_heap_allocated_fragments(&fixture.heap));
-    // At time 100 + SESSION_LIFETIME + 1, the first entry (last_active=100) is stale; the second (200) is not.
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME + 1);
+    // At time 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1, the first entry (last_active=100) is stale; the second (200) is
+    // not.
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_EQUAL_size_t(1, guarded_heap_allocated_fragments(&fixture.heap));
     // The remaining entry should be the one with remote_id=20.
     dedup_t* const remaining = CAVL2_TO_OWNER(owner.sub_index_dedup_by_remote_id, dedup_t, index_remote_id);
     TEST_ASSERT_NOT_NULL(remaining);
     TEST_ASSERT_EQUAL_UINT64(20U, remaining->remote_id);
     // Now expire the second entry too.
-    dedup_drop_stale(&owner, 200 + SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, 200 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
@@ -371,7 +374,7 @@ static void test_dedup_cavl_compare_all_branches(void)
     TEST_ASSERT_EQUAL_size_t(3, guarded_heap_allocated_fragments(&fixture.heap)); // no extra alloc on lookup
 
     // Clean up all three.
-    dedup_drop_stale(&owner, SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
