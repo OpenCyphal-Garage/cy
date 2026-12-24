@@ -692,7 +692,7 @@ static void test_send_message_ack_error_path(void)
     fixture.unicast_send_result = CY_ERR_MEDIA;
 
     const cy_lane_t lane = { .id = 45U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(1), UINT64_C(2), 100, true);
+    send_message_ack(&fixture.cy, lane, UINT64_C(1), UINT64_C(2), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&fixture.heap));
@@ -705,7 +705,7 @@ static void test_send_message_ack_success_path(void)
     fixture_init(&fixture);
 
     const cy_lane_t lane = { .id = 46U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(3), UINT64_C(4), 100, true);
+    send_message_ack(&fixture.cy, lane, UINT64_C(3), UINT64_C(4), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -723,7 +723,7 @@ static void test_send_message_nack_success_path(void)
     fixture_init(&fixture);
 
     const cy_lane_t lane = { .id = 47U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(5), UINT64_C(6), 100, false);
+    send_message_ack(&fixture.cy, lane, UINT64_C(5), UINT64_C(6), false);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -788,8 +788,7 @@ static void test_send_response_ack_unicast_failure(void)
                       UINT64_C(0x5678), // seqno
                       42U,              // tag
                       UINT64_C(0xABCD), // hash
-                      true,             // positive
-                      100);             // deadline
+                      true);            // positive
 
     // The unicast was attempted.
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
@@ -814,8 +813,7 @@ static void test_send_response_nack_unicast_failure(void)
                       UINT64_C(0x6789), // seqno
                       43U,              // tag
                       UINT64_C(0xBCDE), // hash
-                      false,            // negative
-                      200);             // deadline
+                      false);           // negative
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
@@ -838,8 +836,7 @@ static void test_send_response_ack_success_path(void)
                       UINT64_C(0x789A), // seqno
                       44U,              // tag
                       UINT64_C(0xCDEF), // hash
-                      true,             // positive
-                      300);             // deadline
+                      true);            // positive
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);

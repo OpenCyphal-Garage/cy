@@ -1519,8 +1519,7 @@ static void test_send_response_ack_serialization(void)
                       UINT64_C(0x0000123456789ABC),
                       0x5AU,
                       UINT64_C(0x1122334455667788),
-                      true,
-                      fixture.now + 100U);
+                      true);
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, fixture.last_unicast[0]);
@@ -1535,8 +1534,7 @@ static void test_send_response_ack_serialization(void)
                       UINT64_C(0x0000000000000007),
                       0x17U,
                       UINT64_C(0x8877665544332211),
-                      false,
-                      fixture.now + 200U);
+                      false);
     TEST_ASSERT_EQUAL_size_t(2U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
