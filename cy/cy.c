@@ -91,7 +91,7 @@ struct cy_tree_t
 
 // The interval between retransmissions grows exponentially up to this limit; the user can change it at runtime.
 // It must be much shorter than SESSION_LIFETIME_us such that the remote states survive the loss of several attempts.
-// An attempt is aborted when the next one is due, so a transfer that takes longer to transmit cannot be acknowledged.
+// An attempt is aborted when the next one is due, so only the last one can take longer than this to transmit.
 // Longer intervals delay the delivery after a loss of connectivity, or prevent it if the deadline is near.
 // Shorter intervals cause more useless traffic while the remote is not reachable. For example, for 2400 messages sent
 // at 1 Hz with the deadline of 15 minutes, of which 600 are sent while the remote is not reachable for 10 minutes:
@@ -2377,6 +2377,7 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     const cy_us_t ack_deadline = sooner(self->ack_timeout + now, self->deadline); // manage possible scheduler lag
     const bool    last_attempt =
       ack_is_last_attempt(ack_deadline, self->ack_timeout, self->ack_timeout_max, self->deadline);
+    const cy_us_t tx_deadline = last_attempt ? self->deadline : ack_deadline;
     CY_ASSERT(ack_deadline > now);
 
     // We can use multicast throughout, but it may be inefficient if we only need to reach few remaining subscribers.
@@ -2408,7 +2409,7 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     }
 
     // Send the message.
-    const cy_err_t er = do_publish_impl(self->owner, ack_deadline, *self->data, header_msg_rel, self->base.key, lane_p);
+    const cy_err_t er = do_publish_impl(self->owner, tx_deadline, *self->data, header_msg_rel, self->base.key, lane_p);
     ON_ASYNC_ERROR_IF(cy, topic, er);
     self->compromised = self->compromised || (er != CY_OK);
     self->error       = (er != CY_OK) ? er : self->error; // May overwrite lag error because this one is stronger.
@@ -2420,11 +2421,8 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     if (last_attempt) {
         bytes_undup(cy, self->data); // Release memory ASAP, no longer going to need it.
         self->data = NULL;
-        future_deadline_arm(base, self->deadline);
-    } else {
-        CY_ASSERT(ack_deadline < self->deadline);
-        future_deadline_arm(base, ack_deadline);
     }
+    future_deadline_arm(base, tx_deadline);
 
     // Notify if any errors occurred, even if not yet done. The user will check the done state.
     if ((er != CY_OK) || sched_lag_error) {
@@ -2499,12 +2497,13 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
 
     // Compute the timings but don't arm the timer yet because transmission may still fail.
     // The transmission deadline of each attempt equals the next attempt time such that we don't enqueue duplicates.
+    // The last attempt can take all of the remaining time.
     // If the application gave us a deadline that's too tight, that's on them -- we will still try hoping for the best.
     // Remember that the given deadline is a strict limit that we are not allowed to exceed.
     const cy_us_t now          = cy_now(cy);
     const cy_us_t ack_deadline = sooner(deadline, now + fut->ack_timeout);
-    const cy_us_t tx_deadline  = ack_deadline;
     const bool    one_shot     = ack_is_last_attempt(ack_deadline, fut->ack_timeout, fut->ack_timeout_max, deadline);
+    const cy_us_t tx_deadline  = one_shot ? deadline : ack_deadline;
 
     // If we anticipate retransmissions, copy the data. This is wasteful. There is a way to improve it though:
     // we can extend the transport API such that we could copy once into the TX queue memory and then hold it via
@@ -2552,7 +2551,7 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
     const bool insert_ok = future_index_insert(&fut->base, &topic->pub_futures_by_tag, fut->base.key);
     CY_ASSERT(insert_ok); // cannot fail by design
     (void)insert_ok;
-    future_deadline_arm(&fut->base, one_shot ? deadline : ack_deadline);
+    future_deadline_arm(&fut->base, tx_deadline);
     return &fut->base;
 }
 
@@ -4208,10 +4207,11 @@ static void respond_future_timeout(cy_future_t* const base, const cy_us_t schedu
     const cy_us_t ack_deadline = sooner(self->ack_timeout + now, self->deadline); // manage possible scheduler lag
     const bool    last_attempt =
       ack_is_last_attempt(ack_deadline, self->ack_timeout, self->ack_timeout_max, self->deadline);
+    const cy_us_t tx_deadline = last_attempt ? self->deadline : ack_deadline;
     CY_ASSERT(ack_deadline > now);
 
     // Send the message.
-    const cy_err_t er = do_respond(&self->breadcrumb, ack_deadline, *self->data, header_rsp_rel, self->tag);
+    const cy_err_t er = do_respond(&self->breadcrumb, tx_deadline, *self->data, header_rsp_rel, self->tag);
     ON_ASYNC_ERROR_IF(cy, NULL, er);
     self->error = (er != CY_OK) ? er : self->error; // Send errors are strong, overriding lag errors.
 
@@ -4222,11 +4222,8 @@ static void respond_future_timeout(cy_future_t* const base, const cy_us_t schedu
     if (last_attempt) {
         bytes_undup(cy, self->data); // Release memory ASAP, no longer going to need it.
         self->data = NULL;
-        future_deadline_arm(base, self->deadline);
-    } else {
-        CY_ASSERT(ack_deadline < self->deadline);
-        future_deadline_arm(base, ack_deadline);
     }
+    future_deadline_arm(base, tx_deadline);
 
     // Notify if any errors occurred, but we are not done yet.
     if ((er != CY_OK) || sched_lag_error) {
@@ -4295,14 +4292,15 @@ cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_
 
     // Compute the timings but don't arm the timer yet because transmission may still fail.
     // The transmission deadline of each attempt equals the next attempt time such that we don't enqueue duplicates.
+    // The last attempt can take all of the remaining time.
     // If the application gave us a deadline that's too tight, that's on them -- we will still try hoping for the best.
     // Remember that the given deadline is a strict limit that we are not allowed to exceed.
     fut->ack_timeout           = derive_ack_timeout(cy, breadcrumb->priority, cy->ack_timeout_max);
     fut->ack_timeout_max       = cy->ack_timeout_max;
     const cy_us_t now          = cy_now(cy);
     const cy_us_t ack_deadline = sooner(deadline, now + fut->ack_timeout);
-    const cy_us_t tx_deadline  = ack_deadline;
     const bool    one_shot     = ack_is_last_attempt(ack_deadline, fut->ack_timeout, fut->ack_timeout_max, deadline);
+    const cy_us_t tx_deadline  = one_shot ? deadline : ack_deadline;
 
     // If we anticipate retransmissions, copy the data. This is wasteful. There is a way to improve it though:
     // we can extend the transport API such that we could copy once into the TX queue memory and then hold it via
@@ -4351,7 +4349,7 @@ cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_
     }
 
     // Complete the infallible steps.
-    future_deadline_arm(&fut->base, one_shot ? deadline : ack_deadline);
+    future_deadline_arm(&fut->base, tx_deadline);
     return (cy_future_t*)fut;
 }
 

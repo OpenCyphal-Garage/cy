@@ -21,6 +21,7 @@ struct frame_info_t final
 
     cy_us_t send_time{ 0 };
     cy_us_t deliver_time{ 0 };
+    cy_us_t deadline{ 0 }; // Transmission deadline.
 
     std::uint8_t  header_type{ 0U };
     bool          has_tag{ false };

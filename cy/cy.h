@@ -312,8 +312,8 @@ void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority);
 /// Non-positive values select the defaults, see cy_ack_timeout_default_set(); they rarely need to be changed.
 /// Applies to the messages published afterward.
 ///
-/// Messages that take longer than the maximum to transmit cannot be delivered reliably, so slow links may need a larger
-/// value; the transport may have a limit of its own.
+/// An attempt is aborted when the next one is due, so messages that take longer than the maximum to transmit can only
+/// be delivered by the last attempt. Slow links may need a larger value; the transport may have a limit of its own.
 /// Smaller values speed up the recovery after a loss of connectivity, but cause more traffic while it lasts.
 /// The maximum is capped because the remotes do not remember a message forever; with large values, it may be delivered
 /// twice if just a few attempts are lost in a row.

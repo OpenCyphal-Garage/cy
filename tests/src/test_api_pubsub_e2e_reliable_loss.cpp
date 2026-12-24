@@ -663,10 +663,12 @@ void check_retransmission_interval_limit(const cy_us_t max_interval, const bool 
     // The second deadline leaves exactly enough time for the last attempt, the first one is short of it.
     for (const cy_us_t deadline : { ramp_duration + (max_interval * 4) - 1, ramp_duration + (max_interval * 4) }) {
         std::vector<cy_us_t> attempts{};
+        std::vector<cy_us_t> tx_deadlines{};
         e2e::fault_plan_t    faults{};
         e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& frame) {
             if (is_rel_a_to_b(frame)) {
                 attempts.push_back(frame.send_time);
+                tx_deadlines.push_back(frame.deadline);
             }
             return is_rel_a_to_b(frame);
         });
@@ -703,8 +705,10 @@ void check_retransmission_interval_limit(const cy_us_t max_interval, const bool 
         cy_us_t expected = ack_timeout_us;
         for (std::size_t i = 1U; i < attempts.size(); i++) {
             TEST_ASSERT_EQUAL_INT64(expected, attempts.at(i) - attempts.at(i - 1U));
+            TEST_ASSERT_EQUAL_INT64(attempts.at(i), tx_deadlines.at(i - 1U)); // Aborted when the next one is due.
             expected = std::min(expected * 2, max_interval);
         }
+        TEST_ASSERT_EQUAL_INT64(deadline, tx_deadlines.back()); // The last one can take all of the remaining time.
 
         e2e::cleanup_case(net, now, { fut }, { sub }, { pub }, step_us, 40'000, 20'000U);
     }
@@ -715,6 +719,38 @@ void test_api_pubsub_e2e_b16_retransmission_interval_is_limited()
     check_retransmission_interval_limit(30'000'000, true);
     check_retransmission_interval_limit(1'000'000, false);
     check_retransmission_interval_limit(100'000'000, false);
+}
+
+// If there is no time for another attempt, the first one can take all of the time.
+void test_api_pubsub_e2e_b19_single_attempt_is_not_aborted_early()
+{
+    for (const cy_us_t deadline : { ack_timeout_us / 2, ack_timeout_us * 2, (ack_timeout_us * 3) - 1 }) {
+        std::vector<cy_us_t> tx_deadlines{};
+        e2e::fault_plan_t    faults{};
+        e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& frame) {
+            if (is_rel_a_to_b(frame)) {
+                tx_deadlines.push_back(frame.deadline);
+            }
+            return false;
+        });
+        e2e::sim_net_t net{};
+        TEST_ASSERT_EQUAL_INT(CY_OK,
+                              e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), 0xB19U));
+        e2e::sim_net_faults_set(net, &faults);
+        cy_us_t now = 0;
+
+        cy_publisher_t* const pub = make_publisher(net, "e2e/b19/topic");
+        arrival_capture_t     capture{};
+        cy_future_t* const    sub = make_subscriber(net, "e2e/b19/topic", capture);
+
+        e2e::set_now(net, now);
+        cy_future_t* const fut = publish_reliable(pub, 219U, 1U, now, deadline);
+        TEST_ASSERT_NOT_NULL(fut);
+        TEST_ASSERT_EQUAL_size_t(1U, tx_deadlines.size());
+        TEST_ASSERT_EQUAL_INT64(now + deadline, tx_deadlines.front());
+
+        e2e::cleanup_case(net, now, { fut }, { sub }, { pub }, step_us, 40'000, 20'000U);
+    }
 }
 
 // The connectivity is lost right after the subscriber received the message but before the publisher received the ACK.
@@ -888,6 +924,7 @@ int main()
     RUN_TEST(test_api_pubsub_e2e_b14_scout_discovers_longest_topic_name);
     RUN_TEST(test_api_pubsub_e2e_b15_late_retransmission_is_refused);
     RUN_TEST(test_api_pubsub_e2e_b16_retransmission_interval_is_limited);
+    RUN_TEST(test_api_pubsub_e2e_b19_single_attempt_is_not_aborted_early);
     RUN_TEST(test_api_pubsub_e2e_b17_no_duplicates_after_long_outage);
     return UNITY_END();
 }

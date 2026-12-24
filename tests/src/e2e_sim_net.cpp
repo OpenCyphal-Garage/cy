@@ -257,6 +257,7 @@ cy_err_t enqueue_frame(sim_node_t&                       src,
                        const bool                        unicast,
                        const std::uint32_t               subject_id,
                        const cy_prio_t                   priority,
+                       const cy_us_t                     deadline,
                        const std::vector<unsigned char>& wire)
 {
     sim_net_t&   net = *src.network;
@@ -268,6 +269,7 @@ cy_err_t enqueue_frame(sim_node_t&                       src,
     base.priority     = priority;
     base.send_time    = src.now;
     base.deliver_time = src.now;
+    base.deadline     = deadline;
     base.wire         = wire;
     frame_parse(base);
 
@@ -303,6 +305,7 @@ cy_err_t enqueue_frame(sim_node_t&                       src,
 cy_err_t enqueue_subject(sim_node_t&                       src,
                          const std::uint32_t               subject_id,
                          const cy_prio_t                   priority,
+                         const cy_us_t                     deadline,
                          const std::vector<unsigned char>& wire)
 {
     const sim_net_t& net          = *src.network;
@@ -316,7 +319,7 @@ cy_err_t enqueue_subject(sim_node_t&                       src,
         if (!is_broadcast && (find_reader(net.nodes.at(i), subject_id) == nullptr)) {
             continue;
         }
-        const cy_err_t err = enqueue_frame(src, i, false, subject_id, priority, wire);
+        const cy_err_t err = enqueue_frame(src, i, false, subject_id, priority, deadline, wire);
         if ((result == CY_OK) && (err != CY_OK)) {
             result = err;
         }
@@ -327,6 +330,7 @@ cy_err_t enqueue_subject(sim_node_t&                       src,
 cy_err_t enqueue_unicast(sim_node_t&                       src,
                          const std::uint64_t               destination_node_id,
                          const cy_prio_t                   priority,
+                         const cy_us_t                     deadline,
                          const std::vector<unsigned char>& wire)
 {
     const sim_net_t&  net = *src.network;
@@ -334,7 +338,7 @@ cy_err_t enqueue_unicast(sim_node_t&                       src,
     if (ix >= net.nodes.size()) {
         return CY_OK;
     }
-    return enqueue_frame(src, ix, true, 0U, priority, wire);
+    return enqueue_frame(src, ix, true, 0U, priority, deadline, wire);
 }
 
 void deliver_frame(sim_net_t& net, const queued_frame_t& frame)
@@ -415,7 +419,7 @@ extern "C" cy_err_t sim_subject_writer_send(cy_platform_t* const       platform,
     if (!flatten_fragments(message, wire)) {
         return CY_ERR_ARGUMENT;
     }
-    return enqueue_subject(*self, writer->subject_id, priority, wire);
+    return enqueue_subject(*self, writer->subject_id, priority, deadline, wire);
 }
 
 extern "C" cy_subject_reader_t* sim_subject_reader_new(cy_platform_t* const platform,
@@ -491,7 +495,7 @@ extern "C" cy_err_t sim_unicast_send(cy_platform_t* const   platform,
     if (!flatten_fragments(message, wire)) {
         return CY_ERR_ARGUMENT;
     }
-    return enqueue_unicast(*self, lane->id, lane->prio, wire);
+    return enqueue_unicast(*self, lane->id, lane->prio, deadline, wire);
 }
 
 extern "C" void sim_unicast_extent_set(cy_platform_t* const platform, const std::size_t extent)
