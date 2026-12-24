@@ -1396,6 +1396,7 @@ void test_api_dedup_gc_after_session_lifetime()
     TEST_ASSERT_NOT_NULL(topic);
 
     // Create a dedup entry by sending a reliable message.
+    platform.now = 1000;
     dispatch_message(&platform, topic, header_msg_reliable, UINT64_C(0x5001), UINT64_C(0xABC), 1000, 0x11U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count);
 
@@ -1415,6 +1416,46 @@ void test_api_dedup_gc_after_session_lifetime()
     platform_deinit(&platform);
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
+}
+
+// If a message takes several minutes to receive, its state must not expire earlier because of that.
+void test_api_remote_states_are_kept_since_the_last_reception()
+{
+    constexpr cy_us_t lifetime = 600'000'000;
+    constexpr cy_us_t duration = 180'000'000;
+    for (const bool ordered : { false, true }) {
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        cy_future_t* const sub = ordered ? cy_subscribe_ordered(platform.cy, cy_str("rx/slow"), 256U, 0)
+                                         : cy_subscribe(platform.cy, cy_str("rx/slow"), 256U);
+        TEST_ASSERT_NOT_NULL(sub);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/slow"));
+        TEST_ASSERT_NOT_NULL(topic);
+
+        platform.now = duration;
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, 0, 0x11U);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+        TEST_ASSERT_EQUAL_size_t(1U, platform.unicast_count);
+
+        // An older message and a duplicate; the former can only be accepted by the subscriber that is not ordered.
+        platform.now += lifetime - 1;
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1233U, 0xAAU, platform.now - duration, 0x22U);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT64(ordered ? 1U : 2U, cy_arrival_count(sub));
+        TEST_ASSERT_EQUAL_size_t(ordered ? 1U : 2U, platform.unicast_count);
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, platform.now - duration, 0x11U);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT64(ordered ? 1U : 2U, cy_arrival_count(sub));
+        TEST_ASSERT_EQUAL_size_t(ordered ? 2U : 3U, platform.unicast_count);
+
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
 }
 
 /// When an ordered subscriber is disposed while it has interned (not yet ejected) messages, the deferred destruction
@@ -1695,6 +1736,7 @@ int main()
     RUN_TEST(test_api_disposed_subscriber_skipped_on_message);
     RUN_TEST(test_api_reliable_too_old_is_refused);
     RUN_TEST(test_api_dedup_gc_after_session_lifetime);
+    RUN_TEST(test_api_remote_states_are_kept_since_the_last_reception);
     RUN_TEST(test_api_ordered_disposed_subscriber_drops_interned_messages);
     RUN_TEST(test_api_ordered_resequencing_on_large_tag_gap);
     RUN_TEST(test_api_ordered_reordering_slot_alloc_oom);

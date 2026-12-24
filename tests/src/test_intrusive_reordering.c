@@ -170,6 +170,7 @@ static bool push_message_rr(reorder_env_t* const self,
 {
     cy_message_t* const msg = cy_test_message_make(&self->fixture.heap, &payload, 1);
     TEST_ASSERT_NOT_NULL(msg);
+    self->fixture.now         = later(self->fixture.now, ts);
     const cy_message_ts_t mts = { .timestamp = ts, .content = msg };
     const bool            out = reordering_push(rr, tag, cy_prio_nominal, mts);
     cy_message_refcount_dec(msg); // Simulate the caller dropping ownership after reordering_push().

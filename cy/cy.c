@@ -3413,7 +3413,7 @@ static bool reordering_push(reordering_t* const   self,
     // Late drops must refresh recency too: while the remote keeps retransmitting a window-dropped tag, the state must
     // survive, or its reaping would let the retransmit be resequenced as a fresh session -- delivered out of order and
     // falsely acked.
-    self->last_active_at = message.timestamp;
+    self->last_active_at = cy_now(cy);
     enlist_head(&self->subscriber->list_reordering_by_recency, &self->list_recency);
 
     // Late arrival or duplicate, the gap is already closed and the application has moved on, cannot accept.
@@ -3597,6 +3597,7 @@ static bool on_message(cy_t* const           cy,
                        const cy_lane_t       lane)
 {
     implicit_animate(topic);
+    const cy_us_t now = cy_now(cy); // The message timestamp may be much older because it is that of the first frame.
 
     // Reliable transfers may be duplicated in case of ACK loss.
     // Non-reliable transfers are deduplicated by the transport, which makes them much more efficient.
@@ -3615,7 +3616,7 @@ static bool on_message(cy_t* const           cy,
     // Consult the dedup filter now; commit is deferred to the tail, after acceptance (see dedup_commit).
     dedup_t* dedup = NULL;
     if (reliable) {
-        dedup_drop_stale(topic, message.timestamp); // Sweep before insert; a factory must never mutate the target tree.
+        dedup_drop_stale(topic, now); // Sweep before insert; a factory must never mutate the target tree.
         dedup_factory_context_t ctx = { .owner = topic, .remote_id = lane.id, .tag = tag };
         dedup = CAVL2_TO_OWNER(cavl2_find_or_insert(&topic->sub_index_dedup_by_remote_id, // ------
                                                     &lane.id,
@@ -3631,7 +3632,7 @@ static bool on_message(cy_t* const           cy,
             return false; // The remote will retransmit and we might be able to accept it then.
         }
         CY_ASSERT(dedup->remote_id == lane.id);
-        dedup_touch(dedup, topic, message.timestamp);
+        dedup_touch(dedup, topic, now);
         if (dedup_check(dedup, tag)) {
             CY_TRACE(cy, "🍒 Dup N%016jx tag=%016jx", (uintmax_t)lane.id, (uintmax_t)tag);
             return true; // Already received, ack but don't process.
@@ -3658,7 +3659,7 @@ static bool on_message(cy_t* const           cy,
             }
             const bool use_reordering = (sub->params.reordering_window >= 0); // minimums enforced at API level
             if (use_reordering) {
-                reordering_drop_stale(sub, message.timestamp); // Sweep before insert; factory must not mutate the tree.
+                reordering_drop_stale(sub, now); // Sweep before insert; factory must not mutate the tree.
                 reordering_context_t ctx = {
                     .lane       = lane,
                     .subscriber = sub,
