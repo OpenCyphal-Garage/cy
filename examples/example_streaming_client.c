@@ -34,9 +34,8 @@ static void on_stream_response(cy_future_t* const future)
     client_state_t* const st = (client_state_t*)cy_future_context(future).ptr[0];
     assert(st != NULL);
     if (!cy_future_done(future)) {
-        // Intermediate progress update: request has been delivered, waiting for data stream.
-        (void)fprintf(stderr, "request delivered, waiting for data stream...\n");
-        return;
+        (void)fprintf(stderr, "request transient error: %d\n", cy_future_error(future));
+        return; // Keep waiting, the delivery attempts continue.
     }
     if (cy_future_error(future) != CY_OK) {
         (void)fprintf(stderr, "request timed out\n");

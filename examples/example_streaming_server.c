@@ -83,7 +83,6 @@ static void on_response_future_update(cy_future_t* const future)
     stream_state_t* const s = (stream_state_t*)cy_future_context(future).ptr[0];
     assert((s != NULL) && (s->pending_response == future));
     assert(s->remaining > 0);
-    s->pending_response = NULL;
 
     const cy_err_t err = cy_future_error(future);
     if (!cy_future_done(future)) {
@@ -93,8 +92,9 @@ static void on_response_future_update(cy_future_t* const future)
                       (uintmax_t)s->breadcrumb.seqno,
                       (uintmax_t)s->remaining,
                       err);
-        return;
+        return; // Keep waiting, the delivery attempts continue.
     }
+    s->pending_response = NULL;
 
     if (err == CY_OK) {
         s->remaining--;

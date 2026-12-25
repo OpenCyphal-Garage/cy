@@ -9,7 +9,6 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | ID | Summary | Severity | Recommendation | Status |
 |----|---------|----------|----------------|--------|
 | B11 | Long streams may use only one of the redundant UDP interfaces | Low | To be discussed | New |
-| C1a | Example server crashes if a response cannot be retransmitted | Medium | Implement | Next |
 | C1b | Answered request may change to a failed one | Medium | Implement | Next |
 | C1c | Future callbacks are invoked while the operation is still pending | Medium | Implement, disputed | Deferred |
 | C2 | Only ordered subscribers report `CY_ERR_MEMORY` through the future | Low | Implement with C1c, disputed | Deferred |
@@ -42,14 +41,6 @@ If a retransmission cannot be sent, or if the event loop is late, `publish_futur
 `respond_future_timeout()` invoke the user callback while the future is not done yet. The operation then continues. This
 behavior is documented and was deliberately kept in #61.
 
-#### C1a. Example server crashes if a response cannot be retransmitted
-
-`on_response_future_update()` in `example_streaming_server.c` clears `pending_response` before checking if the future is
-done, so the next callback causes an assertion failure. Besides, `example_streaming_client.c` reports that the request
-is delivered in this case, which is incorrect.
-
-Proposal: clear `pending_response` only when the future is done, and correct the message in the client.
-
 #### C1b. Answered request may change to a failed one
 
 `request_publish_callback()` reports the delivery failure and transient errors even if a response has already been
@@ -59,7 +50,7 @@ Proposal: ignore the errors of the request publication after the first response.
 
 #### C1c. Remove the callbacks for transient errors
 
-- Both streaming examples handle these callbacks incorrectly, and they already caused a serious defect that was fixed in
+- Both streaming examples used to handle these callbacks incorrectly, and they already caused a serious defect that was fixed in
   #61: `cy_future_destroy()` cannot be used as a callback because it would cancel the operation on the first transient
   error.
 - `CY_ERR_LAG` is only reported if the event loop wakes up within the last ACK timeout before the deadline.
