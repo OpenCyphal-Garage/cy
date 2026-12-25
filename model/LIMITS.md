@@ -72,7 +72,7 @@ An ordered subscriber may deliver a message after a newer one if no new messages
 
 _Example_: message 2 is delivered while message 1 is lost, and then the publisher goes silent. All retries of message 1 are lost for 10 minutes, and the next one gets through.
 
-_Why accepted_: same as for duplication after a long loss of connectivity. Retries of other messages that are refused or recognized as duplicates do not prolong the state; changing that would complicate the reception of every message to cover only a small part of such cases.
+_Why accepted_: same as for duplication after a long loss of connectivity. Retries of other messages only prolong the state if they reach the ordered subscriber; the ones that are behind the log or recognized as duplicates are dropped before that. Changing that would complicate the reception of every message to cover only a small part of such cases.
 
 ## False success
 
