@@ -341,6 +341,72 @@ void setUp(void) {}
 
 void tearDown(void) {}
 
+static void set_interface_state(const char* const iface_name, const bool up)
+{
+    char command[256];
+    (void)snprintf(
+      command, sizeof(command), "sudo -n ip link set dev %s %s >/dev/null 2>&1", iface_name, up ? "up" : "down");
+    TEST_ASSERT_EQUAL_INT(0, run_cmd(command));
+}
+
+// The CPU time taken by the process while spinning, as a fraction of the given time.
+static double spin_and_measure_load(cy_t* const cy, const cy_us_t duration)
+{
+    const clock_t before = clock();
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_until(cy, cy_now(cy) + duration));
+    return ((double)(clock() - before) / (double)CLOCKS_PER_SEC) / ((double)duration * 1e-6);
+}
+
+// There must be no busy loop while the interface is down. The messages are sent when it is up again.
+static void test_api_can_socketcan_e2e_interface_down(void)
+{
+    const char*          iface      = iface_name_buffer();
+    cy_platform_t* const platform_a = cy_can_socketcan_new(1U, &iface, 1000U);
+    cy_platform_t* const platform_b = cy_can_socketcan_new(1U, &iface, 1000U);
+    TEST_ASSERT_NOT_NULL(platform_a);
+    TEST_ASSERT_NOT_NULL(platform_b);
+    cy_t* const cy_a = cy_new(platform_a, cy_str("down_a"), cy_str(""));
+    cy_t* const cy_b = cy_new(platform_b, cy_str("down_b"), cy_str(""));
+    TEST_ASSERT_NOT_NULL(cy_a);
+    TEST_ASSERT_NOT_NULL(cy_b);
+    cy_publisher_t* const pub = cy_advertise(cy_a, cy_str("500#500"));
+    cy_future_t* const    sub = cy_subscribe(cy_b, cy_str("500#500"), 64U);
+    TEST_ASSERT_NOT_NULL(pub);
+    TEST_ASSERT_NOT_NULL(sub);
+    const canard_t* const canard = cy_can_canard(platform_a);
+    const cy_bytes_t      msg    = { .size = 3U, .data = "abc", .next = NULL };
+    spin_pair(cy_a, cy_b, 100U);
+    TEST_ASSERT_EQUAL_size_t(0U, canard->tx.queue_size);
+
+    set_interface_state(iface, false);
+    TEST_ASSERT_TRUE(spin_and_measure_load(cy_a, 300000) < 0.5); // Idle.
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, cy_now(cy_a) + 10000000, msg));
+    TEST_ASSERT_TRUE(spin_and_measure_load(cy_a, 300000) < 0.5);
+    TEST_ASSERT_TRUE(canard->tx.queue_size > 0U);
+    TEST_ASSERT_EQUAL_UINT64(0U, cy_arrival_count(sub));
+    set_interface_state(iface, true);
+    spin_pair(cy_a, cy_b, 100U);
+    TEST_ASSERT_EQUAL_size_t(0U, canard->tx.queue_size);
+    TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+
+    // The state of the interface has changed while there was nothing to send, but the first message must not be lost.
+    set_interface_state(iface, false);
+    spin_pair(cy_a, cy_b, 10U);
+    set_interface_state(iface, true);
+    spin_pair(cy_a, cy_b, 10U);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, cy_now(cy_a) + 10000000, msg));
+    spin_pair(cy_a, cy_b, 100U);
+    TEST_ASSERT_EQUAL_UINT64(2U, cy_arrival_count(sub));
+
+    cy_future_destroy(sub);
+    cy_unadvertise(pub);
+    spin_pair(cy_a, cy_b, 1U);
+    cy_destroy(cy_a);
+    cy_destroy(cy_b);
+    cy_can_socketcan_destroy(platform_a);
+    cy_can_socketcan_destroy(platform_b);
+}
+
 int main(void)
 {
     int result = 0;
@@ -352,6 +418,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_api_can_socketcan_e2e_smoke);
     RUN_TEST(test_api_can_socketcan_e2e_gossip_classic_vxcan);
+    RUN_TEST(test_api_can_socketcan_e2e_interface_down);
     result = UNITY_END();
 
     destroy_vcan_interface(iface_name_buffer());
