@@ -1,4 +1,5 @@
 #include "test_support.h"
+#include <cy_platform.h>
 #include <unity.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -128,7 +129,8 @@ static void test_api_can_spin_nonblocking_limit(void)
     destroy_pair(&tx, &rx, sub);
 }
 
-static void test_api_can_spin_nonblocking_delivers_first_post_watermark_frame(void)
+// If the driver takes the timestamp when the frame is read from its queue, all frames are newer than the spin call.
+static void test_api_can_spin_nonblocking_does_not_stop_at_new_frames(void)
 {
     can_test_bus_t  bus;
     can_test_node_t tx;
@@ -140,11 +142,9 @@ static void test_api_can_spin_nonblocking_delivers_first_post_watermark_frame(vo
 
     const size_t rx_calls = rx.rx_calls;
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(rx.cy));
-    TEST_ASSERT_EQUAL_size_t(1U, capture.count);
-    TEST_ASSERT_EQUAL_size_t(2U, rx.rx_count);
-    TEST_ASSERT_EQUAL_size_t(rx_calls + 1U, rx.rx_calls);
-    can_test_node_spin(&rx, spin_slice_us);
     TEST_ASSERT_EQUAL_size_t(3U, capture.count);
+    TEST_ASSERT_EQUAL_size_t(0U, rx.rx_count);
+    TEST_ASSERT_EQUAL_size_t(rx_calls + 3U, rx.rx_calls);
 
     destroy_pair(&tx, &rx, sub);
 }
@@ -212,7 +212,8 @@ static void test_api_can_spin_blocking_delivers_first_post_deadline_frame(void)
     const cy_us_t                   deadline = cy_now(rx.cy) + spin_slice_us;
     queue(&tx, &rx, 901U, 2U, deadline + 1);
 
-    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_until(rx.cy, deadline));
+    // Bypass cy_spin_until() because it does a non-blocking spin first, which would process both frames.
+    TEST_ASSERT_EQUAL_INT(CY_OK, rx.platform->vtable->spin(rx.platform, deadline));
     TEST_ASSERT_EQUAL_size_t(1U, capture.count);
     TEST_ASSERT_EQUAL_size_t(1U, rx.rx_count);
     can_test_node_spin(&rx, spin_slice_us);
@@ -229,7 +230,7 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_api_can_spin_nonblocking_limit);
-    RUN_TEST(test_api_can_spin_nonblocking_delivers_first_post_watermark_frame);
+    RUN_TEST(test_api_can_spin_nonblocking_does_not_stop_at_new_frames);
     RUN_TEST(test_api_can_spin_nonblocking_empty_rx_once);
     RUN_TEST(test_api_can_spin_final_poll_transmits_callback_response);
     RUN_TEST(test_api_can_spin_blocking_is_not_limited);

@@ -21,6 +21,7 @@
 #define RAPIDHASH_COMPACT
 #include <rapidhash.h>
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -31,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
+#include <ifaddrs.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
 
@@ -38,10 +40,13 @@ typedef struct
 {
     int           sock_fd[CANARD_IFACE_COUNT];
     uint_least8_t iface_count;
-    bool          fd_capable;
+    char          iface_name[CANARD_IFACE_COUNT][IFNAMSIZ];
+    cy_us_t       iface_retry_at[CANARD_IFACE_COUNT]; // When to look for the interface if it was removed, else zero.
 } socketcan_t;
 
 #define TX_RETRY_INTERVAL_us 500LL
+
+#define IFACE_RETRY_INTERVAL_us 100000LL
 
 static const size_t socketcan_filter_count = 511U;
 
@@ -50,6 +55,43 @@ static cy_us_t socketcan_now(void)
     struct timespec ts;
     (void)clock_gettime(CLOCK_MONOTONIC, &ts);
     return ((cy_us_t)ts.tv_sec * 1000000LL) + (cy_us_t)(ts.tv_nsec / 1000L);
+}
+
+// If the interface does not exist, SIOCGIFINDEX and similar may cause the kernel to run modprobe, which is slow.
+static bool iface_is_up(const char* const name)
+{
+    struct ifaddrs* all = NULL;
+    if (getifaddrs(&all) < 0) {
+        return false;
+    }
+    bool out = false;
+    for (const struct ifaddrs* it = all; it != NULL; it = it->ifa_next) {
+        out = out || ((strcmp(it->ifa_name, name) == 0) && ((it->ifa_flags & (unsigned)IFF_UP) != 0));
+    }
+    freeifaddrs(all);
+    return out;
+}
+
+static bool socketcan_bind(const socketcan_t* const self, const uint_least8_t iface_index)
+{
+    const int    sock = self->sock_fd[iface_index];
+    struct ifreq ifr;
+    (void)memset(&ifr, 0, sizeof(ifr));
+    (void)memcpy(ifr.ifr_name, self->iface_name[iface_index], IFNAMSIZ);
+    if (ioctl(sock, SIOCGIFINDEX, &ifr) < 0) {
+        return false;
+    }
+    // The kernel drops the filters when the interface is removed, so accept everything until they are configured again;
+    // this only affects the performance.
+    const struct can_filter filter = { .can_id = CAN_EFF_FLAG, .can_mask = CAN_EFF_FLAG | CAN_RTR_FLAG };
+    if (setsockopt(sock, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter)) < 0) {
+        return false;
+    }
+    struct sockaddr_can addr;
+    (void)memset(&addr, 0, sizeof(addr));
+    addr.can_family  = AF_CAN;
+    addr.can_ifindex = ifr.ifr_ifindex;
+    return bind(sock, (struct sockaddr*)&addr, sizeof(addr)) == 0;
 }
 
 // =====================================================================================================================
@@ -97,14 +139,19 @@ static bool v_rx(void* const         user,
                  const uint_least8_t tx_pending_iface_bitmap)
 {
     socketcan_t* const self = (socketcan_t*)user;
+    const cy_us_t      now  = socketcan_now();
     struct pollfd      fds[CANARD_IFACE_COUNT];
     for (uint_least8_t i = 0; i < self->iface_count; i++) {
+        if ((self->iface_retry_at[i] > 0) && (self->iface_retry_at[i] <= now)) {
+            // A new interface may be renamed before it is brought up, so its name cannot be trusted until then.
+            const bool ok           = iface_is_up(self->iface_name[i]) && socketcan_bind(self, i);
+            self->iface_retry_at[i] = ok ? 0 : (now + IFACE_RETRY_INTERVAL_us);
+        }
         fds[i].fd      = self->sock_fd[i];
         fds[i].events  = POLLIN;
         fds[i].revents = 0;
     }
-    const cy_us_t now     = socketcan_now();
-    cy_us_t       timeout = (deadline > now) ? (deadline - now) : 0;
+    cy_us_t timeout = (deadline > now) ? (deadline - now) : 0;
     // If anything is pending, then the last attempt to transmit it has just failed. We cannot wait for POLLOUT because
     // the socket is reported as writable even if the interface is down or its queue is full.
     if ((tx_pending_iface_bitmap != 0) && (timeout > TX_RETRY_INTERVAL_us)) {
@@ -120,35 +167,20 @@ static bool v_rx(void* const         user,
         if ((fds[i].revents & (POLLIN | POLLERR)) == 0) { // NOLINT(*-signed-bitwise)
             continue; // If there is an error, it must be read to clear it, otherwise the next poll does not block.
         }
+        struct canfd_frame frame; // The layout of the classic frame is the same except that it is shorter.
+        const ssize_t      n = read(self->sock_fd[i], &frame, sizeof(frame));
+        if (n < (ssize_t)sizeof(struct can_frame)) {
+            if ((n < 0) && (errno == ENODEV)) {
+                self->iface_retry_at[i] = now;
+            }
+            continue;
+        }
         out_frame->iface_index = i;
         out_frame->timestamp   = socketcan_now(); // embedded systems would typically sample the hardware clock
-        if (self->fd_capable) {
-            struct canfd_frame frame;
-            const ssize_t      n = read(self->sock_fd[i], &frame, sizeof(frame));
-            if (n < (ssize_t)sizeof(struct can_frame)) {
-                continue;
-            }
-            out_frame->can_id = frame.can_id & CAN_EFF_MASK;
-            out_frame->fd     = ((size_t)n == sizeof(struct canfd_frame));
-            out_frame->len    = out_frame->fd ? frame.len : ((struct can_frame*)&frame)->can_dlc;
-            if (out_frame->len > 64) {
-                out_frame->len = 64;
-            }
-            (void)memcpy(out_frame->data, frame.data, out_frame->len);
-        } else {
-            struct can_frame frame;
-            const ssize_t    n = read(self->sock_fd[i], &frame, sizeof(frame));
-            if (n < (ssize_t)sizeof(frame)) {
-                continue;
-            }
-            out_frame->can_id = frame.can_id & CAN_EFF_MASK;
-            out_frame->fd     = false;
-            out_frame->len    = frame.can_dlc;
-            if (out_frame->len > 8) {
-                out_frame->len = 8;
-            }
-            (void)memcpy(out_frame->data, frame.data, out_frame->len);
-        }
+        out_frame->can_id      = frame.can_id & CAN_EFF_MASK;
+        out_frame->fd          = ((size_t)n == sizeof(struct canfd_frame));
+        out_frame->len         = (frame.len <= 64) ? frame.len : 64;
+        (void)memcpy(out_frame->data, frame.data, out_frame->len);
         return true;
     }
     return false;
@@ -257,7 +289,7 @@ cy_platform_t* cy_can_socketcan_new(const uint_least8_t iface_count,
         return NULL;
     }
     self->iface_count = iface_count;
-    self->fd_capable  = true; // Assume FD until proven otherwise.
+    bool fd_capable   = true; // Assume FD until proven otherwise.
     for (uint_least8_t i = 0; i < CANARD_IFACE_COUNT; i++) {
         self->sock_fd[i] = -1;
     }
@@ -280,24 +312,14 @@ cy_platform_t* cy_can_socketcan_new(const uint_least8_t iface_count,
             goto fail;
         }
         self->sock_fd[i] = sock;
-        // Bind to the named interface.
-        struct ifreq ifr;
-        (void)memset(&ifr, 0, sizeof(ifr));
-        (void)strncpy(ifr.ifr_name, iface_names[i], sizeof(ifr.ifr_name) - 1);
-        if (ioctl(sock, SIOCGIFINDEX, &ifr) < 0) {
-            goto fail;
-        }
-        struct sockaddr_can addr;
-        (void)memset(&addr, 0, sizeof(addr));
-        addr.can_family  = AF_CAN;
-        addr.can_ifindex = ifr.ifr_ifindex;
-        if (bind(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        (void)strncpy(self->iface_name[i], iface_names[i], IFNAMSIZ - 1);
+        if (!socketcan_bind(self, i)) {
             goto fail;
         }
         // Linux reports CAN FD support per interface via MTU. Socket-level CAN_RAW_FD_FRAMES is not enough because
         // classic-CAN interfaces may still accept the option while rejecting FD frames at transmission time.
         if (!socketcan_iface_is_fd_capable(sock, iface_names[i])) {
-            self->fd_capable = false;
+            fd_capable = false;
         }
         // Non-blocking mode.
         {
@@ -308,8 +330,8 @@ cy_platform_t* cy_can_socketcan_new(const uint_least8_t iface_count,
         }
     }
 
-    if (self->fd_capable && !socketcan_set_fd_frames(self, true)) {
-        self->fd_capable = false;
+    if (fd_capable && !socketcan_set_fd_frames(self, true)) {
+        fd_capable = false;
         (void)socketcan_set_fd_frames(self, false);
     }
 
@@ -317,7 +339,7 @@ cy_platform_t* cy_can_socketcan_new(const uint_least8_t iface_count,
                                              tx_queue_capacity,
                                              socketcan_filter_count,
                                              prng_seed,
-                                             self->fd_capable ? &socketcan_vtable_fd : &socketcan_vtable_classic,
+                                             fd_capable ? &socketcan_vtable_fd : &socketcan_vtable_classic,
                                              self);
     if (result == NULL) {
         goto fail;

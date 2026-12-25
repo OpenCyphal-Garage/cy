@@ -341,11 +341,11 @@ void setUp(void) {}
 
 void tearDown(void) {}
 
-static void set_interface_state(const char* const iface_name, const bool up)
+static void ip_link(const char* const action, const char* const iface_name, const char* const arguments)
 {
     char command[256];
     (void)snprintf(
-      command, sizeof(command), "sudo -n ip link set dev %s %s >/dev/null 2>&1", iface_name, up ? "up" : "down");
+      command, sizeof(command), "sudo -n ip link %s dev %s %s >/dev/null 2>&1", action, iface_name, arguments);
     TEST_ASSERT_EQUAL_INT(0, run_cmd(command));
 }
 
@@ -378,25 +378,122 @@ static void test_api_can_socketcan_e2e_interface_down(void)
     spin_pair(cy_a, cy_b, 100U);
     TEST_ASSERT_EQUAL_size_t(0U, canard->tx.queue_size);
 
-    set_interface_state(iface, false);
+    ip_link("set", iface, "down");
     TEST_ASSERT_TRUE(spin_and_measure_load(cy_a, 300000) < 0.5); // Idle.
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, cy_now(cy_a) + 10000000, msg));
     TEST_ASSERT_TRUE(spin_and_measure_load(cy_a, 300000) < 0.5);
     TEST_ASSERT_TRUE(canard->tx.queue_size > 0U);
     TEST_ASSERT_EQUAL_UINT64(0U, cy_arrival_count(sub));
-    set_interface_state(iface, true);
+    ip_link("set", iface, "up");
     spin_pair(cy_a, cy_b, 100U);
     TEST_ASSERT_EQUAL_size_t(0U, canard->tx.queue_size);
     TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
 
     // The state of the interface has changed while there was nothing to send, but the first message must not be lost.
-    set_interface_state(iface, false);
+    ip_link("set", iface, "down");
     spin_pair(cy_a, cy_b, 10U);
-    set_interface_state(iface, true);
+    ip_link("set", iface, "up");
     spin_pair(cy_a, cy_b, 10U);
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, cy_now(cy_a) + 10000000, msg));
     spin_pair(cy_a, cy_b, 100U);
     TEST_ASSERT_EQUAL_UINT64(2U, cy_arrival_count(sub));
+
+    cy_future_destroy(sub);
+    cy_unadvertise(pub);
+    spin_pair(cy_a, cy_b, 1U);
+    cy_destroy(cy_a);
+    cy_destroy(cy_b);
+    cy_can_socketcan_destroy(platform_a);
+    cy_can_socketcan_destroy(platform_b);
+}
+
+// A removed interface is used again after it is back, both for transmission and reception.
+static void test_api_can_socketcan_e2e_interface_removed(void)
+{
+    const char* const iface = iface_name_buffer();
+    char              spare[16]; // Only used by one of the nodes, so the redundant interface has a different index.
+    char              decoy[16];
+    char              rename[32];
+    (void)snprintf(spare, sizeof(spare), "y%.14s", iface);
+    (void)snprintf(decoy, sizeof(decoy), "x%.14s", iface);
+    (void)snprintf(rename, sizeof(rename), "name %s", decoy);
+    ip_link("add", spare, "type vcan");
+    ip_link("set", spare, "up");
+    const char* const    ifaces[2]  = { spare, iface };
+    cy_platform_t* const platform_a = cy_can_socketcan_new(2U, ifaces, 1000U);
+    cy_platform_t* const platform_b = cy_can_socketcan_new(1U, &iface, 1000U);
+    TEST_ASSERT_NOT_NULL(platform_a);
+    TEST_ASSERT_NOT_NULL(platform_b);
+    cy_t* const cy_a = cy_new(platform_a, cy_str("removed_a"), cy_str(""));
+    cy_t* const cy_b = cy_new(platform_b, cy_str("removed_b"), cy_str(""));
+    TEST_ASSERT_NOT_NULL(cy_a);
+    TEST_ASSERT_NOT_NULL(cy_b);
+    cy_publisher_t* const pub = cy_advertise(cy_a, cy_str("500#500"));
+    cy_future_t* const    sub = cy_subscribe(cy_b, cy_str("500#500"), 64U);
+    TEST_ASSERT_NOT_NULL(pub);
+    TEST_ASSERT_NOT_NULL(sub);
+    const cy_bytes_t msg = { .size = 3U, .data = "abc", .next = NULL };
+    spin_pair(cy_a, cy_b, 100U);
+
+    const canard_t* const canard = cy_can_canard(platform_a);
+    for (size_t i = 0U; i < 2U; i++) {
+        destroy_vcan_interface(iface);
+        TEST_ASSERT_TRUE(spin_and_measure_load(cy_a, 300000) < 0.5);
+        TEST_ASSERT_TRUE(spin_and_measure_load(cy_b, 300000) < 0.5);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, cy_now(cy_a) + 10000000, msg));
+        spin_pair(cy_a, cy_b, 1U);
+        TEST_ASSERT_TRUE(canard->tx.queue_size > 0U);
+        // Another interface has the same name for a while before it is renamed, like udev does. It must not be used.
+        ip_link("add", iface, "type vcan");
+        spin_pair(cy_a, cy_b, 50U);
+        ip_link("set", iface, rename);
+        ip_link("add", iface, "type vcan");
+        ip_link("set", iface, "up");
+        spin_pair(cy_a, cy_b, 100U);
+        TEST_ASSERT_EQUAL_size_t(0U, canard->tx.queue_size); // Sent, but may be lost if the other node recovers later.
+        const uint64_t before = cy_arrival_count(sub);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, cy_now(cy_a) + 1000000, msg));
+        spin_pair(cy_a, cy_b, 50U);
+        TEST_ASSERT_EQUAL_UINT64(before + 1U, cy_arrival_count(sub));
+        ip_link("del", decoy, "");
+    }
+
+    cy_future_destroy(sub);
+    cy_unadvertise(pub);
+    spin_pair(cy_a, cy_b, 1U);
+    cy_destroy(cy_a);
+    cy_destroy(cy_b);
+    cy_can_socketcan_destroy(platform_a);
+    cy_can_socketcan_destroy(platform_b);
+    ip_link("del", spare, "");
+}
+
+// All frames that are waiting in the queue of the socket must be processed, otherwise it eventually overflows.
+static void test_api_can_socketcan_e2e_spin_once_drains_queue(void)
+{
+    const char*          iface      = iface_name_buffer();
+    cy_platform_t* const platform_a = cy_can_socketcan_new(1U, &iface, 1000U);
+    cy_platform_t* const platform_b = cy_can_socketcan_new(1U, &iface, 1000U);
+    TEST_ASSERT_NOT_NULL(platform_a);
+    TEST_ASSERT_NOT_NULL(platform_b);
+    cy_t* const cy_a = cy_new(platform_a, cy_str("drain_a"), cy_str(""));
+    cy_t* const cy_b = cy_new(platform_b, cy_str("drain_b"), cy_str(""));
+    TEST_ASSERT_NOT_NULL(cy_a);
+    TEST_ASSERT_NOT_NULL(cy_b);
+    cy_publisher_t* const pub = cy_advertise(cy_a, cy_str("500#500"));
+    cy_future_t* const    sub = cy_subscribe(cy_b, cy_str("500#500"), 64U);
+    TEST_ASSERT_NOT_NULL(pub);
+    TEST_ASSERT_NOT_NULL(sub);
+    spin_pair(cy_a, cy_b, 100U);
+
+    for (size_t i = 0U; i < 20U; i++) {
+        TEST_ASSERT_EQUAL_INT(
+          CY_OK, cy_publish(pub, cy_now(cy_a) + 1000000, (cy_bytes_t){ .size = 0U, .data = "", .next = NULL }));
+    }
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_until(cy_a, cy_now(cy_a) + 10000));
+    TEST_ASSERT_EQUAL_UINT64(0U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(cy_b));
+    TEST_ASSERT_EQUAL_UINT64(20U, cy_arrival_count(sub));
 
     cy_future_destroy(sub);
     cy_unadvertise(pub);
@@ -419,6 +516,8 @@ int main(void)
     RUN_TEST(test_api_can_socketcan_e2e_smoke);
     RUN_TEST(test_api_can_socketcan_e2e_gossip_classic_vxcan);
     RUN_TEST(test_api_can_socketcan_e2e_interface_down);
+    RUN_TEST(test_api_can_socketcan_e2e_interface_removed);
+    RUN_TEST(test_api_can_socketcan_e2e_spin_once_drains_queue);
     result = UNITY_END();
 
     destroy_vcan_interface(iface_name_buffer());
