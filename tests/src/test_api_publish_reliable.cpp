@@ -15,7 +15,10 @@ constexpr std::size_t header_bytes = 24U;
 
 struct test_platform_t final : api_test::test_platform_base_t
 {
-    cy_diag_t diag{};
+    cy_diag_t         diag{};
+    cy_err_t          expected_async_error{ CY_OK }; // Any other error fails the test.
+    std::size_t       async_error_count{ 0U };
+    const cy_topic_t* last_async_error_topic{ nullptr };
 
     std::size_t fail_after{ std::numeric_limits<std::size_t>::max() };
     std::size_t new_alloc_count{ 0U };
@@ -178,11 +181,12 @@ extern "C" void platform_diag_async_error(cy_diag_t* const    diag,
                                           const cy_err_t      error,
                                           const std::uint16_t line_number)
 {
-    (void)diag;
-    (void)topic;
-    (void)error;
     (void)line_number;
-    TEST_FAIL_MESSAGE("Unexpected async error callback invocation");
+    auto* const self = static_cast<test_platform_t*>(diag->user_context.ptr[0]);
+    TEST_ASSERT_NOT_EQUAL_INT(CY_OK, error);
+    TEST_ASSERT_EQUAL_INT(self->expected_async_error, error);
+    self->async_error_count++;
+    self->last_async_error_topic = topic;
 }
 
 const cy_diag_vtable_t platform_diag_vtable = {
@@ -387,6 +391,7 @@ void platform_init(test_platform_t* const self)
     self->cy = cy_new(&self->platform, cy_str("test"), cy_str_t{ 0, nullptr });
     TEST_ASSERT_NOT_NULL(self->cy);
     self->diag = cy_diag_t{ .next = nullptr, .user_context = CY_USER_CONTEXT_EMPTY, .vtable = &platform_diag_vtable };
+    self->diag.user_context.ptr[0] = self;
     cy_diag_add(self->cy, &self->diag);
 }
 
@@ -1388,6 +1393,48 @@ void test_ack_from_unknown_remote_still_succeeds()
     test_end(platform);
 }
 
+/// If there is no memory to remember the remote, the message is still delivered.
+void test_ack_oom_still_succeeds()
+{
+    test_platform_t platform{};
+    test_begin(platform);
+
+    static const char* const topic_name = "reliable/ack_oom_still_succeeds";
+    cy_publisher_t* const    pub        = setup_publisher(platform, topic_name);
+    const cy_bytes_t         msg        = { .size = 1U, .data = "\xB9", .next = nullptr };
+    const std::uint64_t      hash       = topic_hash_for(platform, topic_name);
+    platform.expected_async_error       = CY_ERR_MEMORY;
+
+    // No known subscribers.
+    cy_future_t* fut = cy_publish_reliable(pub, platform.now + 1'000'000, msg);
+    TEST_ASSERT_NOT_NULL(fut);
+    platform_set_fail_after(&platform, 0U);
+    dispatch_ack(&platform, captured_tag(platform), hash, UINT64_C(0xAAAA), platform.now);
+    platform_set_fail_after(&platform, std::numeric_limits<std::size_t>::max());
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+    assert_publish_state(fut, true, CY_OK);
+    cy_future_destroy(fut);
+
+    // The known subscriber does not respond, but the new one does.
+    platform.expected_async_error = CY_OK;
+    build_association(platform, pub, topic_name, UINT64_C(0xBBBB));
+    platform.expected_async_error = CY_ERR_MEMORY;
+    const cy_us_t deadline        = platform.now + 1'000'000;
+    fut                           = cy_publish_reliable(pub, deadline, msg);
+    TEST_ASSERT_NOT_NULL(fut);
+    platform_set_fail_after(&platform, 0U);
+    dispatch_ack(&platform, captured_tag(platform), hash, UINT64_C(0xCCCC), platform.now);
+    platform_set_fail_after(&platform, std::numeric_limits<std::size_t>::max());
+    TEST_ASSERT_EQUAL_size_t(2U, platform.async_error_count);
+    assert_publish_state(fut, false, CY_OK); // Still waiting for the known one.
+    spin_to(platform, deadline + 1);
+    assert_publish_state(fut, true, CY_OK);
+    cy_future_destroy(fut);
+
+    cy_unadvertise(pub);
+    test_end(platform);
+}
+
 void test_duplicate_ack_from_same_remote()
 {
     test_platform_t platform{};
@@ -1574,7 +1621,10 @@ void test_send_message_ack_error_path()
 
     const std::size_t unicast_count_before = platform.unicast_count;
     platform.fail_next_unicast_send        = true;
+    platform.expected_async_error          = CY_ERR_MEDIA;
     cy_on_message(&platform.platform, lane, nullptr, message);
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+    TEST_ASSERT_EQUAL_PTR(cy_topic_find_by_hash(platform.cy, hash), platform.last_async_error_topic);
     message.timestamp += 1;
 
     std::array<unsigned char, header_bytes + 1U> wire_ok = wire;
@@ -1589,6 +1639,7 @@ void test_send_message_ack_error_path()
 
     TEST_ASSERT_EQUAL_size_t(unicast_count_before + 2U, platform.unicast_count);
     TEST_ASSERT_FALSE(platform.fail_next_unicast_send);
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
 
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
@@ -1797,7 +1848,7 @@ void test_nack_from_unassociated_remote()
 }
 
 /// When a reliable response is received and the unicast send fails while sending the response ACK,
-/// the error should be traced but processing should continue. Covers line 4625 (send_response_ack error path).
+/// the error should be reported via diagnostics but processing should continue.
 void test_response_ack_unicast_failure()
 {
     test_platform_t platform{};
@@ -1834,6 +1885,7 @@ void test_response_ack_unicast_failure()
 
     // Make the unicast send fail for the response ACK.
     platform.fail_next_unicast_send = true;
+    platform.expected_async_error   = CY_ERR_MEDIA;
 
     cy_message_t* const rsp_msg = cy_test_message_make(&platform.message_heap, rsp_wire.data(), rsp_wire.size());
     TEST_ASSERT_NOT_NULL(rsp_msg);
@@ -1848,6 +1900,8 @@ void test_response_ack_unicast_failure()
     // The unicast send was attempted (and failed) -- verify the count was incremented.
     TEST_ASSERT_TRUE(platform.unicast_count > 0U);
     TEST_ASSERT_FALSE(platform.fail_next_unicast_send); // The flag was consumed.
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+    TEST_ASSERT_EQUAL_PTR(cy_topic_find_by_hash(platform.cy, hash), platform.last_async_error_topic);
 
     // The request future should still have received the response despite the ACK send failure.
     TEST_ASSERT_TRUE(cy_is_request(req));
@@ -1909,6 +1963,7 @@ int main()
     RUN_TEST(test_multiple_concurrent_futures);
     RUN_TEST(test_ack_builds_association);
     RUN_TEST(test_ack_from_unknown_remote_still_succeeds);
+    RUN_TEST(test_ack_oom_still_succeeds);
     RUN_TEST(test_duplicate_ack_from_same_remote);
     RUN_TEST(test_duplicate_ack_while_pending);
     RUN_TEST(test_ack_future_seqno_ignored);

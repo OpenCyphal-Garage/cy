@@ -2775,15 +2775,16 @@ static void request_publish_callback(cy_future_t* const fut)
 {
     request_future_t* const self = (request_future_t*)cy_future_context(fut).ptr[0];
     CY_ASSERT(self->publish == fut);
-    const cy_err_t err = cy_future_error(fut);
+    // A response proves that the request is delivered, so the errors are no longer relevant.
+    const cy_err_t err = (self->response_count == 0) ? cy_future_error(fut) : CY_OK;
     if (cy_future_done(fut)) { // In case there are intermediate updates. May be uncoverable.
         cy_future_destroy(fut);
         self->publish = NULL;
-        if ((self->response_count == 0) && (err != CY_OK)) {
+        if (err != CY_OK) {
             future_deadline_disarm(&self->base); // Unlikely to succeed, fail early.
         }
     }
-    if (err != CY_OK) { // Report every error.
+    if (err != CY_OK) {
         self->error = err;
         future_notify(&self->base); // Invalidates self; expect disposal.
     }
@@ -4896,38 +4897,35 @@ static void on_message_ack(cy_t* const       cy,
                                                                    positive ? association_cavl_factory : NULL),
                                               association_t,
                                               index_remote_id);
-    if (ass == NULL) {
-        if (positive) {
-            // NB: OOM here causes the empty-snapshot discovery path to lose this ACK. This is accepted by design:
-            // the message may be reported as non-delivered because there is not enough local memory to store state.
-            ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-        } else {
-            CY_TRACE(cy,
-                     "⛓ %s NACK unassociated N%016ju tag=%016ju: unsubscribed, dup, or remote error",
-                     topic_repr(topic).str,
-                     (uintmax_t)lane.id,
-                     (uintmax_t)tag);
+    if (ass != NULL) {
+        // Update the state of the local subscriber association.
+        // NACK for an association that is not currently used by any publisher future allows immediate removal.
+        CY_ASSERT(topic->assoc_count > 0);
+        ass->last_seen   = ts;
+        ass->unicast_ctx = lane.ctx;       // Always update the latest return path discovery state.
+        if (seqno >= ass->seqno_witness) { // Prevent delayed acks from overwriting newer states.
+            ass->slack         = positive ? 0 : topic->assoc_slack_limit;
+            ass->seqno_witness = seqno;
+            if (!positive && (ass->pending_count == 0)) {
+                ass->slack = 0;
+                association_forget(topic, ass);
+                return; // It is certain that no future is using this association, safe to remove & quit.
+            }
         }
+        CY_ASSERT(positive || (ass->pending_count > 0) || (seqno < ass->seqno_witness));
+    } else if (positive) {
+        // The message is delivered regardless, so the future must be notified.
+        ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
+    } else {
+        CY_TRACE(cy,
+                 "⛓ %s NACK unassociated N%016ju tag=%016ju: unsubscribed, dup, or remote error",
+                 topic_repr(topic).str,
+                 (uintmax_t)lane.id,
+                 (uintmax_t)tag);
         return;
     }
 
-    // Update the state of the local subscriber association.
-    // NACK for an association that is not currently used by any publisher future allows immediate removal.
-    CY_ASSERT(topic->assoc_count > 0);
-    ass->last_seen   = ts;
-    ass->unicast_ctx = lane.ctx;       // Always update the latest return path discovery state.
-    if (seqno >= ass->seqno_witness) { // Prevent delayed acks from overwriting newer states.
-        ass->slack         = positive ? 0 : topic->assoc_slack_limit;
-        ass->seqno_witness = seqno;
-        if (!positive && (ass->pending_count == 0)) {
-            ass->slack = 0;
-            association_forget(topic, ass);
-            return; // It is certain that no future is using this association, safe to remove & quit.
-        }
-    }
-
     // There are futures that might be interested.
-    CY_ASSERT(positive || (ass->pending_count > 0) || (seqno < ass->seqno_witness));
     publish_future_t* const future = (publish_future_t*)future_index_lookup(topic->pub_futures_by_tag, tag);
     if (future != NULL) {
         publish_future_on_ack(future, lane.id, positive);
@@ -4943,49 +4941,34 @@ static cy_err_t send_ack(cy_t* const cy, const cy_lane_t lane, const byte_t head
       cy->platform, &lane, deadline, (cy_bytes_t){ .size = HEADER_BYTES, .data = header });
 }
 
-static void send_message_ack(cy_t* const     cy,
-                             const cy_lane_t lane,
-                             const uint64_t  tag,
-                             const uint64_t  topic_hash,
-                             const bool      positive)
+static void send_message_ack(cy_t* const       cy,
+                             cy_topic_t* const topic, // May be NULL.
+                             const cy_lane_t   lane,
+                             const uint64_t    tag,
+                             const uint64_t    topic_hash,
+                             const bool        positive)
 {
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_msg_ack : header_msg_nack) };
     (void)serialize_u64(&header[8], topic_hash);
     (void)serialize_u64(&header[16], tag);
-    const cy_err_t err = send_ack(cy, lane, header);
-    if (err != CY_OK) {
-        CY_TRACE(cy,
-                 "⚠️ %s failure T%016jx N%016jx tag=%016jx: error=%jd",
-                 positive ? "ACK" : "NACK",
-                 (uintmax_t)topic_hash,
-                 (uintmax_t)lane.id,
-                 (uintmax_t)tag,
-                 (intmax_t)err);
-    }
+    ON_ASYNC_ERROR_IF(cy, topic, send_ack(cy, lane, header));
 }
 
-static void send_response_ack(cy_t* const     cy,
-                              const cy_lane_t lane,
-                              const uint64_t  message_tag,
-                              const uint64_t  seqno,
-                              const byte_t    tag,
-                              const uint64_t  hash,
-                              const bool      positive)
+static void send_response_ack(cy_t* const       cy,
+                              cy_topic_t* const topic, // May be NULL.
+                              const cy_lane_t   lane,
+                              const uint64_t    message_tag,
+                              const uint64_t    seqno,
+                              const byte_t      tag,
+                              const uint64_t    hash,
+                              const bool        positive)
 {
     CY_ASSERT(seqno <= SEQNO48_MASK);
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_rsp_ack : header_rsp_nack), tag };
     (void)serialize_u48(&header[2], seqno);
     (void)serialize_u64(&header[8], hash);
     (void)serialize_u64(&header[16], message_tag);
-    const cy_err_t err = send_ack(cy, lane, header);
-    if (err != CY_OK) {
-        CY_TRACE(cy,
-                 "⚠️ Failed to send response %s to %016jx for seqno %016jx: %jd",
-                 positive ? "ACK" : "NACK",
-                 (uintmax_t)lane.id,
-                 (uintmax_t)seqno,
-                 (intmax_t)err);
-    }
+    ON_ASYNC_ERROR_IF(cy, topic, send_ack(cy, lane, header));
 }
 
 void cy_on_message(cy_platform_t* const  platform,
@@ -5060,7 +5043,7 @@ void cy_on_message(cy_platform_t* const  platform,
             // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
             const bool has_subscribers = (topic != NULL) && (topic->couplings != NULL);
             if ((reliable && accepted) || (reliable && unicast && !has_subscribers)) {
-                send_message_ack(cy, lane, tag, hash, accepted);
+                send_message_ack(cy, topic, lane, tag, hash, accepted);
             }
             break;
         }
@@ -5127,7 +5110,7 @@ void cy_on_message(cy_platform_t* const  platform,
                 }
             }
             if (reliable && (accepted || !listening)) {
-                send_response_ack(cy, lane, message_tag, seqno, tag, hash, accepted);
+                send_response_ack(cy, topic, lane, message_tag, seqno, tag, hash, accepted);
             }
             break;
         }
@@ -5349,18 +5332,17 @@ cy_str_t cy_name_join(const cy_str_t left, const cy_str_t right, const size_t de
     if ((dest == NULL) || !str_valid(left) || !str_valid(right)) {
         return str_invalid;
     }
-    const size_t left_len = name_normalized_len(left);
-    if ((left_len == SIZE_MAX) || (left_len >= dest_size)) {
-        return str_invalid;
-    }
-    const size_t reserved  = left_len + ((left_len > 0U) ? 1U : 0U);
+    const size_t left_len  = name_normalized_len(left);
     const size_t right_len = name_normalized_len(right);
-    if ((right_len == SIZE_MAX) || (right_len > (dest_size - reserved))) {
+    if ((left_len == SIZE_MAX) || (right_len == SIZE_MAX)) {
         return str_invalid;
     }
     const size_t sep_len       = ((left_len > 0U) && (right_len > 0U)) ? 1U : 0U;
     const size_t right_offset  = left_len + sep_len;
     const size_t joined_length = right_offset + right_len;
+    if (joined_length > dest_size) {
+        return str_invalid;
+    }
     if ((right.str == dest) && (right_len > 0U)) {
         name_copy_normalized_forward(right, dest);
         memmove(&dest[right_offset], dest, right_len);

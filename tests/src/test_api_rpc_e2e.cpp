@@ -1525,7 +1525,7 @@ void test_api_rpc_e2e_r14_retained_unseen_remote_reliable_response_nack()
     cleanup_case(net, now, {}, { server_sub }, { client });
 }
 
-void test_api_rpc_e2e_r15_publish_failure_after_response_keeps_future_alive_until_liveness()
+void r15_case(const cy_us_t response_timeout, const bool fail_retries)
 {
     e2e::fault_plan_t frame_faults{};
     e2e::fault_plan_add_drop(
@@ -1545,7 +1545,8 @@ void test_api_rpc_e2e_r15_publish_failure_after_response_keeps_future_alive_unti
     cy_future_t* const server_sub = make_server_subscriber(net, topic_name, server);
 
     e2e::set_now(net, now);
-    cy_future_t* const request = request_once(client, now, 14U, 1U, 80'000, 140'000);
+    callback_capture_t cap{};
+    cy_future_t* const request = request_once(client, now, 14U, 1U, 80'000, response_timeout, on_request_future, &cap);
     TEST_ASSERT_NOT_NULL(request);
     const request_wire_info_t req_wire = last_request_wire(net);
 
@@ -1564,14 +1565,50 @@ void test_api_rpc_e2e_r15_publish_failure_after_response_keeps_future_alive_unti
     cy_message_refcount_dec(response.message.content);
     assert_request_state(request, false, CY_OK);
 
+    TEST_ASSERT_EQUAL_size_t(1U, cap.total);
+
+    e2e::op_fault_plan_t op_faults{};
+    if (fail_retries) {
+        for (const auto kind : { e2e::op_kind_t::subject_send, e2e::op_kind_t::unicast_send }) {
+            e2e::op_fault_plan_add_fail(op_faults,
+                                        CY_ERR_MEDIA,
+                                        e2e::op_fault_predicate_all_of({ e2e::op_fault_predicate_node(e2e::sim_node_a),
+                                                                         e2e::op_fault_predicate_kind(kind) }));
+        }
+        e2e::sim_net_op_faults_set(net, &op_faults);
+    }
+
+    // The failure of the request publication at 80 ms is not reported because the response has been received.
+    // The same applies to the retries that could not be sent.
+    const bool expired = response_timeout < 120'000;
     e2e::drive_for(net, now, 120'000, step_us);
-    assert_request_state(request, false, CY_ERR_DELIVERY);
+    assert_request_state(request, expired, expired ? CY_ERR_LIVENESS : CY_OK);
+    TEST_ASSERT_EQUAL_size_t(expired ? 2U : 1U, cap.total);
 
     e2e::drive_for(net, now, 80'000, step_us);
     assert_request_state(request, true, CY_ERR_LIVENESS);
+    TEST_ASSERT_EQUAL_size_t(2U, cap.total);
+    TEST_ASSERT_EQUAL_size_t(1U, cap.done_ok);
+    TEST_ASSERT_EQUAL_size_t(1U, cap.done_error);
 
+    const bool saw_media = std::ranges::any_of(e2e::sim_net_diag_captures(net), [](const e2e::diag_capture_t& x) {
+        return (x.kind == e2e::diag_kind_t::async_error) && (x.node_index == e2e::sim_node_a) &&
+               (x.error == CY_ERR_MEDIA);
+    });
+    TEST_ASSERT_EQUAL(fail_retries, saw_media);
+
+    e2e::sim_net_op_faults_set(net, nullptr);
     e2e::sim_net_faults_set(net, nullptr);
+    e2e::sim_net_clear_captures(net);
     cleanup_case(net, now, { request }, { server_sub }, { client });
+}
+
+void test_api_rpc_e2e_r15_publish_failure_after_response_is_not_reported()
+{
+    r15_case(140'000, false);
+    r15_case(30'000, false);
+    r15_case(140'000, true);
+    r15_case(30'000, true);
 }
 
 void test_api_rpc_e2e_r16_request_future_allocation_failure_returns_null()
@@ -2238,7 +2275,7 @@ int main()
     RUN_TEST(test_api_rpc_e2e_r12_concurrent_requests_are_correlated);
     RUN_TEST(test_api_rpc_e2e_r13_reliable_response_unknown_request_tag_nack);
     RUN_TEST(test_api_rpc_e2e_r14_retained_unseen_remote_reliable_response_nack);
-    RUN_TEST(test_api_rpc_e2e_r15_publish_failure_after_response_keeps_future_alive_until_liveness);
+    RUN_TEST(test_api_rpc_e2e_r15_publish_failure_after_response_is_not_reported);
     RUN_TEST(test_api_rpc_e2e_r16_request_future_allocation_failure_returns_null);
     RUN_TEST(test_api_rpc_e2e_r17_server_reliable_response_ack_success);
     RUN_TEST(test_api_rpc_e2e_r18_server_reliable_response_nack_after_request_destroy);

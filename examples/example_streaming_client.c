@@ -34,9 +34,8 @@ static void on_stream_response(cy_future_t* const future)
     client_state_t* const st = (client_state_t*)cy_future_context(future).ptr[0];
     assert(st != NULL);
     if (!cy_future_done(future)) {
-        // Intermediate progress update: request has been delivered, waiting for data stream.
-        (void)fprintf(stderr, "request delivered, waiting for data stream...\n");
-        return;
+        (void)fprintf(stderr, "request transient error: %d\n", cy_future_error(future));
+        return; // Keep waiting, the delivery attempts continue.
     }
     if (cy_future_error(future) != CY_OK) {
         (void)fprintf(stderr, "request timed out\n");
@@ -120,7 +119,7 @@ int main(int argc, char* argv[])
             (void)fprintf(stderr, "cy_spin_once: %d\n", err_spin);
             break;
         }
-        if (((state.received + 1U) == state.expected) && (future != NULL)) {
+        if ((state.received > 0U) && ((state.received + 1U) == state.expected) && (future != NULL)) {
             (void)fprintf(stderr, "intentionally stopping early, the server will know\n");
             cy_future_destroy(future);
             future = NULL;
