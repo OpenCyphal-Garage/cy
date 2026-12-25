@@ -68,7 +68,7 @@ cy_publisher_t* make_publisher(e2e::sim_net_t& net, const char* const topic_name
 {
     cy_publisher_t* const pub = cy_advertise(e2e::sim_net_cy(net, e2e::sim_node_a), cy_str(topic_name));
     TEST_ASSERT_NOT_NULL(pub);
-    cy_ack_timeout_set(pub, ack_timeout_us);
+    cy_ack_timeout_set(pub, ack_timeout_us, 0);
     return pub;
 }
 
@@ -411,7 +411,7 @@ void test_api_pubsub_e2e_a09_response_frame_metadata_is_parsed_per_response_head
     static constexpr const char* topic_name = "e2e/a09/topic";
     cy_publisher_t* const client = cy_advertise_client(e2e::sim_net_cy(net, e2e::sim_node_a), cy_str(topic_name), 64U);
     TEST_ASSERT_NOT_NULL(client);
-    cy_ack_timeout_set(client, ack_timeout_us);
+    cy_ack_timeout_set(client, ack_timeout_us, 0);
 
     response_server_capture_t server_capture{};
     cy_future_t* const        server_sub = cy_subscribe(e2e::sim_net_cy(net, e2e::sim_node_b), cy_str(topic_name), 64U);

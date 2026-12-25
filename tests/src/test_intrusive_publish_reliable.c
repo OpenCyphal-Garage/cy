@@ -93,6 +93,7 @@ static void fixture_init(fixture_t* const self)
     self->vtable.now                  = fixture_now;
     self->vtable.unicast              = fixture_unicast_send;
     self->cy.platform                 = &self->platform;
+    self->cy.ack_timeout_max          = ACK_TIMEOUT_MAX_DEFAULT_us;
     self->diag = (cy_diag_t){ .next = NULL, .user_context = CY_USER_CONTEXT_EMPTY, .vtable = &fixture_diag_vtable };
     self->diag.user_context.ptr[0] = self;
     cy_diag_add(&self->cy, &self->diag);
@@ -119,30 +120,52 @@ static void forget_associations(cy_topic_t* const topic)
     }
 }
 
+static void test_ack_is_late(void)
+{
+    TEST_ASSERT_FALSE(ack_is_late(1000, 50, 200, 1051)); // The next timeout is 100.
+    TEST_ASSERT_TRUE(ack_is_late(1000, 50, 200, 1050));
+    TEST_ASSERT_FALSE(ack_is_late(1000, 50, 50, 1026)); // The next timeout is 50 because it is limited.
+    TEST_ASSERT_TRUE(ack_is_late(1000, 50, 50, 1025));
+    TEST_ASSERT_TRUE(ack_is_late(1000, 50, 50, 1000));
+    TEST_ASSERT_TRUE(ack_is_late(1000, 50, 50, 999));
+}
+
 static void test_ack_is_last_attempt_basic(void)
 {
     // (100 + 50*2) = 200 > 200 is FALSE
-    TEST_ASSERT_FALSE(ack_is_last_attempt(100, 50, 200));
+    TEST_ASSERT_FALSE(ack_is_last_attempt(100, 50, ACK_TIMEOUT_MAX_DEFAULT_us, 200));
     // (100 + 50*2) = 200 > 199 is TRUE
-    TEST_ASSERT_TRUE(ack_is_last_attempt(100, 50, 199));
+    TEST_ASSERT_TRUE(ack_is_last_attempt(100, 50, ACK_TIMEOUT_MAX_DEFAULT_us, 199));
     // (0 + 0*2) = 0 > 0 is FALSE
-    TEST_ASSERT_FALSE(ack_is_last_attempt(0, 0, 0));
+    TEST_ASSERT_FALSE(ack_is_last_attempt(0, 0, ACK_TIMEOUT_MAX_DEFAULT_us, 0));
     // (0 + 1*2) = 2 > 1 is TRUE
-    TEST_ASSERT_TRUE(ack_is_last_attempt(0, 1, 1));
+    TEST_ASSERT_TRUE(ack_is_last_attempt(0, 1, ACK_TIMEOUT_MAX_DEFAULT_us, 1));
 }
 
-static void test_is_last_attempt_exactly_equal(void) { TEST_ASSERT_FALSE(ack_is_last_attempt(100, 50, 200)); }
+static void test_is_last_attempt_exactly_equal(void)
+{
+    TEST_ASSERT_FALSE(ack_is_last_attempt(100, 50, ACK_TIMEOUT_MAX_DEFAULT_us, 200));
+}
 
-static void test_is_last_attempt_one_over(void) { TEST_ASSERT_TRUE(ack_is_last_attempt(101, 50, 200)); }
+static void test_is_last_attempt_one_over(void)
+{
+    TEST_ASSERT_TRUE(ack_is_last_attempt(101, 50, ACK_TIMEOUT_MAX_DEFAULT_us, 200));
+}
 
-static void test_is_last_attempt_large_margin(void) { TEST_ASSERT_TRUE(ack_is_last_attempt(1000, 500, 100)); }
+static void test_is_last_attempt_large_margin(void)
+{
+    TEST_ASSERT_TRUE(ack_is_last_attempt(1000, 500, ACK_TIMEOUT_MAX_DEFAULT_us, 100));
+}
 
-static void test_is_last_attempt_large_room(void) { TEST_ASSERT_FALSE(ack_is_last_attempt(100, 50, 10000)); }
+static void test_is_last_attempt_large_room(void)
+{
+    TEST_ASSERT_FALSE(ack_is_last_attempt(100, 50, ACK_TIMEOUT_MAX_DEFAULT_us, 10000));
+}
 
 static void test_is_last_attempt_zero_timeout(void)
 {
-    TEST_ASSERT_TRUE(ack_is_last_attempt(5, 0, 4));
-    TEST_ASSERT_FALSE(ack_is_last_attempt(5, 0, 5));
+    TEST_ASSERT_TRUE(ack_is_last_attempt(5, 0, ACK_TIMEOUT_MAX_DEFAULT_us, 4));
+    TEST_ASSERT_FALSE(ack_is_last_attempt(5, 0, ACK_TIMEOUT_MAX_DEFAULT_us, 5));
 }
 
 static void test_is_last_attempt_preserves_full_ack_window(void)
@@ -151,9 +174,9 @@ static void test_is_last_attempt_preserves_full_ack_window(void)
     // t=10 initial attempt timeout=1  -> ack_deadline=11
     // t=11 retry #1       timeout=2  -> ack_deadline=13
     // t=13 retry #2       timeout=4  -> ack_deadline=17 (must be last)
-    TEST_ASSERT_FALSE(ack_is_last_attempt(11, 1, 24));
-    TEST_ASSERT_FALSE(ack_is_last_attempt(13, 2, 24));
-    TEST_ASSERT_TRUE(ack_is_last_attempt(17, 4, 24));
+    TEST_ASSERT_FALSE(ack_is_last_attempt(11, 1, ACK_TIMEOUT_MAX_DEFAULT_us, 24));
+    TEST_ASSERT_FALSE(ack_is_last_attempt(13, 2, ACK_TIMEOUT_MAX_DEFAULT_us, 24));
+    TEST_ASSERT_TRUE(ack_is_last_attempt(17, 4, ACK_TIMEOUT_MAX_DEFAULT_us, 24));
 }
 
 static void test_bisect_empty(void) { TEST_ASSERT_EQUAL_size_t(0U, association_bisect(NULL, 0U, 123U)); }
@@ -692,7 +715,7 @@ static void test_send_message_ack_error_path(void)
     fixture.unicast_send_result = CY_ERR_MEDIA;
 
     const cy_lane_t lane = { .id = 45U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(1), UINT64_C(2), 100, true);
+    send_message_ack(&fixture.cy, lane, UINT64_C(1), UINT64_C(2), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&fixture.heap));
@@ -705,7 +728,7 @@ static void test_send_message_ack_success_path(void)
     fixture_init(&fixture);
 
     const cy_lane_t lane = { .id = 46U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(3), UINT64_C(4), 100, true);
+    send_message_ack(&fixture.cy, lane, UINT64_C(3), UINT64_C(4), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -723,7 +746,7 @@ static void test_send_message_nack_success_path(void)
     fixture_init(&fixture);
 
     const cy_lane_t lane = { .id = 47U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(5), UINT64_C(6), 100, false);
+    send_message_ack(&fixture.cy, lane, UINT64_C(5), UINT64_C(6), false);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -788,8 +811,7 @@ static void test_send_response_ack_unicast_failure(void)
                       UINT64_C(0x5678), // seqno
                       42U,              // tag
                       UINT64_C(0xABCD), // hash
-                      true,             // positive
-                      100);             // deadline
+                      true);            // positive
 
     // The unicast was attempted.
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
@@ -814,8 +836,7 @@ static void test_send_response_nack_unicast_failure(void)
                       UINT64_C(0x6789), // seqno
                       43U,              // tag
                       UINT64_C(0xBCDE), // hash
-                      false,            // negative
-                      200);             // deadline
+                      false);           // negative
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
@@ -838,8 +859,7 @@ static void test_send_response_ack_success_path(void)
                       UINT64_C(0x789A), // seqno
                       44U,              // tag
                       UINT64_C(0xCDEF), // hash
-                      true,             // positive
-                      300);             // deadline
+                      true);            // positive
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -864,6 +884,7 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_ack_is_last_attempt_basic);
+    RUN_TEST(test_ack_is_late);
     RUN_TEST(test_is_last_attempt_exactly_equal);
     RUN_TEST(test_is_last_attempt_one_over);
     RUN_TEST(test_is_last_attempt_large_margin);

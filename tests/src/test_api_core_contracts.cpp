@@ -726,11 +726,11 @@ void test_api_core_priority_ack_and_topic_metadata()
     cy_priority_set(pub, cy_prio_exceptional);
     TEST_ASSERT_EQUAL_UINT8(cy_prio_exceptional, cy_priority(pub));
 
-    cy_ack_timeout_set(pub, 12345);
-    TEST_ASSERT_EQUAL_INT64(12345, cy_ack_timeout(pub));
-
+    // The default timeout follows the priority.
+    TEST_ASSERT_EQUAL_INT64(16'000, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout_max(pub));
     cy_priority_set(pub, cy_prio_high);
-    TEST_ASSERT_EQUAL_INT64(12345LL * 8LL, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(16'000 * 8, cy_ack_timeout(pub));
 
     cy_prio_t          invalid_prio{};
     const std::uint8_t bad_prio = 99U;
@@ -741,14 +741,50 @@ void test_api_core_priority_ack_and_topic_metadata()
     std::memcpy(&invalid_prio, &neg_prio, sizeof(neg_prio));
     cy_priority_set(pub, invalid_prio); // invalid no-op
     TEST_ASSERT_EQUAL_UINT8(cy_prio_high, cy_priority(pub));
-    const cy_us_t before = cy_ack_timeout(pub);
-    cy_ack_timeout_set(pub, 0); // invalid no-op
-    TEST_ASSERT_EQUAL_INT64(before, cy_ack_timeout(pub));
+    // The timeout set explicitly does not depend on the priority, but it is limited.
+    cy_ack_timeout_set(pub, 12345, 0);
+    TEST_ASSERT_EQUAL_INT64(12345, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout_max(pub));
+    cy_priority_set(pub, cy_prio_optional);
+    TEST_ASSERT_EQUAL_INT64(12345, cy_ack_timeout(pub));
+    cy_ack_timeout_set(pub, 80'000'000, -1);
+    TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout(pub));
+    cy_ack_timeout_set(pub, 80'000'000, 70'000'000);
+    TEST_ASSERT_EQUAL_INT64(70'000'000, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(70'000'000, cy_ack_timeout_max(pub));
+    cy_ack_timeout_set(pub, INT64_MAX, INT64_MAX);
+    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout_max(pub));
+    cy_ack_timeout_set(pub, INT64_MIN, 1);
+    TEST_ASSERT_EQUAL_INT64(1, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(1, cy_ack_timeout_max(pub));
+
+    // The defaults affect the existing publishers unless overridden.
+    cy_ack_timeout_default_set(platform.cy, 1000, 100'000);
+    TEST_ASSERT_EQUAL_INT64(1, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(1, cy_ack_timeout_max(pub));
+    cy_ack_timeout_set(pub, 0, 0);
+    TEST_ASSERT_EQUAL_INT64(100'000, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(100'000, cy_ack_timeout_max(pub));
+    cy_ack_timeout_set(pub, 0, 200'000);
+    TEST_ASSERT_EQUAL_INT64(128'000, cy_ack_timeout(pub));
+    cy_ack_timeout_set(pub, 54321, 0);
+    TEST_ASSERT_EQUAL_INT64(54321, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(100'000, cy_ack_timeout_max(pub));
+    cy_ack_timeout_set(pub, 0, 0);
+    cy_ack_timeout_default_set(platform.cy, INT64_MAX, INT64_MAX);
+    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout_max(pub));
+    cy_ack_timeout_default_set(platform.cy, 0, INT64_MIN);
+    TEST_ASSERT_EQUAL_INT64(16'000 * 128, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout_max(pub));
+    cy_ack_timeout_default_set(nullptr, 1000, 100'000);
 
     TEST_ASSERT_EQUAL_UINT8(cy_prio_nominal, cy_priority(nullptr));
     cy_priority_set(nullptr, cy_prio_slow);
     TEST_ASSERT_TRUE(cy_ack_timeout(nullptr) < 0);
-    cy_ack_timeout_set(nullptr, 12345);
+    TEST_ASSERT_TRUE(cy_ack_timeout_max(nullptr) < 0);
+    cy_ack_timeout_set(nullptr, 12345, 12345);
     TEST_ASSERT_NULL(cy_publisher_topic(nullptr));
     cy_unadvertise(nullptr);
 

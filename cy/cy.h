@@ -303,17 +303,18 @@ cy_response_t cy_response_move(cy_future_t* const future);
 uint64_t cy_response_count(const cy_future_t* const future);
 
 /// Defaults to cy_prio_nominal for all newly created publishers.
-/// Changing the priority may affect the reliable delivery timeout, so if a specific timeout value is needed,
-/// it should be set after setting the priority.
 cy_prio_t cy_priority(const cy_publisher_t* const pub);
 void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority);
 
-/// A message will be retransmitted if there is no acknowledgment within this timeout period.
-/// This timeout is only a hint that can be altered by the library according to heuristics;
-/// in particular, each subsequent retransmission uses a larger timeout.
-/// A sensible default is automatically chosen when the publisher is created; it rarely needs to be changed.
+/// A message will be retransmitted if there is no acknowledgment within the ACK timeout.
+/// The timeout is doubled with each retransmission until it reaches the maximum.
+/// Non-positive values select the defaults, see cy_ack_timeout_default_set().
+///
+/// An attempt is aborted when the next one is due, which limits the message size on slow links.
+/// The maximum is capped because subscribers cannot remember a seen message forever.
 cy_us_t cy_ack_timeout(const cy_publisher_t* const pub);
-void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout);
+cy_us_t cy_ack_timeout_max(const cy_publisher_t* const pub);
+void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const cy_us_t timeout_max);
 
 /// Each publisher is always linked to a specific single topic.
 /// This pointer remains valid for the entire lifetime of the publisher.
@@ -463,10 +464,8 @@ uint64_t cy_arrival_count(const cy_future_t* const future);
 ///
 /// When used with ordered subscribers, out of order messages may be interned for some time prior to ejection (see the
 /// reordering window), which may cause liveness timeout to be reported even though there are pending interned messages.
-/// A related edge case to be aware of is when an interned message is ejected, given large enough ejection delay,
-/// the liveness timeout may fire immediately afterward since it is measured relative to the original arrival timestamp.
 ///
-/// Takes effect immediately, implying that if the last message was received more than timeout ago (or subscriber
+/// Takes effect immediately, implying that if the last message was delivered more than timeout ago (or subscriber
 /// constructed more than timeout ago and no messages seen), the liveness error will fire on next spin.
 /// cy_subscriber_timeout_set() will reset CY_ERR_LIVENESS if set regardless of the argument.
 cy_us_t cy_subscriber_timeout(const cy_future_t* const future);
@@ -562,6 +561,12 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
 /// The caller MUST ensure that all user-owned objects referencing this Cy instance are destroyed beforehand
 /// (such as publishers, subscribers, futures, etc).
 void cy_destroy(cy_t* const cy);
+
+/// The default ACK timeouts of publishers that do not override them, and of all responses; see cy_ack_timeout_set().
+/// The baseline is the timeout at the highest priority; it is doubled with each lower priority level.
+/// The maximum also defines how long the OUTGOING acknowledgments can wait until the network is available.
+/// Non-positive values restore the library defaults.
+void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy_us_t timeout_max);
 
 /// See cy_name_... for name resolution details.
 /// The returned strings are NUL-terminated. The lifetime is bound to the Cy instance.

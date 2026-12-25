@@ -225,7 +225,7 @@ cy_publisher_t* make_client(e2e::sim_net_t& net, const char* const topic_name)
     cy_publisher_t* const out =
       cy_advertise_client(e2e::sim_net_cy(net, e2e::sim_node_a), cy_str(topic_name), response_extent);
     TEST_ASSERT_NOT_NULL(out);
-    cy_ack_timeout_set(out, ack_timeout_us);
+    cy_ack_timeout_set(out, ack_timeout_us, 0);
     return out;
 }
 
@@ -874,6 +874,231 @@ void test_api_rpc_e2e_r31_late_response_does_not_end_the_stream()
 
         cleanup_case(net, now, futures, { server_sub }, { client });
     }
+}
+
+// The interval between the attempts grows up to a limit, and the attempts continue until the deadline.
+void check_response_retransmission_interval_limit(const cy_us_t baseline,
+                                                  const cy_us_t max_interval,
+                                                  const bool    is_default)
+{
+    const cy_us_t step           = baseline * 16; // The ACK timeout at the nominal priority.
+    std::size_t   ramp_intervals = 0U;
+    cy_us_t       ramp_duration  = 0;
+    for (cy_us_t interval = step; interval < max_interval; interval *= 2) {
+        ramp_intervals++;
+        ramp_duration += interval;
+    }
+    // The second deadline leaves exactly enough time for the last attempt, the first one is short of it.
+    for (const cy_us_t deadline : { ramp_duration + (max_interval * 4) - 1, ramp_duration + (max_interval * 4) }) {
+        std::vector<cy_us_t> attempts{};
+        std::vector<cy_us_t> tx_deadlines{};
+        e2e::fault_plan_t    faults{};
+        e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& f) {
+            if (f.header_type == header_rsp_rel) {
+                attempts.push_back(f.send_time);
+                tx_deadlines.push_back(f.deadline);
+            }
+            return f.header_type == header_rsp_rel;
+        });
+
+        e2e::sim_net_t net{};
+        TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+        e2e::sim_net_faults_set(net, &faults);
+        cy_us_t now = 0;
+
+        static constexpr const char*       topic_name = "rpc/r32/topic";
+        cy_publisher_t* const              client     = make_client(net, topic_name);
+        deferred_reliable_server_context_t server{};
+        cy_future_t* const                 server_sub = make_server_subscriber_capture_only(net, topic_name, server);
+
+        e2e::set_now(net, now);
+        cy_future_t* const request = request_once(client, now, 32U, 1U, 220'000, 220'000);
+        TEST_ASSERT_NOT_NULL(request);
+        TEST_ASSERT_TRUE(wait_until(net, now, wait_timeout_us, [&server]() { return server.captured; }));
+
+        if (!is_default) {
+            cy_ack_timeout_default_set(e2e::sim_net_cy(net, e2e::sim_node_b), baseline, max_interval);
+        }
+        const auto       payload = e2e::app_payload_pack(932U, 1U);
+        const cy_bytes_t msg     = { .size = payload.size(), .data = payload.data(), .next = nullptr };
+        const cy_us_t    start   = now;
+        e2e::set_now(net, now);
+        cy_future_t* const fut = cy_respond_reliable(&server.breadcrumb, start + deadline, msg);
+        TEST_ASSERT_NOT_NULL(fut);
+        cy_ack_timeout_default_set(e2e::sim_net_cy(net, e2e::sim_node_b), 1, INT64_MAX); // No effect on pending ones.
+        const auto advance_to = [&](const cy_us_t t) {
+            now = t;
+            TEST_ASSERT_EQUAL_INT(CY_OK, e2e::drive_round(net, now, now));
+            e2e::sim_net_clear_captures(net);
+        };
+        cy_us_t expected = start;
+        cy_us_t interval = step;
+        while (true) {
+            TEST_ASSERT_FALSE(cy_future_done(fut));
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(fut)); // In particular, no false scheduler lag errors.
+            TEST_ASSERT_EQUAL_INT64(expected, attempts.back());
+            const std::size_t count = attempts.size();
+            if ((start + deadline - (expected + interval)) < std::min(interval * 2, max_interval)) {
+                break; // This was the last attempt.
+            }
+            expected += interval;
+            interval = std::min(interval * 2, max_interval);
+            advance_to(expected - 1);
+            TEST_ASSERT_EQUAL_size_t(count, attempts.size());
+            advance_to(expected);
+            TEST_ASSERT_EQUAL_size_t(count + 1U, attempts.size());
+            TEST_ASSERT_EQUAL_INT64(expected, tx_deadlines.at(count - 1U)); // Aborted when the next one is due.
+        }
+        TEST_ASSERT_EQUAL_INT64(start + deadline, tx_deadlines.back()); // The last one can take all remaining time.
+        const std::size_t full_intervals = (deadline == (ramp_duration + (max_interval * 4))) ? 3U : 2U;
+        TEST_ASSERT_EQUAL_size_t(1U + ramp_intervals + full_intervals, attempts.size());
+        advance_to(start + deadline - 1);
+        TEST_ASSERT_FALSE(cy_future_done(fut));
+        advance_to(start + deadline);
+        TEST_ASSERT_TRUE(cy_future_done(fut));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(fut));
+        TEST_ASSERT_EQUAL_size_t(1U + ramp_intervals + full_intervals, attempts.size());
+
+        cleanup_case(net, now, { request, fut }, { server_sub }, { client });
+    }
+}
+
+void test_api_rpc_e2e_r32_response_retransmission_interval_is_limited()
+{
+    check_response_retransmission_interval_limit(16'000, 30'000'000, true);
+    check_response_retransmission_interval_limit(10'000, 100'000'000, false);
+    check_response_retransmission_interval_limit(100'000, 5'000'000, false);
+}
+
+// If there is no time for another attempt, the first one can take all of the time.
+void test_api_rpc_e2e_r35_single_response_attempt_is_not_aborted_early()
+{
+    constexpr cy_us_t ack_timeout = 256'000; // At the nominal priority.
+    for (const cy_us_t deadline : { ack_timeout / 2, ack_timeout * 2, (ack_timeout * 3) - 1 }) {
+        std::vector<cy_us_t> tx_deadlines{};
+        e2e::fault_plan_t    faults{};
+        e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& f) {
+            if (f.header_type == header_rsp_rel) {
+                tx_deadlines.push_back(f.deadline);
+            }
+            return false;
+        });
+        e2e::sim_net_t net{};
+        TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+        e2e::sim_net_faults_set(net, &faults);
+        cy_us_t now = 0;
+
+        static constexpr const char*       topic_name = "rpc/r35/topic";
+        cy_publisher_t* const              client     = make_client(net, topic_name);
+        deferred_reliable_server_context_t server{};
+        cy_future_t* const                 server_sub = make_server_subscriber_capture_only(net, topic_name, server);
+
+        e2e::set_now(net, now);
+        cy_future_t* const request = request_once(client, now, 35U, 1U, 220'000, 220'000);
+        TEST_ASSERT_NOT_NULL(request);
+        TEST_ASSERT_TRUE(wait_until(net, now, wait_timeout_us, [&server]() { return server.captured; }));
+
+        const auto       payload = e2e::app_payload_pack(935U, 1U);
+        const cy_bytes_t msg     = { .size = payload.size(), .data = payload.data(), .next = nullptr };
+        e2e::set_now(net, now);
+        cy_future_t* const fut = cy_respond_reliable(&server.breadcrumb, now + deadline, msg);
+        TEST_ASSERT_NOT_NULL(fut);
+        TEST_ASSERT_EQUAL_size_t(1U, tx_deadlines.size());
+        TEST_ASSERT_EQUAL_INT64(now + deadline, tx_deadlines.front());
+
+        cleanup_case(net, now, { request, fut }, { server_sub }, { client });
+    }
+}
+
+// The timestamp is that of the first frame, so it may be far in the past if the response is long and the link is slow.
+void test_api_rpc_e2e_r33_slow_response_is_acked_in_time()
+{
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+    cy_us_t now = 0;
+
+    static constexpr const char* topic_name = "rpc/r33/topic";
+    cy_publisher_t* const        client     = make_client(net, topic_name);
+    server_context_t             server{};
+    server.responses_per_request  = 0U;
+    cy_future_t* const server_sub = make_server_subscriber(net, topic_name, server);
+
+    e2e::set_now(net, now);
+    cy_future_t* const request = request_once(client, now, 33U, 1U, 220'000, 100'000'000);
+    TEST_ASSERT_NOT_NULL(request);
+    const request_wire_info_t req_wire = last_request_wire(net);
+
+    const auto    payload    = e2e::app_payload_pack(933U, 1U);
+    const cy_us_t first_seen = now + 1;
+    now += 20'000'000;
+    e2e::set_now(net, now);
+    for (const std::uint8_t expected : { header_rsp_ack, header_rsp_nack }) { // The second one is not known.
+        const std::size_t before = e2e::sim_net_captures(net).size();
+        inject_response_wire(net,
+                             header_rsp_rel,
+                             0x44U,
+                             0U,
+                             req_wire.topic_hash,
+                             req_wire.tag + ((expected == header_rsp_ack) ? 0U : 100U),
+                             std::vector<unsigned char>(payload.begin(), payload.end()),
+                             first_seen);
+        const std::vector<response_control_t> controls = response_controls_since(net, before);
+        TEST_ASSERT_EQUAL_size_t(1U, controls.size());
+        TEST_ASSERT_EQUAL_UINT8(expected, controls.at(0).header_type);
+        const e2e::op_info_t& op = e2e::sim_net_op_fault_captures(net).back().op;
+        TEST_ASSERT_TRUE(op.kind == e2e::op_kind_t::unicast_send);
+        TEST_ASSERT_EQUAL_INT64(now + 30'000'000, op.deadline);
+    }
+    TEST_ASSERT_EQUAL_UINT64(1U, cy_response_count(request));
+
+    cleanup_case(net, now, { request }, { server_sub }, { client });
+}
+
+// Likewise, the liveness timeout is counted from the end of the last response, not from its first frame.
+void test_api_rpc_e2e_r34_slow_response_does_not_trip_liveness()
+{
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+    cy_us_t now = 0;
+
+    static constexpr const char* topic_name = "rpc/r34/topic";
+    cy_publisher_t* const        client     = make_client(net, topic_name);
+    server_context_t             server{};
+    server.responses_per_request  = 0U;
+    cy_future_t* const server_sub = make_server_subscriber(net, topic_name, server);
+    cy_t* const        client_cy  = e2e::sim_net_cy(net, e2e::sim_node_a);
+
+    e2e::set_now(net, now);
+    cy_future_t* const request = request_once(client, now, 34U, 1U, 1'000'000, 5'000'000);
+    TEST_ASSERT_NOT_NULL(request);
+    const request_wire_info_t req_wire = last_request_wire(net);
+    e2e::drive_for(net, now, 20'000, 1'000); // Let the request be acknowledged.
+
+    const auto payload = e2e::app_payload_pack(934U, 1U);
+    for (const std::uint8_t type : { header_rsp_be, header_rsp_rel }) { // Each takes longer than the timeout.
+        const cy_us_t first_frame_at = now + 1;
+        now += 5'500'000;
+        e2e::set_now(net, now);
+        inject_response_wire(net,
+                             type,
+                             0x45U,
+                             (type == header_rsp_rel) ? 1U : 0U,
+                             req_wire.topic_hash,
+                             req_wire.tag,
+                             std::vector<unsigned char>(payload.begin(), payload.end()),
+                             first_frame_at);
+        now += 4'999'999;
+        e2e::set_now(net, now);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(client_cy));
+        assert_request_state(request, true, CY_OK);
+        now += 2;
+        e2e::set_now(net, now);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(client_cy));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_LIVENESS, cy_future_error(request));
+    }
+    TEST_ASSERT_EQUAL_UINT64(2U, cy_response_count(request));
+
+    cleanup_case(net, now, { request }, { server_sub }, { client });
 }
 
 // r07/r14 both open with seqno 5, so neither reaches the single-responder/seqno-0 shape that a client sees in
@@ -1936,7 +2161,7 @@ void test_rpc_on_pinned_topic()
     static constexpr const char* topic_name = "rpc/svc#300";
     cy_publisher_t* const client = cy_advertise_client(e2e::sim_net_cy(net, e2e::sim_node_a), cy_str(topic_name), 128U);
     TEST_ASSERT_NOT_NULL(client);
-    cy_ack_timeout_set(client, ack_timeout_us);
+    cy_ack_timeout_set(client, ack_timeout_us, 0);
 
     // Node B is the server subscribing to the same pinned topic.
     server_context_t   server{};
@@ -1999,6 +2224,10 @@ int main()
     RUN_TEST(test_api_rpc_e2e_r05_reliable_response_ack_and_duplicate_ack);
     RUN_TEST(test_api_rpc_e2e_r06_old_response_is_ignored_and_unknown_is_nacked);
     RUN_TEST(test_api_rpc_e2e_r31_late_response_does_not_end_the_stream);
+    RUN_TEST(test_api_rpc_e2e_r32_response_retransmission_interval_is_limited);
+    RUN_TEST(test_api_rpc_e2e_r35_single_response_attempt_is_not_aborted_early);
+    RUN_TEST(test_api_rpc_e2e_r33_slow_response_is_acked_in_time);
+    RUN_TEST(test_api_rpc_e2e_r34_slow_response_does_not_trip_liveness);
     RUN_TEST(test_api_rpc_e2e_r29_retained_solo_ack_and_nack);
     RUN_TEST(test_api_rpc_e2e_r30_retained_ack_outlives_long_lived_client);
     RUN_TEST(test_api_rpc_e2e_r07_retained_ack_seen_nack_unseen);

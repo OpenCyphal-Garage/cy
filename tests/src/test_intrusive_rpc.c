@@ -145,6 +145,7 @@ static void fixture_init(fixture_t* const self)
     cy_diag_add(&self->cy, &self->diag);
     olga_init(&self->cy.olga, &self->cy, olga_now);
     self->cy.ack_baseline_timeout = ACK_BASELINE_DEFAULT_TIMEOUT_us;
+    self->cy.ack_timeout_max      = ACK_TIMEOUT_MAX_DEFAULT_us;
     self->now                     = 10000;
     self->random_state            = UINT64_C(0x123456789ABCDEF0);
     self->unicast_send_result     = CY_OK;
@@ -536,7 +537,7 @@ static void test_respond_reliable_retransmit_then_ack(void)
     fixture_init(&fixture);
 
     const cy_prio_t    prio       = cy_prio_exceptional;
-    const cy_us_t      ack_to     = derive_ack_timeout(fixture.cy.ack_baseline_timeout, prio);
+    const cy_us_t      ack_to     = derive_ack_timeout(&fixture.cy, prio, fixture.cy.ack_timeout_max);
     const uint64_t     remote_id  = UINT64_C(0xAA05);
     const uint64_t     hash       = UINT64_C(0x5050);
     const uint64_t     msg_tag    = UINT64_C(0x6060);
@@ -1519,8 +1520,7 @@ static void test_send_response_ack_serialization(void)
                       UINT64_C(0x0000123456789ABC),
                       0x5AU,
                       UINT64_C(0x1122334455667788),
-                      true,
-                      fixture.now + 100U);
+                      true);
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, fixture.last_unicast[0]);
@@ -1535,8 +1535,7 @@ static void test_send_response_ack_serialization(void)
                       UINT64_C(0x0000000000000007),
                       0x17U,
                       UINT64_C(0x8877665544332211),
-                      false,
-                      fixture.now + 200U);
+                      false);
     TEST_ASSERT_EQUAL_size_t(2U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
