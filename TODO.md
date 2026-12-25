@@ -13,7 +13,6 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | C1c | Future callbacks are invoked while the operation is still pending | Medium | Implement, disputed | Deferred |
 | C2 | Only ordered subscribers report `CY_ERR_MEMORY` through the future | Low | Implement with C1c, disputed | Deferred |
 | C5 | Failed scouts are only retried when subscribing again | Low | Implement, disputed | Deferred |
-| C8 | `cy_name_join()` reserves space for a separator that may not be needed | Low | Implement | Next |
 
 Dependencies: C1c together with C2. C5 also applies to PyCyphal.
 
@@ -90,11 +89,3 @@ Proposal: send one scout per new pattern after the subscription has succeeded, a
 
 Costs: the application will not be able to retry by subscribing again. One of the two reviewers recommends keeping the
 flag for this reason.
-
-### C8. `cy_name_join()` reserves space for a separator that may not be needed
-
-With a destination of one byte, joining `a` with an empty string fails, but joining an empty string with `a` succeeds.
-As a result, if the home is exactly 200 characters long, `cy_subscribe()` accepts `~` while `cy_advertise()` does not.
-
-Proposal: compute the resulting length first and compare it with the size of the destination once.
-`test_name_join_zero_dest_size` and `test_name_join_buffer_size_one` have to be changed.

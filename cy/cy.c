@@ -5331,18 +5331,17 @@ cy_str_t cy_name_join(const cy_str_t left, const cy_str_t right, const size_t de
     if ((dest == NULL) || !str_valid(left) || !str_valid(right)) {
         return str_invalid;
     }
-    const size_t left_len = name_normalized_len(left);
-    if ((left_len == SIZE_MAX) || (left_len >= dest_size)) {
-        return str_invalid;
-    }
-    const size_t reserved  = left_len + ((left_len > 0U) ? 1U : 0U);
+    const size_t left_len  = name_normalized_len(left);
     const size_t right_len = name_normalized_len(right);
-    if ((right_len == SIZE_MAX) || (right_len > (dest_size - reserved))) {
+    if ((left_len == SIZE_MAX) || (right_len == SIZE_MAX)) {
         return str_invalid;
     }
     const size_t sep_len       = ((left_len > 0U) && (right_len > 0U)) ? 1U : 0U;
     const size_t right_offset  = left_len + sep_len;
     const size_t joined_length = right_offset + right_len;
+    if (joined_length > dest_size) {
+        return str_invalid;
+    }
     if ((right.str == dest) && (right_len > 0U)) {
         name_copy_normalized_forward(right, dest);
         memmove(&dest[right_offset], dest, right_len);

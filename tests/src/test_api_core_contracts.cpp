@@ -665,6 +665,32 @@ void test_api_core_home_namespace_contracts()
         platform_deinit(&platform);
     }
 
+    // The longest possible home can be used as a name on its own.
+    {
+        test_platform_t platform{};
+        platform_prepare(&platform);
+        std::array<char, CY_TOPIC_NAME_MAX> home{};
+        home.fill('h');
+        const cy_str_t home_str = { home.size(), home.data() };
+        platform.cy             = cy_new(&platform.platform, home_str, cy_str_t{ 0, nullptr });
+        TEST_ASSERT_NOT_NULL(platform.cy);
+
+        cy_future_t* const    sub = cy_subscribe(platform.cy, cy_str("~"), 0U);
+        cy_publisher_t* const pub = cy_advertise(platform.cy, cy_str("~"));
+        TEST_ASSERT_NOT_NULL(sub);
+        TEST_ASSERT_NOT_NULL(pub);
+        const cy_str_t name = cy_topic_name(cy_publisher_topic(pub));
+        TEST_ASSERT_EQUAL_size_t(home.size(), name.len);
+        TEST_ASSERT_EQUAL_MEMORY(home.data(), name.str, home.size());
+        TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("~/a")));
+        TEST_ASSERT_NULL(cy_subscribe(platform.cy, cy_str("~/a"), 0U));
+
+        cy_unadvertise(pub);
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+
     // NULL cy returns invalid.
     const cy_str_t null_home = cy_home(nullptr);
     const cy_str_t null_ns   = cy_namespace(nullptr);

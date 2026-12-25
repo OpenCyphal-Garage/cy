@@ -87,7 +87,7 @@ void test_name_join_buffer_too_small()
 
 void test_name_join_left_fills_buffer_exactly()
 {
-    // If left normalizes to exactly dest_size, that's >= dest_size, so it fails.
+    // There is no room for the separator and the right part.
     std::array<char, 3> buf{};
     const cy_str_t      result = cy_name_join(cy_str("abc"), cy_str("d"), buf.size(), buf.data());
     TEST_ASSERT_EQUAL_size_t(SIZE_MAX, result.len);
@@ -1416,44 +1416,69 @@ void test_name_resolve_homeful_namespace_empty_name()
     TEST_ASSERT_EQUAL_UINT16(UINT16_MAX, r.pin);
 }
 
-/// cy_name_join with zero dest_size -- left is non-empty but buffer is zero-sized.
-/// name_normalize would return SIZE_MAX (invalid) because there is no room even for a single char.
 void test_name_join_zero_dest_size()
 {
-    char     dummy  = 'x';
-    cy_str_t result = cy_name_join(cy_str("a"), cy_str("b"), 0, &dummy);
-    TEST_ASSERT_EQUAL_size_t(SIZE_MAX, result.len);
-    TEST_ASSERT_NULL(result.str);
+    char dummy = 'x';
+    TEST_ASSERT_NULL(cy_name_join(cy_str("a"), cy_str("b"), 0, &dummy).str);
+    TEST_ASSERT_NULL(cy_name_join(cy_str("a"), cy_str(""), 0, &dummy).str);
+    TEST_ASSERT_NULL(cy_name_join(cy_str(""), cy_str("a"), 0, &dummy).str);
 
-    // Also try with empty inputs -- should produce empty result even with zero-size buffer.
-    result = cy_name_join(cy_str(""), cy_str(""), 0, &dummy);
-    TEST_ASSERT_EQUAL_size_t(SIZE_MAX, result.len);
+    const cy_str_t result = cy_name_join(cy_str("/"), cy_str(""), 0, &dummy); // The empty result fits.
+    TEST_ASSERT_EQUAL_size_t(0, result.len);
+    TEST_ASSERT_EQUAL_PTR(&dummy, result.str);
+    TEST_ASSERT_EQUAL_CHAR('x', dummy);
 }
 
-/// cy_name_join with buffer of size 1 -- just enough for one character.
-/// name_normalize("a", dest_size=1) produces len=1, which is >= dest_size=1 in the left check, so left "a" fails.
-/// But empty left + "a" right works since the right part has dest_size=1 which can hold "a" (len=1, and 1 > 1 = false).
 void test_name_join_buffer_size_one()
 {
-    std::array<char, 1> buf{};
-    // Left="a" normalizes to len=1, 1 >= 1 = true => str_invalid.
-    cy_str_t result = cy_name_join(cy_str("a"), cy_str(""), buf.size(), buf.data());
-    TEST_ASSERT_EQUAL_size_t(SIZE_MAX, result.len);
-    TEST_ASSERT_NULL(result.str);
+    std::array<char, 2> buf{ { 0, 'x' } };
 
-    // Empty left + "a" right: left normalizes to 0, right normalizes to 1. 1 > (1-0) = false => ok, len=1.
-    result = cy_name_join(cy_str(""), cy_str("a"), buf.size(), buf.data());
+    cy_str_t result = cy_name_join(cy_str("a"), cy_str(""), 1, buf.data());
     TEST_ASSERT_EQUAL_size_t(1, result.len);
     TEST_ASSERT_EQUAL_STRING_LEN("a", result.str, result.len);
 
-    // Empty left + empty right: size is 0, which should succeed.
-    result = cy_name_join(cy_str(""), cy_str(""), buf.size(), buf.data());
+    result = cy_name_join(cy_str(""), cy_str("b"), 1, buf.data());
+    TEST_ASSERT_EQUAL_size_t(1, result.len);
+    TEST_ASSERT_EQUAL_STRING_LEN("b", result.str, result.len);
+
+    result = cy_name_join(cy_str(""), cy_str(""), 1, buf.data());
     TEST_ASSERT_EQUAL_size_t(0, result.len);
 
-    // Left="a" right="b": "a" fills buffer, no room for separator. Fails.
-    result = cy_name_join(cy_str("a"), cy_str("b"), buf.size(), buf.data());
+    result = cy_name_join(cy_str("a"), cy_str("b"), 1, buf.data()); // No room for the separator.
     TEST_ASSERT_EQUAL_size_t(SIZE_MAX, result.len);
     TEST_ASSERT_NULL(result.str);
+    TEST_ASSERT_EQUAL_CHAR('x', buf[1]);
+}
+
+/// The operation succeeds if and only if the result fits, and nothing is written past the end.
+void test_name_join_exact_fit()
+{
+    static constexpr std::array<std::array<const char*, 3>, 6> cases{ {
+      { "ab", "cd", "ab/cd" },
+      { "//ab//", "/cd/", "ab/cd" },
+      { "ab/c", "", "ab/c" },
+      { "", "ab/c", "ab/c" },
+      { "ab", "//", "ab" },
+      { "a", "b//c", "a/b/c" },
+    } };
+    for (const auto& c : cases) {
+        const std::size_t expected = std::strlen(c[2]);
+        for (std::size_t size = 0; size < 10; size++) {
+            std::array<char, 16> buf{};
+            buf.fill('x');
+            const cy_str_t result = cy_name_join(cy_str(c[0]), cy_str(c[1]), size, buf.data());
+            if (size >= expected) {
+                TEST_ASSERT_EQUAL_size_t(expected, result.len);
+                TEST_ASSERT_EQUAL_STRING_LEN(c[2], result.str, result.len);
+            } else {
+                TEST_ASSERT_EQUAL_size_t(SIZE_MAX, result.len);
+                TEST_ASSERT_NULL(result.str);
+            }
+            for (std::size_t i = size; i < buf.size(); i++) {
+                TEST_ASSERT_EQUAL_CHAR('x', buf.at(i));
+            }
+        }
+    }
 }
 
 void test_name_resolve_can_compat_1234_hash_1234()
@@ -1802,6 +1827,7 @@ int main()
     RUN_TEST(test_name_join_left_one_short_of_buffer);
     RUN_TEST(test_name_join_zero_dest_size);
     RUN_TEST(test_name_join_buffer_size_one);
+    RUN_TEST(test_name_join_exact_fit);
 
     // cy_name_resolve -- docstring examples
     RUN_TEST(test_name_resolve_docstring_examples);
