@@ -41,6 +41,8 @@ typedef struct
     bool          fd_capable;
 } socketcan_t;
 
+#define TX_RETRY_INTERVAL_us 500LL
+
 static const size_t socketcan_filter_count = 511U;
 
 static cy_us_t socketcan_now(void)
@@ -100,19 +102,23 @@ static bool v_rx(void* const         user,
         fds[i].fd      = self->sock_fd[i];
         fds[i].events  = POLLIN;
         fds[i].revents = 0;
-        if (((tx_pending_iface_bitmap >> i) & 1U) != 0) { // NOLINT(*-signed-bitwise)
-            fds[i].events |= POLLOUT;                     // NOLINT(*-signed-bitwise)
-        }
     }
-    const cy_us_t now        = socketcan_now();
-    const int     timeout_ms = (deadline > now) ? (int)((deadline - now) / 1000LL) : 0;
-    const int     ret        = poll(fds, self->iface_count, timeout_ms);
+    const cy_us_t now     = socketcan_now();
+    cy_us_t       timeout = (deadline > now) ? (deadline - now) : 0;
+    // If anything is pending, then the last attempt to transmit it has just failed. We cannot wait for POLLOUT because
+    // the socket is reported as writable even if the interface is down or its queue is full.
+    if ((tx_pending_iface_bitmap != 0) && (timeout > TX_RETRY_INTERVAL_us)) {
+        timeout = TX_RETRY_INTERVAL_us;
+    }
+    const struct timespec ts  = { .tv_sec  = (time_t)(timeout / 1000000LL),
+                                  .tv_nsec = (long)(timeout % 1000000LL) * 1000L };
+    const int             ret = ppoll(fds, self->iface_count, &ts, NULL);
     if (ret <= 0) {
         return false;
     }
     for (uint_least8_t i = 0; i < self->iface_count; i++) {
-        if ((fds[i].revents & POLLIN) == 0) { // NOLINT(*-signed-bitwise)
-            continue;
+        if ((fds[i].revents & (POLLIN | POLLERR)) == 0) { // NOLINT(*-signed-bitwise)
+            continue; // If there is an error, it must be read to clear it, otherwise the next poll does not block.
         }
         out_frame->iface_index = i;
         out_frame->timestamp   = socketcan_now(); // embedded systems would typically sample the hardware clock
