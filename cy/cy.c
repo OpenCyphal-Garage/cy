@@ -2775,15 +2775,16 @@ static void request_publish_callback(cy_future_t* const fut)
 {
     request_future_t* const self = (request_future_t*)cy_future_context(fut).ptr[0];
     CY_ASSERT(self->publish == fut);
-    const cy_err_t err = cy_future_error(fut);
+    // A response proves that the request is delivered, so the errors are no longer relevant.
+    const cy_err_t err = (self->response_count == 0) ? cy_future_error(fut) : CY_OK;
     if (cy_future_done(fut)) { // In case there are intermediate updates. May be uncoverable.
         cy_future_destroy(fut);
         self->publish = NULL;
-        if ((self->response_count == 0) && (err != CY_OK)) {
+        if (err != CY_OK) {
             future_deadline_disarm(&self->base); // Unlikely to succeed, fail early.
         }
     }
-    if (err != CY_OK) { // Report every error.
+    if (err != CY_OK) {
         self->error = err;
         future_notify(&self->base); // Invalidates self; expect disposal.
     }
