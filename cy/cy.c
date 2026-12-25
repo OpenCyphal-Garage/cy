@@ -4943,49 +4943,34 @@ static cy_err_t send_ack(cy_t* const cy, const cy_lane_t lane, const byte_t head
       cy->platform, &lane, deadline, (cy_bytes_t){ .size = HEADER_BYTES, .data = header });
 }
 
-static void send_message_ack(cy_t* const     cy,
-                             const cy_lane_t lane,
-                             const uint64_t  tag,
-                             const uint64_t  topic_hash,
-                             const bool      positive)
+static void send_message_ack(cy_t* const       cy,
+                             cy_topic_t* const topic, // May be NULL.
+                             const cy_lane_t   lane,
+                             const uint64_t    tag,
+                             const uint64_t    topic_hash,
+                             const bool        positive)
 {
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_msg_ack : header_msg_nack) };
     (void)serialize_u64(&header[8], topic_hash);
     (void)serialize_u64(&header[16], tag);
-    const cy_err_t err = send_ack(cy, lane, header);
-    if (err != CY_OK) {
-        CY_TRACE(cy,
-                 "⚠️ %s failure T%016jx N%016jx tag=%016jx: error=%jd",
-                 positive ? "ACK" : "NACK",
-                 (uintmax_t)topic_hash,
-                 (uintmax_t)lane.id,
-                 (uintmax_t)tag,
-                 (intmax_t)err);
-    }
+    ON_ASYNC_ERROR_IF(cy, topic, send_ack(cy, lane, header));
 }
 
-static void send_response_ack(cy_t* const     cy,
-                              const cy_lane_t lane,
-                              const uint64_t  message_tag,
-                              const uint64_t  seqno,
-                              const byte_t    tag,
-                              const uint64_t  hash,
-                              const bool      positive)
+static void send_response_ack(cy_t* const       cy,
+                              cy_topic_t* const topic, // May be NULL.
+                              const cy_lane_t   lane,
+                              const uint64_t    message_tag,
+                              const uint64_t    seqno,
+                              const byte_t      tag,
+                              const uint64_t    hash,
+                              const bool        positive)
 {
     CY_ASSERT(seqno <= SEQNO48_MASK);
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_rsp_ack : header_rsp_nack), tag };
     (void)serialize_u48(&header[2], seqno);
     (void)serialize_u64(&header[8], hash);
     (void)serialize_u64(&header[16], message_tag);
-    const cy_err_t err = send_ack(cy, lane, header);
-    if (err != CY_OK) {
-        CY_TRACE(cy,
-                 "⚠️ Failed to send response %s to %016jx for seqno %016jx: %jd",
-                 positive ? "ACK" : "NACK",
-                 (uintmax_t)lane.id,
-                 (uintmax_t)seqno,
-                 (intmax_t)err);
-    }
+    ON_ASYNC_ERROR_IF(cy, topic, send_ack(cy, lane, header));
 }
 
 void cy_on_message(cy_platform_t* const  platform,
@@ -5060,7 +5045,7 @@ void cy_on_message(cy_platform_t* const  platform,
             // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
             const bool has_subscribers = (topic != NULL) && (topic->couplings != NULL);
             if ((reliable && accepted) || (reliable && unicast && !has_subscribers)) {
-                send_message_ack(cy, lane, tag, hash, accepted);
+                send_message_ack(cy, topic, lane, tag, hash, accepted);
             }
             break;
         }
@@ -5127,7 +5112,7 @@ void cy_on_message(cy_platform_t* const  platform,
                 }
             }
             if (reliable && (accepted || !listening)) {
-                send_response_ack(cy, lane, message_tag, seqno, tag, hash, accepted);
+                send_response_ack(cy, topic, lane, message_tag, seqno, tag, hash, accepted);
             }
             break;
         }

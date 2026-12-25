@@ -15,7 +15,10 @@ constexpr std::size_t header_bytes = 24U;
 
 struct test_platform_t final : api_test::test_platform_base_t
 {
-    cy_diag_t diag{};
+    cy_diag_t         diag{};
+    cy_err_t          expected_async_error{ CY_OK }; // Any other error fails the test.
+    std::size_t       async_error_count{ 0U };
+    const cy_topic_t* last_async_error_topic{ nullptr };
 
     std::size_t fail_after{ std::numeric_limits<std::size_t>::max() };
     std::size_t new_alloc_count{ 0U };
@@ -178,11 +181,12 @@ extern "C" void platform_diag_async_error(cy_diag_t* const    diag,
                                           const cy_err_t      error,
                                           const std::uint16_t line_number)
 {
-    (void)diag;
-    (void)topic;
-    (void)error;
     (void)line_number;
-    TEST_FAIL_MESSAGE("Unexpected async error callback invocation");
+    auto* const self = static_cast<test_platform_t*>(diag->user_context.ptr[0]);
+    TEST_ASSERT_NOT_EQUAL_INT(CY_OK, error);
+    TEST_ASSERT_EQUAL_INT(self->expected_async_error, error);
+    self->async_error_count++;
+    self->last_async_error_topic = topic;
 }
 
 const cy_diag_vtable_t platform_diag_vtable = {
@@ -387,6 +391,7 @@ void platform_init(test_platform_t* const self)
     self->cy = cy_new(&self->platform, cy_str("test"), cy_str_t{ 0, nullptr });
     TEST_ASSERT_NOT_NULL(self->cy);
     self->diag = cy_diag_t{ .next = nullptr, .user_context = CY_USER_CONTEXT_EMPTY, .vtable = &platform_diag_vtable };
+    self->diag.user_context.ptr[0] = self;
     cy_diag_add(self->cy, &self->diag);
 }
 
@@ -1574,7 +1579,10 @@ void test_send_message_ack_error_path()
 
     const std::size_t unicast_count_before = platform.unicast_count;
     platform.fail_next_unicast_send        = true;
+    platform.expected_async_error          = CY_ERR_MEDIA;
     cy_on_message(&platform.platform, lane, nullptr, message);
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+    TEST_ASSERT_EQUAL_PTR(cy_topic_find_by_hash(platform.cy, hash), platform.last_async_error_topic);
     message.timestamp += 1;
 
     std::array<unsigned char, header_bytes + 1U> wire_ok = wire;
@@ -1589,6 +1597,7 @@ void test_send_message_ack_error_path()
 
     TEST_ASSERT_EQUAL_size_t(unicast_count_before + 2U, platform.unicast_count);
     TEST_ASSERT_FALSE(platform.fail_next_unicast_send);
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
 
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
@@ -1797,7 +1806,7 @@ void test_nack_from_unassociated_remote()
 }
 
 /// When a reliable response is received and the unicast send fails while sending the response ACK,
-/// the error should be traced but processing should continue. Covers line 4625 (send_response_ack error path).
+/// the error should be reported via diagnostics but processing should continue.
 void test_response_ack_unicast_failure()
 {
     test_platform_t platform{};
@@ -1834,6 +1843,7 @@ void test_response_ack_unicast_failure()
 
     // Make the unicast send fail for the response ACK.
     platform.fail_next_unicast_send = true;
+    platform.expected_async_error   = CY_ERR_MEDIA;
 
     cy_message_t* const rsp_msg = cy_test_message_make(&platform.message_heap, rsp_wire.data(), rsp_wire.size());
     TEST_ASSERT_NOT_NULL(rsp_msg);
@@ -1848,6 +1858,8 @@ void test_response_ack_unicast_failure()
     // The unicast send was attempted (and failed) -- verify the count was incremented.
     TEST_ASSERT_TRUE(platform.unicast_count > 0U);
     TEST_ASSERT_FALSE(platform.fail_next_unicast_send); // The flag was consumed.
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+    TEST_ASSERT_EQUAL_PTR(cy_topic_find_by_hash(platform.cy, hash), platform.last_async_error_topic);
 
     // The request future should still have received the response despite the ACK send failure.
     TEST_ASSERT_TRUE(cy_is_request(req));

@@ -1515,6 +1515,7 @@ static void test_send_response_ack_serialization(void)
     const cy_lane_t lane = make_lane(0xAABBCCDDEEFF0011ULL);
 
     send_response_ack(&fixture.cy,
+                      NULL,
                       lane,
                       UINT64_C(0x0102030405060708),
                       UINT64_C(0x0000123456789ABC),
@@ -1530,6 +1531,7 @@ static void test_send_response_ack_serialization(void)
     TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x0102030405060708), deserialize_u64(&fixture.last_unicast[16]));
 
     send_response_ack(&fixture.cy,
+                      NULL,
                       lane,
                       UINT64_C(0xFFEEDDCCBBAA0099),
                       UINT64_C(0x0000000000000007),

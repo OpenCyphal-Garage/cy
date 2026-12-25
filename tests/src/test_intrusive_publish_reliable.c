@@ -15,10 +15,12 @@ typedef struct
     size_t fail_after;      ///< Fail N-th new allocation if new_alloc_count >= fail_after.
     size_t new_alloc_count; ///< Counts new allocations only, excludes realloc/free.
 
-    size_t    async_error_count;
-    cy_err_t  last_async_error;
-    uint16_t  last_async_error_line;
-    cy_diag_t diag;
+    size_t   async_error_count;
+    cy_err_t last_async_error;
+    uint16_t last_async_error_line;
+
+    const cy_topic_t* last_async_error_topic;
+    cy_diag_t         diag;
 
     cy_err_t unicast_send_result;
     size_t   unicast_send_count;
@@ -71,11 +73,11 @@ static void fixture_diag_async_error(cy_diag_t* const  diag,
                                      const cy_err_t    error,
                                      const uint16_t    line_number)
 {
-    (void)topic;
     fixture_t* const self = (fixture_t*)diag->user_context.ptr[0];
     self->async_error_count++;
-    self->last_async_error      = error;
-    self->last_async_error_line = line_number;
+    self->last_async_error_topic = topic;
+    self->last_async_error       = error;
+    self->last_async_error_line  = line_number;
 }
 
 static const cy_diag_vtable_t fixture_diag_vtable = {
@@ -714,10 +716,17 @@ static void test_send_message_ack_error_path(void)
     fixture_init(&fixture);
     fixture.unicast_send_result = CY_ERR_MEDIA;
 
+    cy_topic_t topic;
+    memset(&topic, 0, sizeof(topic));
+    topic.cy = &fixture.cy;
+
     const cy_lane_t lane = { .id = 45U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(1), UINT64_C(2), true);
+    send_message_ack(&fixture.cy, &topic, lane, UINT64_C(1), UINT64_C(2), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
+    TEST_ASSERT_EQUAL_size_t(1U, fixture.async_error_count);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEDIA, fixture.last_async_error);
+    TEST_ASSERT_EQUAL_PTR(&topic, fixture.last_async_error_topic);
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&fixture.heap));
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&fixture.heap));
 }
@@ -728,7 +737,7 @@ static void test_send_message_ack_success_path(void)
     fixture_init(&fixture);
 
     const cy_lane_t lane = { .id = 46U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(3), UINT64_C(4), true);
+    send_message_ack(&fixture.cy, NULL, lane, UINT64_C(3), UINT64_C(4), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -746,7 +755,7 @@ static void test_send_message_nack_success_path(void)
     fixture_init(&fixture);
 
     const cy_lane_t lane = { .id = 47U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, lane, UINT64_C(5), UINT64_C(6), false);
+    send_message_ack(&fixture.cy, NULL, lane, UINT64_C(5), UINT64_C(6), false);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -795,17 +804,19 @@ static void test_on_message_nack_from_unknown_remote_with_existing_association(v
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&fixture.heap));
 }
 
-// send_response_ack unicast failure (line 4625).
-// Call send_response_ack with a platform that returns CY_ERR_MEDIA from unicast.
-// Verify the trace path fires (no crash) and the send count is incremented.
 static void test_send_response_ack_unicast_failure(void)
 {
     fixture_t fixture;
     fixture_init(&fixture);
     fixture.unicast_send_result = CY_ERR_MEDIA;
 
+    cy_topic_t topic;
+    memset(&topic, 0, sizeof(topic));
+    topic.cy = &fixture.cy;
+
     const cy_lane_t lane = { .id = 88U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
     send_response_ack(&fixture.cy,
+                      &topic,
                       lane,
                       UINT64_C(0x1234), // message_tag
                       UINT64_C(0x5678), // seqno
@@ -813,8 +824,10 @@ static void test_send_response_ack_unicast_failure(void)
                       UINT64_C(0xABCD), // hash
                       true);            // positive
 
-    // The unicast was attempted.
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
+    TEST_ASSERT_EQUAL_size_t(1U, fixture.async_error_count);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEDIA, fixture.last_async_error);
+    TEST_ASSERT_EQUAL_PTR(&topic, fixture.last_async_error_topic);
     // Verify the header was constructed correctly.
     TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(42U, fixture.last_unicast[1]); // tag byte
@@ -822,7 +835,7 @@ static void test_send_response_ack_unicast_failure(void)
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&fixture.heap));
 }
 
-// send_response_ack NACK unicast failure.
+// The topic may be unknown if the response is not expected.
 static void test_send_response_nack_unicast_failure(void)
 {
     fixture_t fixture;
@@ -831,6 +844,7 @@ static void test_send_response_nack_unicast_failure(void)
 
     const cy_lane_t lane = { .id = 89U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
     send_response_ack(&fixture.cy,
+                      NULL,
                       lane,
                       UINT64_C(0x2345), // message_tag
                       UINT64_C(0x6789), // seqno
@@ -839,6 +853,9 @@ static void test_send_response_nack_unicast_failure(void)
                       false);           // negative
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
+    TEST_ASSERT_EQUAL_size_t(1U, fixture.async_error_count);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEDIA, fixture.last_async_error);
+    TEST_ASSERT_NULL(fixture.last_async_error_topic);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(43U, fixture.last_unicast[1]);
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&fixture.heap));
@@ -854,6 +871,7 @@ static void test_send_response_ack_success_path(void)
 
     const cy_lane_t lane = { .id = 90U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
     send_response_ack(&fixture.cy,
+                      NULL,
                       lane,
                       UINT64_C(0x3456), // message_tag
                       UINT64_C(0x789A), // seqno

@@ -14,10 +14,9 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | C2 | Only ordered subscribers report `CY_ERR_MEMORY` through the future | Low | Implement with C1c, disputed | Deferred |
 | C3 | Received ACK is discarded if its sender cannot be recorded | Medium | Implement | Next |
 | C5 | Failed scouts are only retried when subscribing again | Low | Implement, disputed | Deferred |
-| C6 | Failed ACK transmissions are not reported via diagnostics | Low | Implement | Next |
 | C8 | `cy_name_join()` reserves space for a separator that may not be needed | Low | Implement | Next |
 
-Dependencies: C6 before C1c and C2; C1c together with C2. C5 also applies to PyCyphal.
+Dependencies: C1c together with C2. C5 also applies to PyCyphal.
 
 ## Bugs
 
@@ -101,16 +100,6 @@ Proposal: send one scout per new pattern after the subscription has succeeded, a
 
 Costs: the application will not be able to retry by subscribing again. One of the two reviewers recommends keeping the
 flag for this reason.
-
-### C6. Failed ACK transmissions are not reported via diagnostics
-
-If a gossip, a scout, or a retransmission cannot be sent, it is reported via `async_error`. `send_message_ack()` and
-`send_response_ack()` only write to the trace, which is disabled by default. This applies to both ACKs and NACKs.
-
-Proposal: use `async_error` for them as well. Two test cases have to be changed.
-
-This will not reveal network congestion because the transport libraries drop the old transfers without reporting an
-error if the queue is full; for the same reason, the number of reports is not expected to be large.
 
 ### C8. `cy_name_join()` reserves space for a separator that may not be needed
 
