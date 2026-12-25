@@ -15,10 +15,9 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | C3 | Received ACK is discarded if its sender cannot be recorded | Medium | Implement | Next |
 | C5 | Failed scouts are only retried when subscribing again | Low | Implement, disputed | Deferred |
 | C6 | Failed ACK transmissions are not reported via diagnostics | Low | Implement | Next |
-| C7 | Malformed pins silently become a part of the topic name | Low | Document only | Next |
 | C8 | `cy_name_join()` reserves space for a separator that may not be needed | Low | Implement | Next |
 
-Dependencies: C6 before C1c and C2; C1c together with C2. C5 and C7 also apply to PyCyphal.
+Dependencies: C6 before C1c and C2; C1c together with C2. C5 also applies to PyCyphal.
 
 ## Bugs
 
@@ -112,15 +111,6 @@ Proposal: use `async_error` for them as well. Two test cases have to be changed.
 
 This will not reveal network congestion because the transport libraries drop the old transfers without reporting an
 error if the queue is full; for the same reason, the number of reports is not expected to be large.
-
-### C7. Malformed pins silently become a part of the topic name
-
-`foo#7` is the topic `foo` pinned to the subject 7, but `foo#007` and `foo#9000` are non-pinned topics with these
-literal names. The README says that such pins are not allowed, but no error is reported. This is intentional, covered by
-tests, and PyCyphal does the same.
-
-Proposal: describe the actual behavior in the README. Accepting leading zeros, as was proposed initially, would change
-the identity of existing topics while leaving the out-of-range pins as they are.
 
 ### C8. `cy_name_join()` reserves space for a separator that may not be needed
 

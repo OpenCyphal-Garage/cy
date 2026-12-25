@@ -424,6 +424,7 @@ A pinned topic has the desired subject-ID encoded as a decimal number at the end
 e.g., `foo/bar#1234` is a pinned topic with subject-ID 1234.
 Leading zeros are not allowed. The pinned subject-ID must be in the range \[0, 8191\].
 This range is never used for automatically allocated topics, so there is no risk of collision with non-pinned topics.
+Anything else that follows the `#` is a part of the name; e.g., `foo#01234` and `foo#9999` are ordinary non-pinned topics.
 
 Pinning does not affect the topic identity; as such, for topic identification purposes, only the part of the name
 before the `#` of the pinning expression is significant.
