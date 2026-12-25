@@ -186,7 +186,6 @@ struct cy_t
     size_t unicast_extent;
 
     cy_us_t ts_started;
-    cy_us_t implicit_topic_timeout;
     cy_us_t ack_baseline_timeout;
 
     // Access to the broadcast subject.
@@ -952,7 +951,7 @@ static void unicast_grow_extent(cy_t* const cy, const size_t new_extent)
 
 // A topic that is only used by pattern subscriptions (like `ins/*/data/>`, without publishers or explicit
 // subscriptions) is called implicit. Such topics are automatically retired when they see no traffic and
-// no gossips from publishers or receiving subscribers for implicit_topic_timeout.
+// no gossips from publishers or receiving subscribers for SESSION_LIFETIME_us.
 // This is needed to prevent implicit pattern subscriptions from lingering forever when all publishers are gone.
 // See https://github.com/pavel-kirienko/cy/issues/15.
 //
@@ -1322,7 +1321,7 @@ static void retire_expired_implicit_topics(cy_t* const cy, const cy_us_t now)
     cy_topic_t* const topic = LIST_TAIL(cy->list_implicit, cy_topic_t, list_implicit);
     if (topic != NULL) {
         CY_ASSERT(is_implicit(topic) && topic_validate_is_implicit(topic));
-        if ((topic->ts_animated + cy->implicit_topic_timeout) < now) {
+        if ((topic->ts_animated + SESSION_LIFETIME_us) < now) {
             CY_TRACE(cy, "⚰️ %s", topic_repr(topic).str);
             // Expiration may occur while pattern subscribers are still alive, so we have to detach
             // all couplings first to preserve subscriber invariants expected by topic_destroy().
@@ -4543,9 +4542,8 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
 
     unicast_grow_extent(cy, CY_AUX_SUBJECT_EXTENT); // Increased later by publishers and subscribers.
 
-    cy->ts_started             = platform->vtable->now(platform);
-    cy->implicit_topic_timeout = SESSION_LIFETIME_us;
-    cy->ack_baseline_timeout   = ACK_BASELINE_DEFAULT_TIMEOUT_us;
+    cy->ts_started           = platform->vtable->now(platform);
+    cy->ack_baseline_timeout = ACK_BASELINE_DEFAULT_TIMEOUT_us;
 
     cy->gossip_period           = 5 * MEGA;
     cy->gossip_urgent_delay_max = 10 * KILO;
