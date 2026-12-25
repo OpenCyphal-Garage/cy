@@ -269,7 +269,7 @@ void create_topic_handles(e2e::sim_net_t&   net,
     cy_publisher_t* const pub =
       cy_advertise(e2e::sim_net_cy(net, node_index), cy_str(colliding_topics.at(topic_index)));
     TEST_ASSERT_NOT_NULL(pub);
-    cy_ack_timeout_set(pub, 60'000);
+    cy_ack_timeout_set(pub, 60'000, 0);
     handles.pub.at(node_index).at(topic_index) = pub;
 
     cy_future_t* sub = nullptr;

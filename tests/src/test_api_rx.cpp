@@ -32,6 +32,7 @@ struct test_platform_t final : api_test::test_platform_base_t
 {
     std::size_t                   unicast_count{ 0U };
     std::array<unsigned char, 16> last_unicast{};
+    cy_us_t                       last_unicast_deadline{ 0 };
     std::size_t                   unicast_extent{ 0U };
     cy_diag_t                     diag{};
 
@@ -96,10 +97,10 @@ extern "C" cy_err_t platform_unicast_send(cy_platform_t* const   platform,
                                           const cy_bytes_t       message)
 {
     (void)lane;
-    (void)deadline;
 
     test_platform_t* const self = platform_from(platform);
     self->unicast_count++;
+    self->last_unicast_deadline = deadline;
     self->last_unicast.fill(0U);
 
     std::size_t copied = 0U;
@@ -595,6 +596,34 @@ void test_api_reliable_duplicate_acked_once_to_application()
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
+// The timestamp is that of the first frame, so it may be far in the past if the message is long and the link is slow.
+void test_api_reliable_slow_message_is_acked_in_time()
+{
+    test_platform_t platform{};
+    platform_init(&platform);
+    cy_test_message_reset_counters();
+
+    cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("rx/slow"), 256U);
+    TEST_ASSERT_NOT_NULL(sub);
+    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/slow"));
+    TEST_ASSERT_NOT_NULL(topic);
+
+    platform.now = 100'000'000;
+    for (const cy_us_t timeout : { 30'000'000, 50'000'000 }) { // The second one is a duplicate.
+        const std::size_t before = platform.unicast_count;
+        cy_ack_timeout_default_set(platform.cy, 0, timeout);
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, platform.now - 20'000'000, 0x11U);
+        TEST_ASSERT_EQUAL_size_t(before + 1U, platform.unicast_count);
+        TEST_ASSERT_EQUAL_UINT8(header_msg_ack, static_cast<std::uint8_t>(platform.last_unicast[0] & 63U));
+        TEST_ASSERT_EQUAL_INT64(platform.now + timeout, platform.last_unicast_deadline);
+    }
+    TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+
+    cy_future_destroy(sub);
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    platform_deinit(&platform);
+}
+
 void test_api_ordered_subscriber_timeout_flush()
 {
     test_platform_t platform{};
@@ -913,6 +942,43 @@ void test_api_subscriber_timeout_set_resets_and_disables_liveness()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
+}
+
+// The liveness timeout is counted from the delivery of the last message. The message timestamp may be much older if the
+// message takes long to receive or if it is held in the reordering window.
+void test_api_subscriber_liveness_is_counted_from_delivery()
+{
+    for (const bool ordered : { false, true }) {
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        platform.now           = 100'000'000;
+        cy_future_t* const sub = ordered ? cy_subscribe_ordered(platform.cy, cy_str("rx/slow"), 256U, 30'000'000)
+                                         : cy_subscribe(platform.cy, cy_str("rx/slow"), 256U);
+        TEST_ASSERT_NOT_NULL(sub);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/slow"));
+        TEST_ASSERT_NOT_NULL(topic);
+        cy_subscriber_timeout_set(sub, 5'000'000);
+
+        // The first message of an ordered subscriber is held until the window expires.
+        platform.now += 20'000'000;
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, platform.now - 20'000'000, 0x11U);
+        platform.now += ordered ? 10'000'000 : 0;
+        for (std::size_t i = 0U; i < 2U; i++) {
+            TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+            TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(sub));
+            platform.now += 4'999'999 * static_cast<cy_us_t>(1U - i);
+        }
+        cy_subscriber_timeout_set(sub, 5'000'000); // Does not count anew.
+        platform.now += 2;
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_LIVENESS, cy_future_error(sub));
+
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
 }
 
 void test_api_subscriber_ordered_liveness_can_fire_with_interned_messages()
@@ -1716,6 +1782,7 @@ int main()
     RUN_TEST(test_api_inline_msg_unicast_skips_subject_consistency_check);
     RUN_TEST(test_api_inline_msg_unknown_topic_collision_path_smoke);
     RUN_TEST(test_api_reliable_duplicate_acked_once_to_application);
+    RUN_TEST(test_api_reliable_slow_message_is_acked_in_time);
     RUN_TEST(test_api_ordered_subscriber_timeout_flush);
     RUN_TEST(test_api_unsubscribe_from_own_callback_is_deferred_and_safe);
     RUN_TEST(test_api_unsubscribe_effect_is_applied_on_spin);
@@ -1725,6 +1792,7 @@ int main()
     RUN_TEST(test_api_subscriber_overwrite_latest_wins_and_count);
     RUN_TEST(test_api_subscriber_arrival_count_excludes_reliable_duplicates);
     RUN_TEST(test_api_subscriber_timeout_set_resets_and_disables_liveness);
+    RUN_TEST(test_api_subscriber_liveness_is_counted_from_delivery);
     RUN_TEST(test_api_subscriber_ordered_liveness_can_fire_with_interned_messages);
     RUN_TEST(test_api_subscriber_name_and_type_checks);
     RUN_TEST(test_api_subscriber_wrappers_reject_wrong_future_and_null);

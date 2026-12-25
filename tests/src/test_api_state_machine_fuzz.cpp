@@ -253,7 +253,7 @@ void test_api_state_machine_fuzz_lifecycle()
                     std::memcpy(&priority, &priority_raw, sizeof(priority_raw));
                     cy_priority_set(pub, priority);
                     const auto ack_timeout = static_cast<cy_us_t>(1U) + static_cast<cy_us_t>(rng_mod(rng, 100'000U));
-                    cy_ack_timeout_set(pub, ack_timeout);
+                    cy_ack_timeout_set(pub, ack_timeout, ((ack_timeout % 2) == 0) ? 0 : (ack_timeout * 4));
                 }
                 break;
             }

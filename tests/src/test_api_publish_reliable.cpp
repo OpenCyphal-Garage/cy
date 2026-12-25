@@ -322,7 +322,7 @@ cy_publisher_t* setup_publisher(const test_platform_t& p, const char* const topi
 {
     cy_publisher_t* const pub = cy_advertise(p.cy, cy_str(topic_name));
     TEST_ASSERT_NOT_NULL(pub);
-    cy_ack_timeout_set(pub, ACK_TIMEOUT);
+    cy_ack_timeout_set(pub, ACK_TIMEOUT, 0);
     return pub;
 }
 
@@ -1806,7 +1806,7 @@ void test_response_ack_unicast_failure()
     // Create a publisher that expects responses (cy_advertise_client).
     cy_publisher_t* const pub = cy_advertise_client(platform.cy, cy_str("reliable/rsp/ack/fail"), 256U);
     TEST_ASSERT_NOT_NULL(pub);
-    cy_ack_timeout_set(pub, ACK_TIMEOUT);
+    cy_ack_timeout_set(pub, ACK_TIMEOUT, 0);
 
     const std::uint64_t hash = topic_hash_for(platform, "reliable/rsp/ack/fail");
 
