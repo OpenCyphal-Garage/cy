@@ -119,7 +119,7 @@ int main(int argc, char* argv[])
             (void)fprintf(stderr, "cy_spin_once: %d\n", err_spin);
             break;
         }
-        if (((state.received + 1U) == state.expected) && (future != NULL)) {
+        if ((state.received > 0U) && ((state.received + 1U) == state.expected) && (future != NULL)) {
             (void)fprintf(stderr, "intentionally stopping early, the server will know\n");
             cy_future_destroy(future);
             future = NULL;
