@@ -82,7 +82,9 @@ struct cy_tree_t
 // - A topic will be deleted after it's been idle for this long. Here, "idle" means no local publishers or verbatim
 //   subscribers, and, if there are pattern subscribers, also no messages received from this topic and no gossips seen
 //   on the network. The logs belong to the topic, so they cannot outlive it.
+#ifndef SESSION_LIFETIME_us
 #define SESSION_LIFETIME_us (600 * MEGA)
+#endif
 
 // Used to derive the actual ack timeout; see the publisher.
 #define ACK_BASELINE_DEFAULT_TIMEOUT_us (16 * KILO)
