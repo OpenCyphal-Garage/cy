@@ -859,19 +859,17 @@ static void spin_blocking(cy_can_t* const owner, const uint_least8_t iface_bitma
     }
 }
 
-static void spin_nonblocking(cy_can_t* const owner, const uint_least8_t iface_bitmap, const cy_us_t watermark)
+// Do not stop at the frames that are newer than the call: the driver may timestamp them when they are read.
+static void spin_nonblocking(cy_can_t* const owner, const uint_least8_t iface_bitmap, const cy_us_t now)
 {
     for (size_t i = 0; i < CY_CAN_NONBLOCKING_SPIN_LIMIT; i++) {
         poll(owner, iface_bitmap);
         const uint_least8_t tx_pending = canard_pending_ifaces(&owner->canard);
         cy_can_rx_t         frame      = { 0 };
-        if (!owner->vtable->rx(owner->user, &frame, watermark, tx_pending)) {
+        if (!owner->vtable->rx(owner->user, &frame, now, tx_pending)) {
             return;
         }
         ingest_frame(owner, &frame);
-        if (frame.timestamp > watermark) {
-            return;
-        }
     }
 }
 

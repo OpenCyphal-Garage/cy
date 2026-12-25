@@ -407,6 +407,42 @@ static void test_api_can_socketcan_e2e_interface_down(void)
     cy_can_socketcan_destroy(platform_b);
 }
 
+// All frames that are waiting in the queue of the socket must be processed, otherwise it eventually overflows.
+static void test_api_can_socketcan_e2e_spin_once_drains_queue(void)
+{
+    const char*          iface      = iface_name_buffer();
+    cy_platform_t* const platform_a = cy_can_socketcan_new(1U, &iface, 1000U);
+    cy_platform_t* const platform_b = cy_can_socketcan_new(1U, &iface, 1000U);
+    TEST_ASSERT_NOT_NULL(platform_a);
+    TEST_ASSERT_NOT_NULL(platform_b);
+    cy_t* const cy_a = cy_new(platform_a, cy_str("drain_a"), cy_str(""));
+    cy_t* const cy_b = cy_new(platform_b, cy_str("drain_b"), cy_str(""));
+    TEST_ASSERT_NOT_NULL(cy_a);
+    TEST_ASSERT_NOT_NULL(cy_b);
+    cy_publisher_t* const pub = cy_advertise(cy_a, cy_str("500#500"));
+    cy_future_t* const    sub = cy_subscribe(cy_b, cy_str("500#500"), 64U);
+    TEST_ASSERT_NOT_NULL(pub);
+    TEST_ASSERT_NOT_NULL(sub);
+    spin_pair(cy_a, cy_b, 100U);
+
+    for (size_t i = 0U; i < 20U; i++) {
+        TEST_ASSERT_EQUAL_INT(
+          CY_OK, cy_publish(pub, cy_now(cy_a) + 1000000, (cy_bytes_t){ .size = 0U, .data = "", .next = NULL }));
+    }
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_until(cy_a, cy_now(cy_a) + 10000));
+    TEST_ASSERT_EQUAL_UINT64(0U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(cy_b));
+    TEST_ASSERT_EQUAL_UINT64(20U, cy_arrival_count(sub));
+
+    cy_future_destroy(sub);
+    cy_unadvertise(pub);
+    spin_pair(cy_a, cy_b, 1U);
+    cy_destroy(cy_a);
+    cy_destroy(cy_b);
+    cy_can_socketcan_destroy(platform_a);
+    cy_can_socketcan_destroy(platform_b);
+}
+
 int main(void)
 {
     int result = 0;
@@ -419,6 +455,7 @@ int main(void)
     RUN_TEST(test_api_can_socketcan_e2e_smoke);
     RUN_TEST(test_api_can_socketcan_e2e_gossip_classic_vxcan);
     RUN_TEST(test_api_can_socketcan_e2e_interface_down);
+    RUN_TEST(test_api_can_socketcan_e2e_spin_once_drains_queue);
     result = UNITY_END();
 
     destroy_vcan_interface(iface_name_buffer());
