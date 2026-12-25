@@ -74,9 +74,9 @@ struct cy_tree_t
 
 // What we remember about past messages, and about the topics that are not used locally, is discarded after this time.
 //
-// - The logs of the messages and responses received from a remote are needed to recognize duplicates. If the
-//   connectivity is lost for longer than this, a message received shortly before that may be delivered again. Larger
-//   values mean that the logs of the remotes that are gone, and of the completed requests, are kept for longer.
+// - The logs of the messages and responses received from a remote are needed to recognize duplicates.
+//   If the connectivity is lost for longer than this, a message received shortly before that may be delivered again.
+//   Larger values mean that the logs of the remotes that are gone, and of the completed requests, are kept for longer.
 //   The same applies to the states of the ordered subscribers, so this also limits the reordering window.
 //
 // - A topic will be deleted after it's been idle for this long. Here, "idle" means no local publishers or verbatim
@@ -91,19 +91,18 @@ struct cy_tree_t
 #define ACK_TX_TIMEOUT MEGA
 
 // How long the log of the messages recently received from a remote is retained after its last reliable message.
-// This is a last resort knob for extremely memory-starved systems, for expert tuning only.
 //
 // A log is kept per publishing remote and topic.
 // Small values introduce the risk of delivering the same message twice after a loss of connectivity. Values that are
 // not several times greater than the interval between the retransmissions introduce this risk even if only a few
-// packets are lost. Values above SESSION_LIFETIME are not allowed because the state is destroyed along with its topic.
+// packets are lost.
 #ifndef CY_CONFIG_DEDUP_RETENTION_us
 #define CY_CONFIG_DEDUP_RETENTION_us SESSION_LIFETIME
 #endif
-static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "too large"); // NOLINT(*redundant*)
+// NOLINTNEXTLINE(*redundant*)
+static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "state is destroyed along with its topic");
 
 // How long completed reliable-request ACK state is retained to answer retransmits.
-// This is a last resort knob for extremely memory-starved systems, for expert tuning only.
 //
 // Each completed request keeps a small record if it received a reliable response, plus a log per responding remote if
 // there was more than one such response.
@@ -113,11 +112,11 @@ static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "too large"); 
 // Small values introduce the risk of the server reading a NACK for a retried reliable response where the original
 // response was an ACK; some applications, in particular those that don't use streaming, are tolerant to this which
 // enables memory savings.
-// Values above SESSION_LIFETIME are not allowed because the state is destroyed along with its topic.
 #ifndef CY_CONFIG_REQUEST_ACK_RETENTION_us
 #define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME
 #endif
-static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME, "too large"); // NOLINT(*redundant*)
+// NOLINTNEXTLINE(*redundant*)
+static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME, "state is destroyed along with its topic");
 
 // Largest backward monotonic-counter jump still treated as delayed traffic from the current session.
 // Anything beyond that is considered a restart of the remote, which chooses a new random 64-bit starting point.
@@ -2523,7 +2522,7 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
 
 // How many most recently received seqnos to keep in the bitmap; older responses are ignored, see DESIGN.md.
 // A lost response can be recovered until a response that is newer by this many is received. The server must not make
-// assumptions about this value. It is chosen such that the state fits into a small o1heap block.
+// assumptions about this value.
 #define REQUEST_FUTURE_HISTORY 1536
 
 // An instance is stored per remote node that replied to a request using reliable delivery.
@@ -3119,8 +3118,7 @@ static void subscriber_notify_error(subscriber_t* const self, const cy_err_t err
 // Older messages are refused because we don't know if they are duplicates, see DESIGN.md.
 // A lost message can be recovered until a reliable message that is newer by this many is received; best-effort messages
 // on the same topic are counted as well.
-// Shouldn't be too large because every update requires bit shifting throughout. It is chosen such that the state fits
-// into a small o1heap block.
+// Shouldn't be too large because every update requires bit shifting throughout.
 #define DEDUP_HISTORY 1536U
 
 // An instance is kept per remote node that publishes messages on a given topic, or unicast.
