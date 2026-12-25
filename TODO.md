@@ -8,7 +8,6 @@ inconsistent than a simpler alternative that serves the user at least as well.
 
 | ID | Summary | Severity | Recommendation | Status |
 |----|---------|----------|----------------|--------|
-| B6 | Long topic names with many components cause deep recursion | Medium | Limit the depth | Postponed |
 | B11 | Long streams may use only one of the redundant UDP interfaces | Low | To be discussed | New |
 | C1a | Example server crashes if a response cannot be retransmitted | Medium | Implement | Next |
 | C1b | Answered request may change to a failed one | Medium | Implement | Next |
@@ -23,17 +22,6 @@ inconsistent than a simpler alternative that serves the user at least as well.
 Dependencies: C6 before C1c and C2; C1c together with C2. C5 and C7 also apply to PyCyphal.
 
 ## Bugs
-
-### B6. Long topic names with many components cause deep recursion
-
-WKV recurses once per name component, and the names come from the network. If a node has a subscriber to a pattern with
-`>`, then one gossip with an unknown name is sufficient. The same applies to `wkv_match()` if there are such topics.
-
-- Evidence: on 32-bit x86 with `-Os`, the peak stack usage of a node with a subscriber to `/>` was 6.8 KB after a gossip
-  with a name of 2 components, and 22.4 KB with 100 components, which is the most that fits into 200 characters. On
-  Cortex-M4 with `-Os`, this is about 120 bytes per component, so about 12 KB (estimated from the stack frames). The old
-  version of WKV is about the same with `-Os` and uses more with `-O2`.
-- Options: limit the number of components in a name, or document the stack usage.
 
 ### B11. Long streams may use only one of the redundant UDP interfaces
 

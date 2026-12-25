@@ -307,16 +307,11 @@ cy_prio_t cy_priority(const cy_publisher_t* const pub);
 void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority);
 
 /// A message will be retransmitted if there is no acknowledgment within the ACK timeout.
-/// The timeout is doubled with each retransmission until it reaches the maximum, which limits the initial one as well.
-/// This is only a hint that can be altered by the library according to heuristics.
-/// Non-positive values select the defaults, see cy_ack_timeout_default_set(); they rarely need to be changed.
-/// Applies to the messages published afterward.
+/// The timeout is doubled with each retransmission until it reaches the maximum.
+/// Non-positive values select the defaults, see cy_ack_timeout_default_set().
 ///
-/// An attempt is aborted when the next one is due, so messages that take longer than the maximum to transmit can only
-/// be delivered by the last attempt. Slow links may need a larger value; the transport may have a limit of its own.
-/// Smaller values speed up the recovery after a loss of connectivity, but cause more traffic while it lasts.
-/// The maximum is capped because the remotes do not remember a message forever; with large values, it may be delivered
-/// twice if just a few attempts are lost in a row.
+/// An attempt is aborted when the next one is due, which limits the message size on slow links.
+/// The maximum is capped because subscribers cannot remember a seen message forever.
 cy_us_t cy_ack_timeout(const cy_publisher_t* const pub);
 cy_us_t cy_ack_timeout_max(const cy_publisher_t* const pub);
 void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const cy_us_t timeout_max);
@@ -567,10 +562,10 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
 /// (such as publishers, subscribers, futures, etc).
 void cy_destroy(cy_t* const cy);
 
-/// The default ACK timeouts of the publishers that do not override them, and of all responses; see
-/// cy_ack_timeout_set(). The baseline is the timeout at the highest priority; it is doubled with each lower priority
-/// level. The maximum also defines how long the outgoing acknowledgments can wait until the network is available.
-/// Non-positive values restore the library defaults. Applies to the messages and responses sent afterward.
+/// The default ACK timeouts of publishers that do not override them, and of all responses; see cy_ack_timeout_set().
+/// The baseline is the timeout at the highest priority; it is doubled with each lower priority level.
+/// The maximum also defines how long the OUTGOING acknowledgments can wait until the network is available.
+/// Non-positive values restore the library defaults.
 void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy_us_t timeout_max);
 
 /// See cy_name_... for name resolution details.

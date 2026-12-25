@@ -103,9 +103,6 @@ struct cy_tree_t
 //      10          23270             0              5
 #define ACK_TIMEOUT_MAX_DEFAULT_us (30 * MEGA)
 
-// The user cannot raise the limit above this, otherwise the remote states may expire between the attempts.
-#define ACK_TIMEOUT_MAX_CAP_us (SESSION_LIFETIME_us / 2)
-
 // How long the log of the messages recently received from a remote is retained after its last reliable message.
 //
 // A log is kept per publishing remote and topic.
@@ -3004,7 +3001,7 @@ void cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const 
 {
     if (pub != NULL) {
         pub->ack_timeout     = later(timeout, 0);
-        pub->ack_timeout_max = sooner(later(timeout_max, 0), ACK_TIMEOUT_MAX_CAP_us);
+        pub->ack_timeout_max = sooner(later(timeout_max, 0), SESSION_LIFETIME_us / 2);
     }
 }
 
@@ -3012,9 +3009,9 @@ void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy
 {
     if (cy != NULL) {
         cy->ack_baseline_timeout =
-          sooner((baseline > 0) ? baseline : ACK_BASELINE_DEFAULT_TIMEOUT_us, ACK_TIMEOUT_MAX_CAP_us);
+          sooner((baseline > 0) ? baseline : ACK_BASELINE_DEFAULT_TIMEOUT_us, SESSION_LIFETIME_us / 2);
         cy->ack_timeout_max =
-          sooner((timeout_max > 0) ? timeout_max : ACK_TIMEOUT_MAX_DEFAULT_us, ACK_TIMEOUT_MAX_CAP_us);
+          sooner((timeout_max > 0) ? timeout_max : ACK_TIMEOUT_MAX_DEFAULT_us, SESSION_LIFETIME_us / 2);
     }
 }
 
