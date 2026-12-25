@@ -43,8 +43,8 @@ static void test_dedup_factory_stale_sweep_during_insert(void)
         TEST_ASSERT_NOT_NULL(find_dedup(topic, remotes[i]));
     }
 
-    // Let every entry become stale (idle > SESSION_LIFETIME).
-    fix.now += SESSION_LIFETIME + MEGA;
+    // Let every entry become stale (idle > SESSION_LIFETIME_us).
+    fix.now += SESSION_LIFETIME_us + MEGA;
 
     // A reliable message from a brand-new remote drives the dedup insert. Pre-fix, dedup_factory -> dedup_drop_stale
     // removes+frees the stale nodes mid-insert, corrupting cavl2_find_or_insert's captured parent slot; post-fix the
@@ -96,7 +96,7 @@ static void test_reordering_factory_stale_sweep_during_insert(void)
     }
 
     // Let every reordering state become stale (no spin -> poll() does not pre-sweep).
-    fix.now += SESSION_LIFETIME + MEGA;
+    fix.now += SESSION_LIFETIME_us + MEGA;
 
     // A message from a brand-new remote drives reordering_cavl_factory -> reordering_drop_stale.
     const uint64_t new_remote = 999U;

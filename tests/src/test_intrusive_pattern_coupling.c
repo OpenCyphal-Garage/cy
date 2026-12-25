@@ -277,7 +277,7 @@ static void test_lifecycle_decouple_and_retire(void)
 
     cy_unadvertise(pub);
     TEST_ASSERT_TRUE(is_implicit(topic));
-    fix.now += SESSION_LIFETIME + MEGA;
+    fix.now += SESSION_LIFETIME_us + MEGA;
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(fix.cy));
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(fix.cy));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str("l/a")));

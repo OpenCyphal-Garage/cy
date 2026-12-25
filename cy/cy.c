@@ -82,13 +82,13 @@ struct cy_tree_t
 // - A topic will be deleted after it's been idle for this long. Here, "idle" means no local publishers or verbatim
 //   subscribers, and, if there are pattern subscribers, also no messages received from this topic and no gossips seen
 //   on the network. The logs belong to the topic, so they cannot outlive it.
-#define SESSION_LIFETIME (600 * MEGA)
+#define SESSION_LIFETIME_us (600 * MEGA)
 
 // Used to derive the actual ack timeout; see the publisher.
 #define ACK_BASELINE_DEFAULT_TIMEOUT_us (16 * KILO)
 
 // Pending ack transfers will timeout from the tx buffer after this time if not transmitted (interface stalled).
-#define ACK_TX_TIMEOUT MEGA
+#define ACK_TX_TIMEOUT_us MEGA
 
 // How long the log of the messages recently received from a remote is retained after its last reliable message.
 //
@@ -97,10 +97,10 @@ struct cy_tree_t
 // not several times greater than the interval between the retransmissions introduce this risk even if only a few
 // packets are lost.
 #ifndef CY_CONFIG_DEDUP_RETENTION_us
-#define CY_CONFIG_DEDUP_RETENTION_us SESSION_LIFETIME
+#define CY_CONFIG_DEDUP_RETENTION_us SESSION_LIFETIME_us
 #endif
 // NOLINTNEXTLINE(*redundant*)
-static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "state is destroyed along with its topic");
+static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME_us, "state is destroyed along with its topic");
 
 // How long completed reliable-request ACK state is retained to answer retransmits.
 //
@@ -113,10 +113,10 @@ static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME, "state is dest
 // response was an ACK; some applications, in particular those that don't use streaming, are tolerant to this which
 // enables memory savings.
 #ifndef CY_CONFIG_REQUEST_ACK_RETENTION_us
-#define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME
+#define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME_us
 #endif
 // NOLINTNEXTLINE(*redundant*)
-static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME, "state is destroyed along with its topic");
+static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME_us, "state is destroyed along with its topic");
 
 // Largest backward monotonic-counter jump still treated as delayed traffic from the current session.
 // Anything beyond that is considered a restart of the remote, which chooses a new random 64-bit starting point.
@@ -2960,7 +2960,7 @@ void cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout)
     if ((pub != NULL) && (timeout > 0)) {
         const cy_us_t baseline = timeout / (cy_us_t)(1ULL << (byte_t)pub->priority);
         // Enforce some sensible range to avoid scheduling breakage and signed integer overflow.
-        pub->ack_baseline_timeout = sooner(SESSION_LIFETIME, later(1, baseline)); // Codex, assume no risk of overflow.
+        pub->ack_baseline_timeout = sooner(SESSION_LIFETIME_us, later(1, baseline));
     }
 }
 
@@ -3544,7 +3544,7 @@ static void reordering_drop_stale(subscriber_t* const owner, const cy_us_t now)
 {
     while (true) {
         reordering_t* const rr = LIST_TAIL(owner->list_reordering_by_recency, reordering_t, list_recency);
-        if ((rr == NULL) || ((rr->last_active_at + SESSION_LIFETIME) >= now)) {
+        if ((rr == NULL) || ((rr->last_active_at + SESSION_LIFETIME_us) >= now)) {
             break;
         }
         CY_TRACE(owner->root->cy, "🧹 N%016jx topic=%016jx", (uintmax_t)rr->remote_id, (uintmax_t)rr->topic->hash);
@@ -3876,7 +3876,7 @@ cy_future_t* cy_subscribe_ordered(cy_t* const    cy,
     if ((cy != NULL) && (reordering_window >= 0)) {
         const subscriber_params_t params = {
             .extent_pure       = extent,
-            .reordering_window = sooner(reordering_window, SESSION_LIFETIME / 2), // sane limit for extra paranoia
+            .reordering_window = sooner(reordering_window, SESSION_LIFETIME_us / 2), // sane limit for extra paranoia
         };
         return (cy_future_t*)subscribe(cy, name, params);
     }
@@ -4544,7 +4544,7 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
     unicast_grow_extent(cy, CY_AUX_SUBJECT_EXTENT); // Increased later by publishers and subscribers.
 
     cy->ts_started             = platform->vtable->now(platform);
-    cy->implicit_topic_timeout = SESSION_LIFETIME;
+    cy->implicit_topic_timeout = SESSION_LIFETIME_us;
     cy->ack_baseline_timeout   = ACK_BASELINE_DEFAULT_TIMEOUT_us;
 
     cy->gossip_period           = 5 * MEGA;
@@ -5008,7 +5008,7 @@ void cy_on_message(cy_platform_t* const  platform,
             // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
             const bool has_subscribers = (topic != NULL) && (topic->couplings != NULL);
             if ((reliable && accepted) || (reliable && unicast && !has_subscribers)) {
-                send_message_ack(cy, lane, tag, hash, message.timestamp + ACK_TX_TIMEOUT, accepted);
+                send_message_ack(cy, lane, tag, hash, message.timestamp + ACK_TX_TIMEOUT_us, accepted);
             }
             break;
         }
@@ -5076,7 +5076,7 @@ void cy_on_message(cy_platform_t* const  platform,
             }
             if (reliable && (accepted || !listening)) {
                 send_response_ack(
-                  cy, lane, message_tag, seqno, tag, hash, accepted, message.timestamp + ACK_TX_TIMEOUT);
+                  cy, lane, message_tag, seqno, tag, hash, accepted, message.timestamp + ACK_TX_TIMEOUT_us);
             }
             break;
         }

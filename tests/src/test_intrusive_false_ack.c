@@ -187,7 +187,7 @@ static void test_reliable_reordering_self_disposal_no_false_ack(void)
 
     cy_future_callback_set(sub, cy_future_destroy); // auto-dispose on first delivery
 
-    fix.now += SESSION_LIFETIME + MEGA; // age state A stale without spinning, so its slot stays interned
+    fix.now += SESSION_LIFETIME_us + MEGA; // age state A stale without spinning, so its slot stays interned
 
     // Remote B (reliable): its drop_stale sweep ejects A's slot -> delivery -> callback disposes sub. B must not be
     // acked.
@@ -283,9 +283,9 @@ static void test_reliable_uncommitted_dedup_entry_reaped(void)
     TEST_ASSERT_NOT_NULL(find_dedup(topic, remote));
     TEST_ASSERT_NULL(find_reordering_state(subr, topic, remote));
 
-    // Age past SESSION_LIFETIME, then any later reliable receive drives dedup_drop_stale; the uncommitted entry,
+    // Age past SESSION_LIFETIME_us, then any later reliable receive drives dedup_drop_stale; the uncommitted entry,
     // enlisted only by dedup_touch, must be reaped.
-    fix.now += SESSION_LIFETIME + MEGA;
+    fix.now += SESSION_LIFETIME_us + MEGA;
     inject_message_from(&fix, topic, UINT64_C(0xF00D), true, 2000U, 20U);
     TEST_ASSERT_NULL(find_dedup(topic, remote));
 
@@ -294,7 +294,7 @@ static void test_reliable_uncommitted_dedup_entry_reaped(void)
 }
 
 // M8 flip side: a window-dropped reliable tag must keep being refused for as long as the remote retransmits it.
-// Late retransmits must refresh the reordering-state recency; otherwise the state is reaped after SESSION_LIFETIME
+// Late retransmits must refresh the reordering-state recency; otherwise the state is reaped after SESSION_LIFETIME_us
 // of no ACCEPTED traffic, and the next retransmit is resequenced as a fresh session -> the stale message is
 // delivered out of order AND falsely acked.
 static void test_reliable_late_retransmit_never_resurrected(void)
@@ -316,10 +316,10 @@ static void test_reliable_late_retransmit_never_resurrected(void)
     TEST_ASSERT_EQUAL_UINT64(3U, cy_arrival_count(sub));
 
     // Tag 995 maps below last_ejected_lin_tag: window-dropped, no ack. The publisher then retransmits it regularly
-    // for longer than SESSION_LIFETIME. Every retransmit must be refused: no ack, no delivery.
+    // for longer than SESSION_LIFETIME_us. Every retransmit must be refused: no ack, no delivery.
     const uint64_t tag_stale = 995U;
     for (size_t i = 0U; i < 8U; i++) {
-        fix.now += SESSION_LIFETIME / 6;
+        fix.now += SESSION_LIFETIME_us / 6;
         inject_message(&fix, topic, true, tag_stale, 99U);
         TEST_ASSERT_EQUAL_size_t(0U, count_acks_with_tag(&fix, tag_stale));
         TEST_ASSERT_EQUAL_UINT64(3U, cy_arrival_count(sub));

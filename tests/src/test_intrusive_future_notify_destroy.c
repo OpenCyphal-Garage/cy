@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static_assert(CY_CONFIG_REQUEST_ACK_RETENTION_us == SESSION_LIFETIME, // NOLINT(misc-redundant-expression)
+static_assert(CY_CONFIG_REQUEST_ACK_RETENTION_us == SESSION_LIFETIME_us, // NOLINT(misc-redundant-expression)
               "request ACK retention should default to the session lifetime");
 
 typedef struct
@@ -932,7 +932,7 @@ static void test_request_live_future_outlives_retention_window(void)
     TEST_ASSERT_NOT_NULL(pub);
     cy_priority_set(pub, cy_prio_exceptional);
     const cy_bytes_t   msg = { .size = 1U, .data = "L", .next = NULL };
-    cy_future_t* const fut = cy_request(pub, fixture.now + 150000, SESSION_LIFETIME, msg);
+    cy_future_t* const fut = cy_request(pub, fixture.now + 150000, SESSION_LIFETIME_us, msg);
     TEST_ASSERT_NOT_NULL(fut);
     cy_topic_t* const topic     = cy_publisher_topic(pub);
     const uint64_t    hash      = last_outgoing_hash_multicast(&fixture);
@@ -952,7 +952,7 @@ static void test_request_live_future_outlives_retention_window(void)
     // short of the liveness timeout that would otherwise fire.
     for (unsigned leg = 0; leg < 2U; leg++) {
         for (unsigned i = 0; i < 5U; i++) {
-            fixture_spin_to(&fixture, fixture.now + (SESSION_LIFETIME / 6));
+            fixture_spin_to(&fixture, fixture.now + (SESSION_LIFETIME_us / 6));
             TEST_ASSERT_NULL(topic->request_acks_by_tag);
             TEST_ASSERT_NOT_NULL(topic->request_futures_by_tag);
             TEST_ASSERT_FALSE(cy_future_done(fut)); // liveness still armed -- the re-arm is what keeps it so
