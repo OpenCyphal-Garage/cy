@@ -602,6 +602,54 @@ void test_api_pubsub_e2e_b12_transient_ack_send_media_failures_on_receiver_side_
     e2e::cleanup_case(net, now, futures, { sub }, { pub }, step_us, 40'000, 20'000U);
 }
 
+// The first message is retransmitted after so many newer ones that the subscriber no longer remembers if it was
+// received. It must not be delivered twice, and if it has not been delivered, the publisher must know.
+void test_api_pubsub_e2e_b15_late_retransmission_is_refused()
+{
+    constexpr std::uint64_t message_count = 2'000U; // Must exceed the log of the subscriber.
+    for (const bool lose_ack : { false, true }) {
+        bool              dropped = false;
+        std::uint64_t     tag     = 0U;
+        std::size_t       retries = 0U;
+        e2e::fault_plan_t faults{};
+        e2e::fault_plan_add_drop(faults, [&](const e2e::frame_info_t& frame) {
+            retries += (dropped && is_rel_a_to_b(frame) && (frame.tag == tag)) ? 1U : 0U;
+            const bool drop = !dropped && (lose_ack ? is_ack_b_to_a(frame) : is_rel_a_to_b(frame));
+            tag             = drop ? frame.tag : tag;
+            dropped         = dropped || drop;
+            return drop;
+        });
+
+        e2e::sim_net_t net{};
+        TEST_ASSERT_EQUAL_INT(CY_OK,
+                              e2e::sim_net_init(net, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit), 0xB15U));
+        e2e::sim_net_faults_set(net, &faults);
+        cy_us_t now = 0;
+
+        cy_publisher_t* const pub = make_publisher(net, "e2e/b15/topic");
+        arrival_capture_t     capture{};
+        cy_future_t* const    sub = make_subscriber(net, "e2e/b15/topic", capture);
+
+        std::vector<cy_future_t*> futures{};
+        e2e::set_now(net, now);
+        for (std::uint64_t seq = 0U; seq < message_count; seq++) {
+            futures.push_back(publish_reliable(pub, 215U, seq, now));
+            TEST_ASSERT_NOT_NULL(futures.back());
+        }
+        TEST_ASSERT_TRUE(e2e::wait_all_futures(net, now, futures, future_wait_us, step_us));
+        e2e::drive_for(net, now, 120'000, step_us);
+
+        TEST_ASSERT_TRUE(retries > 0U);
+        assert_unordered_complete_unique(capture, 215U, lose_ack ? 0U : 1U, message_count - 1U);
+        TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(futures.at(0)));
+        for (std::size_t i = 1U; i < futures.size(); i++) {
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(futures.at(i)));
+        }
+
+        e2e::cleanup_case(net, now, futures, { sub }, { pub }, step_us, 40'000, 20'000U);
+    }
+}
+
 // The payload delivered via a unicast retransmission must not be truncated below the extent of the subscriber.
 void unicast_retransmission_case(const std::uint64_t             seed,
                                  const char* const               sub_name,
@@ -723,5 +771,6 @@ int main()
     RUN_TEST(test_api_pubsub_e2e_b12_transient_ack_send_media_failures_on_receiver_side_modeled_as_ack_egress_loss);
     RUN_TEST(test_api_pubsub_e2e_b13_unicast_retransmission_is_not_truncated);
     RUN_TEST(test_api_pubsub_e2e_b14_scout_discovers_longest_topic_name);
+    RUN_TEST(test_api_pubsub_e2e_b15_late_retransmission_is_refused);
     return UNITY_END();
 }

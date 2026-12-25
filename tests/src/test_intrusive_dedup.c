@@ -1,3 +1,4 @@
+#define CY_CONFIG_DEDUP_RETENTION_us 7000000LL
 #include <cy.c> // NOLINT(bugprone-suspicious-include)
 #include <unity.h>
 #include "guarded_heap.h"
@@ -131,7 +132,7 @@ static void test_dedup_drop_stale(void)
 
     dedup_t* const dd = dedup_make_state(&owner, 0xDEADU, 1234U);
     TEST_ASSERT_FALSE(dedup_seen(dd, &owner, 1234U, 100));
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_NULL(owner.sub_list_dedup_by_recency.head);
     TEST_ASSERT_NULL(owner.sub_list_dedup_by_recency.tail);
@@ -169,7 +170,8 @@ static void test_dedup_forward_small_step(void)
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
 }
 
-/// Forward advance by exactly DEDUP_HISTORY: boundary path enters reset (fwd < DEDUP_HISTORY is false).
+/// Forward advance by exactly DEDUP_HISTORY: the smallest one that clears the entire bitmap.
+/// The old tag is forgotten, so it must be refused because we don't know if it is a duplicate.
 static void test_dedup_forward_exact_history(void)
 {
     dedup_fixture_t fixture;
@@ -183,9 +185,9 @@ static void test_dedup_forward_exact_history(void)
     dedup_t* const dd = dedup_make_state(&owner, 2U, base_tag);
     TEST_ASSERT_FALSE(dedup_seen(dd, &owner, base_tag, 0)); // establish current tag
     TEST_ASSERT_FALSE(dedup_seen(dd, &owner, boundary_tag, 1));
-    // Reset keeps only the new current tag; the old base tag is accepted once again.
-    TEST_ASSERT_FALSE(dedup_seen(dd, &owner, base_tag, 2));
-    TEST_ASSERT_TRUE(dedup_seen(dd, &owner, base_tag, 3));
+    TEST_ASSERT_FALSE(dedup_check(dd, base_tag));
+    TEST_ASSERT_TRUE(dedup_too_old(dd, base_tag));
+    TEST_ASSERT_FALSE(dedup_too_old(dd, base_tag + 1U));
 
     dedup_cleanup(&owner);
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
@@ -219,6 +221,47 @@ static void test_dedup_forward_large_jump(void)
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
 }
 
+/// Tags behind the frontier are either within the history, or too old, or belong to a new session of the remote.
+static void test_dedup_too_old_boundaries(void)
+{
+    static const uint64_t frontiers[] = {
+        UINT64_C(0xAAAAAAAAAAAAAAAA), 0U, UINT64_MAX, SESSION_COUNTER_MAX_BACKWARD_LAG
+    };
+    for (size_t i = 0; i < (sizeof(frontiers) / sizeof(frontiers[0])); i++) {
+        dedup_fixture_t fixture;
+        cy_topic_t      owner;
+        dedup_fixture_init(&fixture);
+        dedup_owner_init(&owner, &fixture);
+
+        const uint64_t top = frontiers[i];
+        dedup_t* const dd  = dedup_make_state(&owner, 4U, top);
+        TEST_ASSERT_FALSE(dedup_too_old(dd, top));
+        TEST_ASSERT_FALSE(dedup_seen(dd, &owner, top, 0));
+        TEST_ASSERT_FALSE(dedup_too_old(dd, top + 1U));
+        TEST_ASSERT_FALSE(dedup_too_old(dd, top + SESSION_COUNTER_MAX_BACKWARD_LAG));
+        TEST_ASSERT_FALSE(dedup_too_old(dd, top - (DEDUP_HISTORY - 1U)));
+        TEST_ASSERT_TRUE(dedup_too_old(dd, top - DEDUP_HISTORY));
+        TEST_ASSERT_TRUE(dedup_too_old(dd, top - SESSION_COUNTER_MAX_BACKWARD_LAG));
+        TEST_ASSERT_FALSE(dedup_too_old(dd, top - SESSION_COUNTER_MAX_BACKWARD_LAG - 1U));
+
+        // The oldest tag within the history can still be told apart.
+        TEST_ASSERT_FALSE(dedup_seen(dd, &owner, top - (DEDUP_HISTORY - 1U), 1));
+        TEST_ASSERT_TRUE(dedup_seen(dd, &owner, top - (DEDUP_HISTORY - 1U), 2));
+        TEST_ASSERT_TRUE(dedup_seen(dd, &owner, top, 3));
+
+        // Restart of the remote; the old session is forgotten.
+        const uint64_t restart = top - SESSION_COUNTER_MAX_BACKWARD_LAG - 1U;
+        TEST_ASSERT_FALSE(dedup_seen(dd, &owner, restart, 4));
+        TEST_ASSERT_EQUAL_UINT64(restart, dd->tag);
+        TEST_ASSERT_TRUE(dedup_seen(dd, &owner, restart, 5));
+        TEST_ASSERT_FALSE(dedup_check(dd, top));
+
+        dedup_cleanup(&owner);
+        TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
+        TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
+    }
+}
+
 /// Factory returns NULL on out-of-memory.
 static void test_dedup_factory_oom(void)
 {
@@ -243,12 +286,13 @@ static void test_dedup_drop_stale_not_yet(void)
 
     dedup_t* const dd = dedup_make_state(&owner, 50U, 500U);
     TEST_ASSERT_FALSE(dedup_seen(dd, &owner, 500U, 100));
-    // Exactly at the boundary: last_active_at(100) + SESSION_LIFETIME >= 100 + SESSION_LIFETIME → not stale.
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME);
+    // Exactly at the boundary: last_active_at(100) + (CY_CONFIG_DEDUP_RETENTION_us) >= 100 +
+    // CY_CONFIG_DEDUP_RETENTION_us → not stale.
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us));
     TEST_ASSERT_NOT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(1, guarded_heap_allocated_fragments(&fixture.heap));
     // One tick past → stale.
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
@@ -275,15 +319,16 @@ static void test_dedup_drop_stale_multiple(void)
     TEST_ASSERT_FALSE(dedup_seen(dd2, &owner, 2U, 200));
 
     TEST_ASSERT_EQUAL_size_t(2, guarded_heap_allocated_fragments(&fixture.heap));
-    // At time 100 + SESSION_LIFETIME + 1, the first entry (last_active=100) is stale; the second (200) is not.
-    dedup_drop_stale(&owner, 100 + SESSION_LIFETIME + 1);
+    // At time 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1, the first entry (last_active=100) is stale; the second (200) is
+    // not.
+    dedup_drop_stale(&owner, 100 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_EQUAL_size_t(1, guarded_heap_allocated_fragments(&fixture.heap));
     // The remaining entry should be the one with remote_id=20.
     dedup_t* const remaining = CAVL2_TO_OWNER(owner.sub_index_dedup_by_remote_id, dedup_t, index_remote_id);
     TEST_ASSERT_NOT_NULL(remaining);
     TEST_ASSERT_EQUAL_UINT64(20U, remaining->remote_id);
     // Now expire the second entry too.
-    dedup_drop_stale(&owner, 200 + SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, 200 + (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
@@ -329,7 +374,7 @@ static void test_dedup_cavl_compare_all_branches(void)
     TEST_ASSERT_EQUAL_size_t(3, guarded_heap_allocated_fragments(&fixture.heap)); // no extra alloc on lookup
 
     // Clean up all three.
-    dedup_drop_stale(&owner, SESSION_LIFETIME + 1);
+    dedup_drop_stale(&owner, (CY_CONFIG_DEDUP_RETENTION_us) + 1);
     TEST_ASSERT_NULL(owner.sub_index_dedup_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&fixture.heap));
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
@@ -361,6 +406,7 @@ int main(void)
     RUN_TEST(test_dedup_forward_small_step);
     RUN_TEST(test_dedup_forward_exact_history);
     RUN_TEST(test_dedup_forward_large_jump);
+    RUN_TEST(test_dedup_too_old_boundaries);
     RUN_TEST(test_dedup_factory_oom);
     RUN_TEST(test_dedup_drop_stale_not_yet);
     RUN_TEST(test_dedup_drop_stale_multiple);

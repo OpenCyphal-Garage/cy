@@ -1572,10 +1572,11 @@ static void test_retire_expired_implicit_topics_retires_tail_topic(void)
     fixture_init(&fix);
     cy_topic_t* const topic =
       fixture_make_topic(&fix, "alloc/implicit/retire", UINT64_C(0x10000000000011C0), 0U, LAGE_MIN);
-    const uint64_t hash            = topic->hash;
-    fix.cy->implicit_topic_timeout = 10;
-    topic->ts_animated             = 0;
-    retire_expired_implicit_topics(fix.cy, 11);
+    const uint64_t hash = topic->hash;
+    topic->ts_animated  = 0;
+    retire_expired_implicit_topics(fix.cy, SESSION_LIFETIME_us);
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(fix.cy, hash));
+    retire_expired_implicit_topics(fix.cy, SESSION_LIFETIME_us + 1);
     TEST_ASSERT_NULL(cy_topic_find_by_hash(fix.cy, hash));
     fixture_deinit(&fix);
 }

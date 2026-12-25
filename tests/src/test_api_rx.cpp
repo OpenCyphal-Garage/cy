@@ -1328,8 +1328,56 @@ void test_api_disposed_subscriber_skipped_on_message()
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
-/// Dedup entries are garbage-collected after SESSION_LIFETIME (60 s) during cy_spin_once.
-/// This covers line 3060 (dedup_drop_stale CY_TRACE) via the spin-time GC path (line 4430).
+/// A message that is too old to tell if it is a duplicate is neither delivered nor acknowledged, and does not affect
+/// the knowledge of the recent ones. A message that is even older indicates that the publisher has restarted.
+void test_api_reliable_too_old_is_refused()
+{
+    constexpr std::uint64_t history = 1536U; // These must match the library.
+    constexpr std::uint64_t max_lag = 1'000'000U;
+    for (const std::uint64_t top : { UINT64_C(5'000'000), UINT64_C(100) }) { // The latter causes a wraparound.
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+
+        arrival_capture_t  capture{};
+        cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("rx/old"), 256U);
+        TEST_ASSERT_NOT_NULL(sub);
+        cy_user_context_t context = CY_USER_CONTEXT_EMPTY;
+        context.ptr[0]            = &capture;
+        cy_future_context_set(sub, context);
+        cy_future_callback_set(sub, on_arrival_capture_rx);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/old"));
+        TEST_ASSERT_NOT_NULL(topic);
+
+        cy_us_t    ts   = 1000;
+        const auto send = [&](const std::uint64_t tag, const bool expect_arrival, const bool expect_ack) {
+            const std::size_t arrivals = capture.count;
+            const std::size_t acks     = platform.unicast_count;
+            dispatch_message(&platform, topic, header_msg_reliable, tag, UINT64_C(0xABC), ts++, 0x11U);
+            TEST_ASSERT_EQUAL_size_t(arrivals + (expect_arrival ? 1U : 0U), capture.count);
+            TEST_ASSERT_EQUAL_size_t(acks + (expect_ack ? 1U : 0U), platform.unicast_count);
+        };
+        send(top, true, true);
+        send(top - 10U, true, true);
+        send(top - (history - 1U), true, true);
+        send(top - history, false, false);
+        send(top - max_lag, false, false);
+        send(top, false, true);
+        send(top - 10U, false, true);
+        send(top - (history - 1U), false, true);
+        send(top - max_lag - 1U, true, true);
+        send(top - max_lag - 1U, false, true);
+        send(top - max_lag, true, true);
+
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
+        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
+    }
+}
+
+/// Dedup entries are garbage-collected during cy_spin_once if there are no messages for a long time.
 void test_api_dedup_gc_after_session_lifetime()
 {
     test_platform_t platform{};
@@ -1348,13 +1396,19 @@ void test_api_dedup_gc_after_session_lifetime()
     TEST_ASSERT_NOT_NULL(topic);
 
     // Create a dedup entry by sending a reliable message.
+    platform.now = 1000;
     dispatch_message(&platform, topic, header_msg_reliable, UINT64_C(0x5001), UINT64_C(0xABC), 1000, 0x11U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count);
 
-    // Advance time past SESSION_LIFETIME (60 s). The spin-time dedup GC (line 4430) runs during cy_spin_once
-    // and will call dedup_drop_stale, removing the stale entry.
-    platform.now = 1000 + 61'000'000;
+    const std::size_t fragments = guarded_heap_allocated_fragments(&platform.core_heap);
+
+    platform.now = 1000 + 600'000'000;
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
+
+    platform.now++;
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    TEST_ASSERT_EQUAL_size_t(fragments - 1U, guarded_heap_allocated_fragments(&platform.core_heap));
 
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
@@ -1362,6 +1416,46 @@ void test_api_dedup_gc_after_session_lifetime()
     platform_deinit(&platform);
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
+}
+
+// If a message takes several minutes to receive, its state must not expire earlier because of that.
+void test_api_remote_states_are_kept_since_the_last_reception()
+{
+    constexpr cy_us_t lifetime = 600'000'000;
+    constexpr cy_us_t duration = 180'000'000;
+    for (const bool ordered : { false, true }) {
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        cy_future_t* const sub = ordered ? cy_subscribe_ordered(platform.cy, cy_str("rx/slow"), 256U, 0)
+                                         : cy_subscribe(platform.cy, cy_str("rx/slow"), 256U);
+        TEST_ASSERT_NOT_NULL(sub);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/slow"));
+        TEST_ASSERT_NOT_NULL(topic);
+
+        platform.now = duration;
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, 0, 0x11U);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+        TEST_ASSERT_EQUAL_size_t(1U, platform.unicast_count);
+
+        // An older message and a duplicate; the former can only be accepted by the subscriber that is not ordered.
+        platform.now += lifetime - 1;
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1233U, 0xAAU, platform.now - duration, 0x22U);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT64(ordered ? 1U : 2U, cy_arrival_count(sub));
+        TEST_ASSERT_EQUAL_size_t(ordered ? 1U : 2U, platform.unicast_count);
+        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, platform.now - duration, 0x11U);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_EQUAL_UINT64(ordered ? 1U : 2U, cy_arrival_count(sub));
+        TEST_ASSERT_EQUAL_size_t(ordered ? 2U : 3U, platform.unicast_count);
+
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
 }
 
 /// When an ordered subscriber is disposed while it has interned (not yet ejected) messages, the deferred destruction
@@ -1640,7 +1734,9 @@ int main()
     RUN_TEST(test_api_multicast_msg_rejects_nonzero_incompatibility);
     RUN_TEST(test_api_gossip_rejects_invalid_lage);
     RUN_TEST(test_api_disposed_subscriber_skipped_on_message);
+    RUN_TEST(test_api_reliable_too_old_is_refused);
     RUN_TEST(test_api_dedup_gc_after_session_lifetime);
+    RUN_TEST(test_api_remote_states_are_kept_since_the_last_reception);
     RUN_TEST(test_api_ordered_disposed_subscriber_drops_interned_messages);
     RUN_TEST(test_api_ordered_resequencing_on_large_tag_gap);
     RUN_TEST(test_api_ordered_reordering_slot_alloc_oom);

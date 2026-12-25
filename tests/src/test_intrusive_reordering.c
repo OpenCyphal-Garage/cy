@@ -170,6 +170,7 @@ static bool push_message_rr(reorder_env_t* const self,
 {
     cy_message_t* const msg = cy_test_message_make(&self->fixture.heap, &payload, 1);
     TEST_ASSERT_NOT_NULL(msg);
+    self->fixture.now         = later(self->fixture.now, ts);
     const cy_message_ts_t mts = { .timestamp = ts, .content = msg };
     const bool            out = reordering_push(rr, tag, cy_prio_nominal, mts);
     cy_message_refcount_dec(msg); // Simulate the caller dropping ownership after reordering_push().
@@ -1122,7 +1123,7 @@ static void test_reordering_drop_stale_keeps_recent(void)
     TEST_ASSERT_TRUE(push_message_rr(&env, rr, 8U, 100, 0x80U));
     TEST_ASSERT_EQUAL_size_t(1, rr->interned_count);
 
-    reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME);
+    reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME_us);
     TEST_ASSERT_NOT_NULL(env.sub.index_reordering_by_remote_id);
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &rr->timeout));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
@@ -1148,7 +1149,7 @@ static void test_reordering_drop_stale_removes_old(void)
     TEST_ASSERT_EQUAL_size_t(1, rr->interned_count);
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
 
-    reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME + 1);
+    reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME_us + 1);
     TEST_ASSERT_NULL(env.sub.index_reordering_by_remote_id);
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(8U, env.capture.tags[0]);

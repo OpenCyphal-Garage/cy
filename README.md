@@ -392,7 +392,8 @@ as reliable messages inform the server whether the remote side is accepting the 
 - If the remote client application is no longer interested in the responses, it will destroy the future, causing all
   subsequent responses to be NACK-ed by the client, and the server's future will materialize with `CY_ERR_NACK`.
 - If the remote client node does not acknowledge before the delivery deadline due to being down, disconnected, or
-  transiently unable to accept the response, the server's future will materialize with `CY_ERR_DELIVERY`.
+  unable to accept the response, the server's future will materialize with `CY_ERR_DELIVERY`.
+  This concerns only one response: the client is still listening as long as it acknowledges the newer ones.
 
 ### ⚙ Event loop
 
