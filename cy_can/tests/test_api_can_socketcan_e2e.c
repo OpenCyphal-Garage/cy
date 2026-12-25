@@ -414,8 +414,8 @@ static void test_api_can_socketcan_e2e_interface_removed(void)
     char              spare[16]; // Only used by one of the nodes, so the redundant interface has a different index.
     char              decoy[16];
     char              rename[32];
-    (void)snprintf(spare, sizeof(spare), "y%s", iface);
-    (void)snprintf(decoy, sizeof(decoy), "x%s", iface);
+    (void)snprintf(spare, sizeof(spare), "y%.14s", iface);
+    (void)snprintf(decoy, sizeof(decoy), "x%.14s", iface);
     (void)snprintf(rename, sizeof(rename), "name %s", decoy);
     ip_link("add", spare, "type vcan");
     ip_link("set", spare, "up");
