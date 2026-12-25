@@ -237,7 +237,7 @@ Currently, the name has to be non-empty. Empty-name scouts are reserved for futu
 
 A reliable message or response is retransmitted until it is acknowledged, or until there is no time left for another attempt before the deadline. The acknowledgement may be lost as well, so the receiver has to keep a log of what it has accepted recently in order to recognize duplicates. The log is finite, so a retransmission may arrive when the receiver can no longer tell if it has accepted the original. This takes many newer transmissions in between, so it mostly happens after a temporary loss of connectivity.
 
-The guiding principle is that nodes should assume as little as possible about each other. The length of the log and even its kind are private to each node. Cy uses a bitmap because it is compact; another implementation may choose a list of what is missing instead, and accept a retransmission of any age.
+The guiding principle is that nodes should assume as little as possible about each other. The length of the log and even its kind are private to each node.
 
 The log is discarded if nothing is heard from the remote for a long time. If the connectivity is lost for longer than that, then a message whose acknowledgement was lost may be delivered again. On the other hand, the logs of the remotes that are gone for good and of the completed requests are kept for this long too, so this is a tradeoff between correctness and memory. Implicit topics expire after the same time, because the logs belong to a topic and cannot outlive it. A restart of the remote is not detected by a timeout, see below.
 
