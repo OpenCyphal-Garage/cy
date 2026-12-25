@@ -12,7 +12,6 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | C1b | Answered request may change to a failed one | Medium | Implement | Next |
 | C1c | Future callbacks are invoked while the operation is still pending | Medium | Implement, disputed | Deferred |
 | C2 | Only ordered subscribers report `CY_ERR_MEMORY` through the future | Low | Implement with C1c, disputed | Deferred |
-| C3 | Received ACK is discarded if its sender cannot be recorded | Medium | Implement | Next |
 | C5 | Failed scouts are only retried when subscribing again | Low | Implement, disputed | Deferred |
 | C8 | `cy_name_join()` reserves space for a separator that may not be needed | Low | Implement | Next |
 
@@ -77,15 +76,6 @@ be consistent.
 
 Costs: an ordered subscriber will not be notified that a message was dropped, although other gaps are not reported
 either; three test cases have to be changed. One of the two reviewers recommends only clarifying the documentation.
-
-### C3. Received ACK is discarded if its sender cannot be recorded
-
-If `on_message_ack()` cannot allocate the association, it returns before notifying the pending future. Unless another
-ACK arrives later, the publisher reports `CY_ERR_DELIVERY` even though it has received the ACK. This also applies to
-`cy_request()`. The code contains a comment that justifies this behavior.
-
-Proposal: keep reporting the error via the diagnostics, but notify the future regardless. No existing tests have to be
-changed; a new one is needed.
 
 ### C5. Failed scouts are only retried when subscribing again
 

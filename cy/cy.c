@@ -4896,38 +4896,35 @@ static void on_message_ack(cy_t* const       cy,
                                                                    positive ? association_cavl_factory : NULL),
                                               association_t,
                                               index_remote_id);
-    if (ass == NULL) {
-        if (positive) {
-            // NB: OOM here causes the empty-snapshot discovery path to lose this ACK. This is accepted by design:
-            // the message may be reported as non-delivered because there is not enough local memory to store state.
-            ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-        } else {
-            CY_TRACE(cy,
-                     "⛓ %s NACK unassociated N%016ju tag=%016ju: unsubscribed, dup, or remote error",
-                     topic_repr(topic).str,
-                     (uintmax_t)lane.id,
-                     (uintmax_t)tag);
+    if (ass != NULL) {
+        // Update the state of the local subscriber association.
+        // NACK for an association that is not currently used by any publisher future allows immediate removal.
+        CY_ASSERT(topic->assoc_count > 0);
+        ass->last_seen   = ts;
+        ass->unicast_ctx = lane.ctx;       // Always update the latest return path discovery state.
+        if (seqno >= ass->seqno_witness) { // Prevent delayed acks from overwriting newer states.
+            ass->slack         = positive ? 0 : topic->assoc_slack_limit;
+            ass->seqno_witness = seqno;
+            if (!positive && (ass->pending_count == 0)) {
+                ass->slack = 0;
+                association_forget(topic, ass);
+                return; // It is certain that no future is using this association, safe to remove & quit.
+            }
         }
+        CY_ASSERT(positive || (ass->pending_count > 0) || (seqno < ass->seqno_witness));
+    } else if (positive) {
+        // The message is delivered regardless, so the future must be notified.
+        ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
+    } else {
+        CY_TRACE(cy,
+                 "⛓ %s NACK unassociated N%016ju tag=%016ju: unsubscribed, dup, or remote error",
+                 topic_repr(topic).str,
+                 (uintmax_t)lane.id,
+                 (uintmax_t)tag);
         return;
     }
 
-    // Update the state of the local subscriber association.
-    // NACK for an association that is not currently used by any publisher future allows immediate removal.
-    CY_ASSERT(topic->assoc_count > 0);
-    ass->last_seen   = ts;
-    ass->unicast_ctx = lane.ctx;       // Always update the latest return path discovery state.
-    if (seqno >= ass->seqno_witness) { // Prevent delayed acks from overwriting newer states.
-        ass->slack         = positive ? 0 : topic->assoc_slack_limit;
-        ass->seqno_witness = seqno;
-        if (!positive && (ass->pending_count == 0)) {
-            ass->slack = 0;
-            association_forget(topic, ass);
-            return; // It is certain that no future is using this association, safe to remove & quit.
-        }
-    }
-
     // There are futures that might be interested.
-    CY_ASSERT(positive || (ass->pending_count > 0) || (seqno < ass->seqno_witness));
     publish_future_t* const future = (publish_future_t*)future_index_lookup(topic->pub_futures_by_tag, tag);
     if (future != NULL) {
         publish_future_on_ack(future, lane.id, positive);

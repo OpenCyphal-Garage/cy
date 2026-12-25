@@ -1393,6 +1393,48 @@ void test_ack_from_unknown_remote_still_succeeds()
     test_end(platform);
 }
 
+/// If there is no memory to remember the remote, the message is still delivered.
+void test_ack_oom_still_succeeds()
+{
+    test_platform_t platform{};
+    test_begin(platform);
+
+    static const char* const topic_name = "reliable/ack_oom_still_succeeds";
+    cy_publisher_t* const    pub        = setup_publisher(platform, topic_name);
+    const cy_bytes_t         msg        = { .size = 1U, .data = "\xB9", .next = nullptr };
+    const std::uint64_t      hash       = topic_hash_for(platform, topic_name);
+    platform.expected_async_error       = CY_ERR_MEMORY;
+
+    // No known subscribers.
+    cy_future_t* fut = cy_publish_reliable(pub, platform.now + 1'000'000, msg);
+    TEST_ASSERT_NOT_NULL(fut);
+    platform_set_fail_after(&platform, 0U);
+    dispatch_ack(&platform, captured_tag(platform), hash, UINT64_C(0xAAAA), platform.now);
+    platform_set_fail_after(&platform, std::numeric_limits<std::size_t>::max());
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+    assert_publish_state(fut, true, CY_OK);
+    cy_future_destroy(fut);
+
+    // The known subscriber does not respond, but the new one does.
+    platform.expected_async_error = CY_OK;
+    build_association(platform, pub, topic_name, UINT64_C(0xBBBB));
+    platform.expected_async_error = CY_ERR_MEMORY;
+    const cy_us_t deadline        = platform.now + 1'000'000;
+    fut                           = cy_publish_reliable(pub, deadline, msg);
+    TEST_ASSERT_NOT_NULL(fut);
+    platform_set_fail_after(&platform, 0U);
+    dispatch_ack(&platform, captured_tag(platform), hash, UINT64_C(0xCCCC), platform.now);
+    platform_set_fail_after(&platform, std::numeric_limits<std::size_t>::max());
+    TEST_ASSERT_EQUAL_size_t(2U, platform.async_error_count);
+    assert_publish_state(fut, false, CY_OK); // Still waiting for the known one.
+    spin_to(platform, deadline + 1);
+    assert_publish_state(fut, true, CY_OK);
+    cy_future_destroy(fut);
+
+    cy_unadvertise(pub);
+    test_end(platform);
+}
+
 void test_duplicate_ack_from_same_remote()
 {
     test_platform_t platform{};
@@ -1921,6 +1963,7 @@ int main()
     RUN_TEST(test_multiple_concurrent_futures);
     RUN_TEST(test_ack_builds_association);
     RUN_TEST(test_ack_from_unknown_remote_still_succeeds);
+    RUN_TEST(test_ack_oom_still_succeeds);
     RUN_TEST(test_duplicate_ack_from_same_remote);
     RUN_TEST(test_duplicate_ack_while_pending);
     RUN_TEST(test_ack_future_seqno_ignored);
