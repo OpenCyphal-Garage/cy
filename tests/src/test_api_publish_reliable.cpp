@@ -1,17 +1,22 @@
 #include <cy_platform.h>
 #include <unity.h>
 #include "api_mock_platform_utils.hpp"
+#include "helpers.h"
 #include "message.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace {
 constexpr cy_us_t     ACK_TIMEOUT  = 100'000;
 constexpr std::size_t header_bytes = 24U;
+
+using header_t = std::array<unsigned char, header_bytes>;
 
 struct test_platform_t final : api_test::test_platform_base_t
 {
@@ -37,6 +42,8 @@ struct test_platform_t final : api_test::test_platform_base_t
     bool                                    fail_next_unicast_send{ false };
     cy_us_t                                 last_unicast_deadline{ 0 };
     cy_us_t                                 last_reliable_unicast_deadline{ 0 };
+
+    std::vector<header_t> message_headers; // All published messages, multicast and unicast, incl. retransmissions.
 };
 
 test_platform_t* platform_from(cy_platform_t* const platform)
@@ -82,6 +89,9 @@ extern "C" cy_err_t platform_subject_writer_send(cy_platform_t* const       plat
         const std::size_t to_copy = std::min(self->last_multicast.size() - copied, frag->size);
         std::memcpy(self->last_multicast.data() + copied, frag->data, to_copy);
         copied += to_copy;
+    }
+    if (self->last_multicast[0] <= 1U) {
+        (void)std::copy_n(self->last_multicast.begin(), header_bytes, self->message_headers.emplace_back().begin());
     }
     if ((self->last_multicast[0] & 63U) == 1U) {
         self->reliable_multicast_count++;
@@ -134,6 +144,9 @@ extern "C" cy_err_t platform_unicast_send(cy_platform_t* const   platform,
         const std::size_t to_copy = std::min(self->last_unicast.size() - copied, frag->size);
         std::memcpy(self->last_unicast.data() + copied, frag->data, to_copy);
         copied += to_copy;
+    }
+    if (self->last_unicast[0] <= 1U) {
+        self->message_headers.push_back(self->last_unicast);
     }
     if ((self->last_unicast[0] & 63U) == 1U) {
         self->last_reliable_unicast_deadline = deadline;
@@ -1598,16 +1611,7 @@ void test_send_message_ack_error_path()
 
     const std::uint64_t                          hash = topic_hash_for(platform, topic_name);
     std::array<unsigned char, header_bytes + 1U> wire{};
-    wire[0] = 1U;
-    wire[1] = 0U;
-    wire[2] = 0U;
-    wire[3] = 0U;
-    for (std::size_t i = 0U; i < 8U; i++) {
-        wire.at(8U + i) = static_cast<unsigned char>((hash >> (i * 8U)) & 0xFFU);
-    }
-    for (std::size_t i = 0U; i < 8U; i++) {
-        wire.at(16U + i) = static_cast<unsigned char>((UINT64_C(1) >> (i * 8U)) & 0xFFU);
-    }
+    make_message_header(wire.data(), 1U, 1U, hash);
     wire[header_bytes] = 0x5AU;
 
     cy_message_t* const msg = cy_test_message_make(&platform.message_heap, wire.data(), wire.size());
@@ -1627,10 +1631,8 @@ void test_send_message_ack_error_path()
     TEST_ASSERT_EQUAL_PTR(cy_topic_find_by_hash(platform.cy, hash), platform.last_async_error_topic);
     message.timestamp += 1;
 
-    std::array<unsigned char, header_bytes + 1U> wire_ok = wire;
-    for (std::size_t i = 0U; i < 8U; i++) {
-        wire_ok.at(16U + i) = static_cast<unsigned char>((UINT64_C(2) >> (i * 8U)) & 0xFFU);
-    }
+    std::array<unsigned char, header_bytes + 1U> wire_ok{};
+    make_message_header(wire_ok.data(), 1U, 2U, hash);
     wire_ok[header_bytes]      = 0x5BU;
     cy_message_t* const msg_ok = cy_test_message_make(&platform.message_heap, wire_ok.data(), wire_ok.size());
     TEST_ASSERT_NOT_NULL(msg_ok);
@@ -1911,6 +1913,83 @@ void test_response_ack_unicast_failure()
     test_end(platform);
 }
 
+// Every byte is checked. The retransmissions are made when the counter has already moved on.
+void test_message_header_layout()
+{
+    for (const std::uint64_t baseline : { UINT64_C(0x0123456789ABCDEF), UINT64_MAX - 5U }) { // The latter wraps around.
+        test_platform_t platform{};
+        test_begin(platform);
+        static std::uint64_t random{};
+        random                 = baseline;
+        platform.vtable.random = [](cy_platform_t*) -> std::uint64_t { return random; };
+
+        // All publishers on the topic share the counter.
+        static const char* const     topic_name = "reliable/header_layout";
+        cy_publisher_t* const        pub_a      = setup_publisher(platform, topic_name);
+        cy_publisher_t* const        pub_b      = setup_publisher(platform, topic_name);
+        cy_publisher_t* const        pub_c      = cy_advertise_client(platform.cy, cy_str(topic_name), 64U);
+        const std::uint64_t          hash       = topic_hash_for(platform, topic_name);
+        const cy_bytes_t             msg        = { .size = 1U, .data = "\xCE", .next = nullptr };
+        constexpr cy_us_t            deadline   = 10 * ACK_TIMEOUT;
+        const std::vector<header_t>& headers    = platform.message_headers;
+        std::vector<cy_future_t*>    futures{};
+        TEST_ASSERT_NOT_NULL(pub_c);
+        cy_ack_timeout_set(pub_c, ACK_TIMEOUT, 0);
+        const auto make_expected = [&](const std::uint64_t seqno, const std::uint8_t type) {
+            header_t out{ type, static_cast<unsigned char>(std::bit_width(seqno + 1U) - 1), 0U, 0xFFU };
+            for (std::size_t i = 0U; i < 8U; i++) {
+                out.at(8U + i)  = static_cast<unsigned char>((hash >> (i * 8U)) & 0xFFU);
+                out.at(16U + i) = static_cast<unsigned char>(((baseline + seqno) >> (i * 8U)) & 0xFFU);
+            }
+            return out;
+        };
+        const auto check_last = [&](const std::uint64_t seqno, const std::uint8_t type) {
+            TEST_ASSERT_EQUAL_UINT8_ARRAY(make_expected(seqno, type).data(), headers.back().data(), header_bytes);
+        };
+        for (std::uint64_t seqno = 0U; seqno < 300U; seqno++) {
+            if ((seqno % 3U) == 0U) {
+                TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub_a, deadline, msg));
+            } else {
+                futures.push_back(((seqno % 3U) == 1U) ? cy_publish_reliable(pub_b, deadline, msg)
+                                                       : cy_request(pub_c, deadline, ACK_TIMEOUT, msg));
+                TEST_ASSERT_NOT_NULL(futures.back());
+            }
+            TEST_ASSERT_EQUAL_size_t(seqno + 1U, headers.size());
+            check_last(seqno, ((seqno % 3U) == 0U) ? 0U : 1U);
+        }
+
+        // Multicast retransmissions.
+        spin_to(platform, ACK_TIMEOUT);
+        TEST_ASSERT_EQUAL_size_t(500U, headers.size());
+        for (std::uint64_t seqno = 0U; seqno < 300U; seqno++) {
+            const auto count = std::count(headers.begin() + 300, headers.end(), make_expected(seqno, 1U));
+            TEST_ASSERT_EQUAL_INT64(((seqno % 3U) == 0U) ? 0 : 1, count);
+        }
+
+        // Unicast retransmission; the logarithm of the counter has grown in the meantime.
+        dispatch_ack(&platform, baseline + 1U, hash, UINT64_C(0xACE), platform.now);
+        futures.push_back(cy_publish_reliable(pub_a, platform.now + deadline, msg));
+        TEST_ASSERT_NOT_NULL(futures.back());
+        check_last(300U, 1U);
+        for (std::uint64_t seqno = 301U; seqno < 600U; seqno++) {
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub_b, platform.now + deadline, msg));
+            check_last(seqno, 0U);
+        }
+        const std::size_t unicast_count = platform.unicast_count;
+        spin_to(platform, platform.now + ACK_TIMEOUT);
+        TEST_ASSERT_EQUAL_size_t(unicast_count + 1U, platform.unicast_count);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(make_expected(300U, 1U).data(), platform.last_unicast.data(), header_bytes);
+
+        for (cy_future_t* const fut : futures) {
+            cy_future_destroy(fut);
+        }
+        for (cy_publisher_t* const pub : { pub_a, pub_b, pub_c }) {
+            cy_unadvertise(pub);
+        }
+        test_end(platform);
+    }
+}
+
 } // namespace
 
 extern "C" void setUp()
@@ -1979,5 +2058,6 @@ int main()
     RUN_TEST(test_association_at_slack_limit_is_skipped);
     RUN_TEST(test_nack_from_unassociated_remote);
     RUN_TEST(test_response_ack_unicast_failure);
+    RUN_TEST(test_message_header_layout);
     return UNITY_END();
 }

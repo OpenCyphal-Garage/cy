@@ -2180,7 +2180,12 @@ static cy_err_t do_publish_impl(cy_publisher_t* const  pub,
     const cy_platform_vtable_t* const vt    = cy->platform->vtable;
     CY_ASSERT(topic->pub_count > 0);
 
-    byte_t header[HEADER_BYTES] = { (byte_t)header_type, 0, 0, (byte_t)topic_lage(topic, cy_now(cy)) };
+    // If this is a retransmission, pub_seqno has already moved on.
+    const uint64_t seqno = tag - topic->pub_tag_baseline;
+    CY_ASSERT(seqno < topic->pub_seqno);
+    byte_t header[HEADER_BYTES] = {
+        (byte_t)header_type, (byte_t)log2_floor(seqno + 1U), 0, (byte_t)topic_lage(topic, cy_now(cy))
+    };
     (void)serialize_u32(&header[4], topic->evictions);
     (void)serialize_u64(&header[8], topic->hash);
     (void)serialize_u64(&header[16], tag);
@@ -4996,9 +5001,8 @@ void cy_on_message(cy_platform_t* const  platform,
     switch (type) {
         case header_msg_be:
         case header_msg_rel: {
-            const byte_t incompatibility = header[2];
-            const int8_t lage            = (int8_t)header[3];
-            if ((incompatibility != 0) || (lage < LAGE_MIN) || (lage > LAGE_MAX)) {
+            const int8_t lage = (int8_t)header[3];
+            if ((lage < LAGE_MIN) || (lage > LAGE_MAX)) {
                 goto bad_message;
             }
             const uint32_t    evictions = deserialize_u32(&header[4]);

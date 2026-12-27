@@ -149,12 +149,14 @@ Each message carries its own _inline_ CRDT gossip state, which allows instant co
 
 The message tags must be unique across reboots to avoid misattribution; for that, they are randomly initialized and incremented with every published message to enable ordering reconstruction and loss detection. Message tags can be initialized using PRNG with a good seed; the API docs provide examples how this could be achieved (easily) on an embedded system without a hardware TRNG. It follows that tags can (and do) wrap around.
 
+The counter is created together with the topic on the publishing node and is shared by all publishers of this node on the topic. The _seqno_ of a message is the number of messages that the node has published on the topic before it, i.e., the difference between the tag of the message and the initial tag. The remotes do not know the initial tag, so each message carries the logarithm of its seqno, which tells them approximately how many messages precede it; it is zero only in the very first message. The value is the same in all retransmissions of the message.
+
 ```bash
 uint8  type
-void8
-uint8  incompatibility
+uint6  log_seqno        # floor(log2(seqno+1))
+void10
 int8   topic_log_age    # floor(log2(topic_age)) if topic_age>0 else -1.
-uint32 evictions        # For pinned topics, this is 0xFFFFFFFF-subject_id.
+uint32 topic_evictions  # For pinned topics, this is 0xFFFFFFFF-subject_id.
 uint64 topic_hash       # For subject allocation collision detection and immediate consensus updates.
 uint64 tag              # For ordering recovery and acknowledgement & response correlation. Random-init, wraparound.
 # Payload follows.

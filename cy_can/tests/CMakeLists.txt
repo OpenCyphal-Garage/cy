@@ -54,9 +54,11 @@ function(cy_can_add_test name)
             ${name}
             ${ARGN}
             ${CMAKE_SOURCE_DIR}/cy/cy.c
-            ${CMAKE_SOURCE_DIR}/cy_can/cy_can.c
             ${cy_can_tests_root}/test_support.c
     )
+    if (NOT name MATCHES "intrusive") # Intrusive tests include cy_can.c directly.
+        target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/cy_can/cy_can.c)
+    endif ()
     target_include_directories(
             ${name}
             PRIVATE
@@ -89,6 +91,7 @@ target_compile_definitions(test_api_can_spin PRIVATE CY_CAN_NONBLOCKING_SPIN_LIM
 cy_can_add_test(test_api_can_redundancy_lifecycle test_api_can_redundancy_lifecycle.c)
 cy_can_add_test(test_api_can_tombstone_revival test_api_can_tombstone_revival.c)
 cy_can_add_test(test_api_can_failures test_api_can_failures.c)
+cy_can_add_test(test_intrusive_can_phony_header test_intrusive_can_phony_header.c)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(

@@ -338,38 +338,46 @@ void test_api_malformed_header_drops_message()
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
-void test_api_inline_msg_rejects_nonzero_incompatibility()
+// The reserved bits are the two most significant bits of byte 1 and the entire byte 2.
+void check_reserved_bits_are_ignored(const bool multicast)
 {
     test_platform_t platform{};
     platform_init(&platform);
     cy_test_message_reset_counters();
 
-    self_unsub_capture_t capture{};
-    cy_future_t* const   sub = cy_subscribe(platform.cy, cy_str("rx/inline/incompat"), 256U);
+    cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("rx/reserved"), 256U);
     TEST_ASSERT_NOT_NULL(sub);
-    cy_user_context_t context = CY_USER_CONTEXT_EMPTY;
-    context.ptr[0]            = &capture;
-    cy_future_context_set(sub, context);
-    cy_future_callback_set(sub, on_arrival_count_only);
-
-    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/inline/incompat"));
+    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/reserved"));
     TEST_ASSERT_NOT_NULL(topic);
-    std::array<unsigned char, header_bytes + 1U> wire{};
-    make_message_header(wire.data(), header_msg_best_effort, UINT64_C(101), cy_topic_hash(topic));
-    wire[2]              = 1U; // incompatibility
-    wire[header_bytes]   = 0x11U;
-    const cy_lane_t lane = { .id = UINT64_C(0x901), .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    const std::uint64_t       hash   = cy_topic_hash(topic);
+    const cy_subject_reader_t reader = { .subject_id =
+                                           compute_subject_id(hash, 0U, platform.platform.subject_id_modulus),
+                                         .extent = 0 };
+    const cy_lane_t           lane   = { .id = UINT64_C(0x901), .ctx = { { 0 } }, .prio = cy_prio_nominal };
 
-    dispatch_raw(&platform, wire.data(), wire.size(), lane, nullptr, 200);
-    TEST_ASSERT_EQUAL_size_t(0U, capture.count);
-    TEST_ASSERT_EQUAL_size_t(0U, platform.unicast_count);
+    std::uint64_t tag  = 0U;
+    std::size_t   acks = 0U;
+    for (const std::uint8_t type : { header_msg_best_effort, header_msg_reliable }) {
+        for (std::uint32_t i = 0U; i <= 10U; i++) { // Each bit alone and then all of them.
+            const std::uint32_t                          reserved = (i < 10U) ? (1U << i) : 0x3FFU;
+            std::array<unsigned char, header_bytes + 1U> wire{};
+            make_message_header(wire.data(), type, ++tag, hash);
+            wire[1] = static_cast<unsigned char>(wire[1] | ((reserved & 3U) << 6U));
+            wire[2] = static_cast<unsigned char>(reserved >> 2U);
+            dispatch_raw(&platform, wire.data(), wire.size(), lane, multicast ? &reader : nullptr, 200);
+            acks += (type == header_msg_reliable) ? 1U : 0U;
+            TEST_ASSERT_EQUAL_UINT64(tag, cy_arrival_count(sub));
+            TEST_ASSERT_EQUAL_UINT64(tag, cy_arrival_borrow(sub).breadcrumb.message_tag);
+            TEST_ASSERT_EQUAL_size_t(acks, platform.unicast_count);
+        }
+    }
 
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
+
+void test_api_inline_msg_ignores_reserved_bits() { check_reserved_bits_are_ignored(false); }
 
 void test_api_inline_msg_rejects_invalid_lage()
 {
@@ -1268,45 +1276,7 @@ void test_api_subscriber_callback_set_after_completion_invokes_immediately()
     platform_deinit(&platform);
 }
 
-void test_api_multicast_msg_rejects_nonzero_incompatibility()
-{
-    // Deliver a multicast message (subject_id provided) with a non-zero incompatibility byte.
-    // This covers the branch at line 4661 for the multicast path specifically.
-    test_platform_t platform{};
-    platform_init(&platform);
-    cy_test_message_reset_counters();
-
-    self_unsub_capture_t capture{};
-    cy_future_t* const   sub = cy_subscribe(platform.cy, cy_str("rx/multicast/incompat"), 256U);
-    TEST_ASSERT_NOT_NULL(sub);
-    cy_user_context_t context = CY_USER_CONTEXT_EMPTY;
-    context.ptr[0]            = &capture;
-    cy_future_context_set(sub, context);
-    cy_future_callback_set(sub, on_arrival_count_only);
-
-    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/multicast/incompat"));
-    TEST_ASSERT_NOT_NULL(topic);
-    const std::uint64_t       hash    = cy_topic_hash(topic);
-    const std::uint32_t       modulus = platform.platform.subject_id_modulus;
-    const std::uint32_t       subject = compute_subject_id(hash, 0U, modulus);
-    const cy_subject_reader_t reader  = { .subject_id = subject, .extent = 0 };
-
-    std::array<unsigned char, header_bytes + 1U> wire{};
-    make_message_header(wire.data(), header_msg_best_effort, UINT64_C(201), hash);
-    wire[2]              = 1U; // non-zero incompatibility
-    wire[header_bytes]   = 0xAAU;
-    const cy_lane_t lane = { .id = UINT64_C(0xB01), .ctx = { { 0 } }, .prio = cy_prio_nominal };
-
-    dispatch_raw(&platform, wire.data(), wire.size(), lane, &reader, 300);
-    TEST_ASSERT_EQUAL_size_t(0U, capture.count); // silently dropped
-    TEST_ASSERT_EQUAL_size_t(0U, platform.unicast_count);
-
-    cy_future_destroy(sub);
-    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
-    platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
-}
+void test_api_multicast_msg_ignores_reserved_bits() { check_reserved_bits_are_ignored(true); }
 
 void test_api_gossip_rejects_invalid_lage()
 {
@@ -1775,7 +1745,7 @@ int main()
 {
     UNITY_BEGIN();
     RUN_TEST(test_api_malformed_header_drops_message);
-    RUN_TEST(test_api_inline_msg_rejects_nonzero_incompatibility);
+    RUN_TEST(test_api_inline_msg_ignores_reserved_bits);
     RUN_TEST(test_api_inline_msg_rejects_invalid_lage);
     RUN_TEST(test_api_inline_msg_accepts_pinned_evictions_with_in_range_lage);
     RUN_TEST(test_api_inline_msg_rejects_multicast_subject_mismatch);
@@ -1799,7 +1769,7 @@ int main()
     RUN_TEST(test_api_subscriber_substitutions_contract);
     RUN_TEST(test_api_subscriber_liveness_error_clears_on_arrival);
     RUN_TEST(test_api_subscriber_callback_set_after_completion_invokes_immediately);
-    RUN_TEST(test_api_multicast_msg_rejects_nonzero_incompatibility);
+    RUN_TEST(test_api_multicast_msg_ignores_reserved_bits);
     RUN_TEST(test_api_gossip_rejects_invalid_lage);
     RUN_TEST(test_api_disposed_subscriber_skipped_on_message);
     RUN_TEST(test_api_reliable_too_old_is_refused);

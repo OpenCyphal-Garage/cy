@@ -1,6 +1,7 @@
 #include <cy.c> // NOLINT(bugprone-suspicious-include)
 #include <unity.h>
 #include "guarded_heap.h"
+#include "helpers.h"
 #include "intrusive_fixture_utils.h"
 #include "message.h"
 #include <stddef.h>
@@ -344,11 +345,8 @@ static void dispatch_subscriber_message(fixture_t* const    self,
                                         const unsigned char payload_byte,
                                         const cy_us_t       ts)
 {
-    byte_t wire[HEADER_BYTES + 1U] = { 0 };
-    wire[0]                        = (byte_t)(header_type);
-    (void)serialize_u32(&wire[4], 0U);
-    (void)serialize_u64(&wire[8], cy_topic_hash(topic));
-    (void)serialize_u64(&wire[16], tag);
+    byte_t wire[HEADER_BYTES + 1U];
+    make_message_header(wire, header_type, tag, cy_topic_hash(topic));
     wire[HEADER_BYTES]           = payload_byte;
     const cy_message_ts_t mts    = make_wire_message(self, wire, sizeof(wire), ts);
     cy_subject_reader_t   reader = { .subject_id = topic_subject_id((cy_topic_t*)topic) };
@@ -595,6 +593,28 @@ static void test_publish_gives_up_beyond_max_lag(void)
     TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(fut));
 
     cy_future_destroy(fut);
+    cy_unadvertise(pub);
+    fixture_deinit(&fixture);
+}
+
+static void test_publish_log_seqno_full_range(void)
+{
+    fixture_t fixture;
+    fixture_init(&fixture);
+
+    cy_publisher_t* const pub = cy_advertise(fixture.cy, cy_str("notify/publish/log_seqno"));
+    TEST_ASSERT_NOT_NULL(pub);
+    const cy_bytes_t msg = { .size = 1U, .data = "S", .next = NULL };
+    for (byte_t i = 1U; i < 64U; i++) {
+        cy_publisher_topic(pub)->pub_seqno = (1ULL << i) - 2U;
+        for (byte_t k = 0U; k < 2U; k++) { // The last one of the lower half and the first one of the upper half.
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, fixture.now + 1000, msg));
+            TEST_ASSERT_EQUAL_UINT8(header_msg_be, fixture.last_multicast[0]);
+            TEST_ASSERT_EQUAL_UINT8(i - 1U + k, fixture.last_multicast[1]);
+            TEST_ASSERT_EQUAL_UINT8(0U, fixture.last_multicast[2]);
+        }
+    }
+
     cy_unadvertise(pub);
     fixture_deinit(&fixture);
 }
@@ -1440,6 +1460,7 @@ int main(void)
     RUN_TEST(test_publish_notify_pending_media_error_destroy);
     RUN_TEST(test_publish_notify_pending_lag_destroy);
     RUN_TEST(test_publish_gives_up_beyond_max_lag);
+    RUN_TEST(test_publish_log_seqno_full_range);
     RUN_TEST(test_publish_callback_set_after_done_immediate_destroy);
     RUN_TEST(test_request_notify_publish_pending_error_destroy);
     RUN_TEST(test_request_notify_publish_done_fatal_destroy);
