@@ -517,14 +517,16 @@ cy_substitution_set_t cy_subscriber_substitutions(const cy_future_t* const futur
 /// Send a best-effort response to a message previously received from a topic subscription.
 /// The response will be sent directly to the publisher using unicast transport, not affecting other nodes.
 /// This can be invoked from a subscription callback or at any later point as long as the breadcrumb is available.
-/// There may be an arbitrary number of responses sent per received message; we call these streamed RPC responses.
+/// Multiple responses can be sent per received message; we call these streamed RPC responses.
 /// Each response will carry a unique sequence number starting from zero, generated automatically by Cy.
+/// Once the sequence numbers are exhausted, no more responses to this message can be sent (CY_ERR_ARGUMENT).
 /// For reliable responses use cy_respond_reliable().
 cy_err_t cy_respond(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, const cy_bytes_t message);
 
 /// Reliable counterpart of cy_respond() that provides the delivery success feedback via a future.
 /// This is especially useful for streamed RPC responses where the server (the sender) needs to know whether the
 /// client (original message publisher) is still listening or has gone away (in which case streaming should be ceased).
+/// Returns NULL if the response cannot be sent, incl. if the sequence numbers are exhausted; see cy_respond().
 ///
 /// The client session layer normally responds with a positive ACK as long as the application is still receiving the
 /// responses (in the specific implementation of Cy it means that the corresponding future is still alive).

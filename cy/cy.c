@@ -249,7 +249,7 @@ typedef enum
     header_scout    = 9,
 } header_type_t;
 
-#define SEQNO48_MASK ((1ULL << 48U) - 1ULL)
+#define SEQNO40_MASK ((1ULL << 40U) - 1ULL)
 
 static uint32_t topic_subject_id(const cy_topic_t* const topic);
 static bool     str_valid(const cy_str_t str);
@@ -446,9 +446,9 @@ static byte_t* serialize_u32(byte_t* ptr, const uint32_t value)
     }
     return ptr;
 }
-static byte_t* serialize_u48(byte_t* ptr, const uint64_t value)
+static byte_t* serialize_u40(byte_t* ptr, const uint64_t value)
 {
-    for (size_t i = 0; i < 6; i++) {
+    for (size_t i = 0; i < 5; i++) {
         *ptr++ = (byte_t)((byte_t)(value >> (i * 8U)) & 0xFFU);
     }
     return ptr;
@@ -468,10 +468,10 @@ static uint32_t deserialize_u32(const byte_t* ptr)
     }
     return value;
 }
-static uint64_t deserialize_u48(const byte_t* ptr)
+static uint64_t deserialize_u40(const byte_t* ptr)
 {
     uint64_t value = 0;
-    for (size_t i = 0; i < 6; i++) {
+    for (size_t i = 0; i < 5; i++) {
         value |= ((uint64_t)*ptr++ << (i * 8U));
     }
     return value;
@@ -2799,7 +2799,7 @@ static bool request_on_response(request_future_t* const self,
                                 const bool              reliable,
                                 const cy_lane_t         lane)
 {
-    CY_ASSERT(seqno <= SEQNO48_MASK);
+    CY_ASSERT(seqno <= SEQNO40_MASK);
     CY_ASSERT(message.timestamp >= 0);
     CY_ASSERT(message.content != NULL);
     cy_t* const cy = self->base.cy;
@@ -4135,9 +4135,9 @@ static cy_err_t do_respond(cy_breadcrumb_t* const breadcrumb,
     CY_ASSERT((breadcrumb != NULL) && (breadcrumb->cy != NULL) && (deadline >= 0));
 
     // Compose the header.
-    CY_ASSERT(breadcrumb->seqno < (SEQNO48_MASK - 1U)); // Sanity check; this value is not practically reachable.
+    CY_ASSERT(breadcrumb->seqno <= SEQNO40_MASK);
     byte_t header[HEADER_BYTES] = { (byte_t)type, tag };
-    (void)serialize_u48(&header[2], breadcrumb->seqno);
+    (void)serialize_u40(&header[2], breadcrumb->seqno);
     (void)serialize_u64(&header[8], breadcrumb->topic_hash);
     (void)serialize_u64(&header[16], breadcrumb->message_tag);
     const cy_bytes_t headed_message = { .size = sizeof(header), .data = header, .next = &message };
@@ -4153,7 +4153,7 @@ cy_err_t cy_respond(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, c
 {
     cy_err_t err = CY_ERR_ARGUMENT;
     if ((breadcrumb != NULL) && (breadcrumb->cy != NULL) && (CY_PRIO_COUNT > (size_t)breadcrumb->priority) &&
-        (deadline >= 0) && !((message.data == NULL) && (message.size > 0))) {
+        (breadcrumb->seqno <= SEQNO40_MASK) && (deadline >= 0) && !((message.data == NULL) && (message.size > 0))) {
         err = do_respond(breadcrumb, deadline, message, header_rsp_be, 0xFF); // arbitrary tag value
         breadcrumb->seqno++; // Increment always in case of partial send success.
     }
@@ -4264,9 +4264,9 @@ static uint64_t respond_key(const uint64_t remote_id,
                             const uint64_t seqno,
                             const byte_t   tag)
 {
-    CY_ASSERT(seqno <= SEQNO48_MASK);
+    CY_ASSERT(seqno <= SEQNO40_MASK);
     // This simple and fast hash should suffice. We could use rapidhash but it's likely an overkill.
-    // Message tag and seqno change their LSb quickly, which is why we shift seqno to the left (it's only 48 bits wide).
+    // Message tag and seqno change their LSb quickly, which is why we shift seqno to the left (it's only 40 bits wide).
     // The tag is shifted left for the same reason -- we want it to reside in the area where bits are mostly static.
     return remote_id ^ message_tag ^ hash ^ (seqno << 16U) ^ ((uint64_t)tag << 56U);
 }
@@ -4274,7 +4274,7 @@ static uint64_t respond_key(const uint64_t remote_id,
 cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, const cy_bytes_t message)
 {
     if ((breadcrumb == NULL) || (breadcrumb->cy == NULL) || (CY_PRIO_COUNT <= (size_t)breadcrumb->priority) ||
-        (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
+        (breadcrumb->seqno > SEQNO40_MASK) || (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
         return NULL;
     }
     cy_t* const cy = breadcrumb->cy;
@@ -4963,9 +4963,9 @@ static void send_response_ack(cy_t* const       cy,
                               const uint64_t    hash,
                               const bool        positive)
 {
-    CY_ASSERT(seqno <= SEQNO48_MASK);
+    CY_ASSERT(seqno <= SEQNO40_MASK);
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_rsp_ack : header_rsp_nack), tag };
-    (void)serialize_u48(&header[2], seqno);
+    (void)serialize_u40(&header[2], seqno);
     (void)serialize_u64(&header[8], hash);
     (void)serialize_u64(&header[16], message_tag);
     ON_ASYNC_ERROR_IF(cy, topic, send_ack(cy, lane, header));
@@ -5081,7 +5081,7 @@ void cy_on_message(cy_platform_t* const  platform,
             }
             const bool     reliable    = type == header_rsp_rel;
             const byte_t   tag         = header[1];
-            const uint64_t seqno       = deserialize_u48(&header[2]);
+            const uint64_t seqno       = deserialize_u40(&header[2]);
             const uint64_t hash        = deserialize_u64(&header[8]);
             const uint64_t message_tag = deserialize_u64(&header[16]);
             // If the future is available (and topic), let it decide whether to ACK or stay silent.
@@ -5121,7 +5121,7 @@ void cy_on_message(cy_platform_t* const  platform,
                 goto bad_message; // Require ACKs to be unicast only.
             }
             const byte_t   tag         = header[1];
-            const uint64_t seqno       = deserialize_u48(&header[2]);
+            const uint64_t seqno       = deserialize_u40(&header[2]);
             const uint64_t hash        = deserialize_u64(&header[8]);
             const uint64_t message_tag = deserialize_u64(&header[16]);
             // Find the pending future, if any. If not, it could be a duplicate ack.

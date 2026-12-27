@@ -332,9 +332,9 @@ static cy_message_t* make_response_control_message(fixture_t* const fixture,
                                                    const uint64_t   topic_hash,
                                                    const uint64_t   message_tag)
 {
-    TEST_ASSERT_TRUE(seqno <= SEQNO48_MASK);
+    TEST_ASSERT_TRUE(seqno <= SEQNO40_MASK);
     byte_t wire[HEADER_BYTES] = { type, tag };
-    (void)serialize_u48(&wire[2], seqno);
+    (void)serialize_u40(&wire[2], seqno);
     (void)serialize_u64(&wire[8], topic_hash);
     (void)serialize_u64(&wire[16], message_tag);
     return cy_test_message_make(&fixture->heap, wire, sizeof(wire));
@@ -409,7 +409,7 @@ static void test_respond_argument_validation(void)
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT64(12U, breadcrumb.seqno);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_be, fixture.last_unicast[0]);
-    TEST_ASSERT_EQUAL_UINT64(11U, deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(11U, deserialize_u40(&fixture.last_unicast[2]));
 
     fixture_assert_clean(&fixture);
 }
@@ -472,7 +472,7 @@ static void test_respond_reliable_ack_success(void)
     TEST_ASSERT_EQUAL_UINT64(4U, breadcrumb.seqno);
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_rel, fixture.last_unicast[0]);
-    TEST_ASSERT_EQUAL_UINT64(3U, deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(3U, deserialize_u40(&fixture.last_unicast[2]));
     const byte_t tag = fixture.last_unicast[1];
 
     dispatch_response_control(
@@ -621,7 +621,7 @@ static void test_respond_reliable_ack_match_field_mismatch_keeps_future_pending(
     const uint64_t   remote_id  = UINT64_C(0xAA07112233445566);
     const uint64_t   hash       = UINT64_C(0x1122334455667788);
     const uint64_t   msg_tag    = UINT64_C(0x8877665544332211);
-    const uint64_t   seqno      = UINT64_C(0x123456789ABC) & SEQNO48_MASK;
+    const uint64_t   seqno      = UINT64_C(0x123456789A);
     cy_breadcrumb_t  breadcrumb = make_test_breadcrumb(&fixture, remote_id, cy_prio_exceptional, hash, msg_tag, seqno);
     const cy_bytes_t msg        = { .size = 1U, .data = "Z", .next = NULL };
 
@@ -654,7 +654,7 @@ static void test_respond_reliable_ack_match_field_mismatch_keeps_future_pending(
     TEST_ASSERT_FALSE(cy_future_done(fut_base));
     fut->breadcrumb.topic_hash = original_topic_hash;
 
-    fut->breadcrumb.seqno = (original_seqno + 1U) & SEQNO48_MASK;
+    fut->breadcrumb.seqno = (original_seqno + 1U) & SEQNO40_MASK;
     dispatch_response_control(
       &fixture, (byte_t)header_rsp_ack, tag, seqno, hash, msg_tag, remote_id, fixture.now + 4, false);
     TEST_ASSERT_FALSE(cy_future_done(fut_base));
@@ -1378,7 +1378,7 @@ static void test_response_wire_reliable_oom_silent_then_retransmit(void)
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(tag, fixture.last_unicast[1]);
-    TEST_ASSERT_EQUAL_UINT64(seqno, deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(seqno, deserialize_u40(&fixture.last_unicast[2]));
     TEST_ASSERT_EQUAL_UINT64(topic_hash, deserialize_u64(&fixture.last_unicast[8]));
     TEST_ASSERT_EQUAL_UINT64(message_tag, deserialize_u64(&fixture.last_unicast[16]));
     TEST_ASSERT_EQUAL_size_t(callback_base + 1U, cap.count);
@@ -1404,7 +1404,7 @@ static void test_response_wire_reliable_oom_silent_then_retransmit(void)
     TEST_ASSERT_EQUAL_size_t(2U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(tag, fixture.last_unicast[1]);
-    TEST_ASSERT_EQUAL_UINT64(seqno, deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(seqno, deserialize_u40(&fixture.last_unicast[2]));
     TEST_ASSERT_EQUAL_UINT64(topic_hash, deserialize_u64(&fixture.last_unicast[8]));
     TEST_ASSERT_EQUAL_UINT64(message_tag, deserialize_u64(&fixture.last_unicast[16]));
 
@@ -1413,7 +1413,7 @@ static void test_response_wire_reliable_oom_silent_then_retransmit(void)
     TEST_ASSERT_EQUAL_size_t(3U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(tag, fixture.last_unicast[1]);
-    TEST_ASSERT_EQUAL_UINT64(seqno + 1U, deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(seqno + 1U, deserialize_u40(&fixture.last_unicast[2]));
     TEST_ASSERT_EQUAL_UINT64(topic_hash, deserialize_u64(&fixture.last_unicast[8]));
     TEST_ASSERT_EQUAL_UINT64(message_tag, deserialize_u64(&fixture.last_unicast[16]));
 
@@ -1455,7 +1455,7 @@ static void test_response_wire_reliable_client_gone_nacks(void)
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(tag, fixture.last_unicast[1]);
-    TEST_ASSERT_EQUAL_UINT64(seqno, deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(seqno, deserialize_u40(&fixture.last_unicast[2]));
     TEST_ASSERT_EQUAL_UINT64(topic_hash, deserialize_u64(&fixture.last_unicast[8]));
     TEST_ASSERT_EQUAL_UINT64(message_tag, deserialize_u64(&fixture.last_unicast[16]));
 
@@ -1518,7 +1518,7 @@ static void test_send_response_ack_serialization(void)
                       NULL,
                       lane,
                       UINT64_C(0x0102030405060708),
-                      UINT64_C(0x0000123456789ABC),
+                      UINT64_C(0x123456789A),
                       0x5AU,
                       UINT64_C(0x1122334455667788),
                       true);
@@ -1526,23 +1526,17 @@ static void test_send_response_ack_serialization(void)
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(0x5AU, fixture.last_unicast[1]);
-    TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x0000123456789ABC), deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x123456789A), deserialize_u40(&fixture.last_unicast[2]));
     TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x1122334455667788), deserialize_u64(&fixture.last_unicast[8]));
     TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x0102030405060708), deserialize_u64(&fixture.last_unicast[16]));
 
-    send_response_ack(&fixture.cy,
-                      NULL,
-                      lane,
-                      UINT64_C(0xFFEEDDCCBBAA0099),
-                      UINT64_C(0x0000000000000007),
-                      0x17U,
-                      UINT64_C(0x8877665544332211),
-                      false);
+    send_response_ack(
+      &fixture.cy, NULL, lane, UINT64_C(0xFFEEDDCCBBAA0099), UINT64_C(7), 0x17U, UINT64_C(0x8877665544332211), false);
     TEST_ASSERT_EQUAL_size_t(2U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(0x17U, fixture.last_unicast[1]);
-    TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x0000000000000007), deserialize_u48(&fixture.last_unicast[2]));
+    TEST_ASSERT_EQUAL_UINT64(UINT64_C(7), deserialize_u40(&fixture.last_unicast[2]));
     TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x8877665544332211), deserialize_u64(&fixture.last_unicast[8]));
     TEST_ASSERT_EQUAL_UINT64(UINT64_C(0xFFEEDDCCBBAA0099), deserialize_u64(&fixture.last_unicast[16]));
 

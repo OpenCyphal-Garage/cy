@@ -184,12 +184,15 @@ Response tags are not used for ordering recovery since there is a seqno availabl
 
 A NACK means that the request no longer exists at the client, so the server can stop streaming. If the request exists but the client does not accept the response for any reason, it does not reply at all; see [Retransmissions](#retransmissions).
 
+The seqno does not wrap around. Once it is exhausted, no more responses to this message can be sent.
+
 The (n)ack priority level must match that of the original response.
 
 ```bash
 uint8  type
 uint8  tag              # Chosen by the responder arbitrarily for ack correlation, if needed.
-uint48 seqno            # Incremented starting from zero for each response to this message; used for streaming.
+uint40 seqno            # Incremented starting from zero for each response to this message; used for streaming.
+void8
 uint64 topic_hash       # Topic hash of the published message this response pertains to.
 uint64 message_tag      # The tag of the published message this response pertains to.
 # Payload follows, unless ACK.

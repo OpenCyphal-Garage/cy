@@ -1871,11 +1871,11 @@ void test_response_ack_unicast_failure()
     dispatch_ack(&platform, tag, hash, UINT64_C(0xBEEF), platform.now);
 
     // Now simulate a reliable response (type 5 = header_rsp_rel) arriving from the remote.
-    // Wire format: [0]=type(5), [1]=tag_byte(0), [2..7]=seqno(0), [8..15]=hash, [16..23]=message_tag.
+    // Wire format: [0]=type(5), [1]=tag_byte(0), [2..6]=seqno(0), [8..15]=hash, [16..23]=message_tag.
     std::array<unsigned char, header_bytes + 4U> rsp_wire{};
     rsp_wire[0] = 5U; // header_rsp_rel
     rsp_wire[1] = 0U; // tag byte
-    // seqno = 0 (6 bytes LE at offset 2..7), already zero
+    // seqno = 0 (5 bytes LE at offset 2..6), already zero
     for (std::size_t i = 0U; i < 8U; i++) {
         rsp_wire.at(8U + i)  = static_cast<unsigned char>((hash >> (i * 8U)) & 0xFFU);
         rsp_wire.at(16U + i) = static_cast<unsigned char>((tag >> (i * 8U)) & 0xFFU);

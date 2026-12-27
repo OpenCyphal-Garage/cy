@@ -368,7 +368,7 @@ static void dispatch_response_message(fixture_t* const    self,
     byte_t wire[HEADER_BYTES + 1U] = { 0 };
     wire[0]                        = (byte_t)(header_type);
     wire[1]                        = response_tag;
-    (void)serialize_u48(&wire[2], seqno);
+    (void)serialize_u40(&wire[2], seqno);
     (void)serialize_u64(&wire[8], topic_hash);
     (void)serialize_u64(&wire[16], message_tag);
     wire[HEADER_BYTES]        = payload_byte;
@@ -388,7 +388,7 @@ static void dispatch_response_ack(fixture_t* const self,
     byte_t wire[HEADER_BYTES] = { 0 };
     wire[0]                   = (byte_t)(header_type);
     wire[1]                   = response_tag;
-    (void)serialize_u48(&wire[2], seqno);
+    (void)serialize_u40(&wire[2], seqno);
     (void)serialize_u64(&wire[8], topic_hash);
     (void)serialize_u64(&wire[16], message_tag);
     const cy_message_ts_t mts = make_wire_message(self, wire, sizeof(wire), ts);
@@ -440,7 +440,7 @@ static uint8_t last_outgoing_rsp_tag(const fixture_t* const self)
 static uint64_t last_outgoing_rsp_seqno(const fixture_t* const self)
 {
     TEST_ASSERT_TRUE(self->last_unicast_size >= HEADER_BYTES);
-    return deserialize_u48(&self->last_unicast[2]);
+    return deserialize_u40(&self->last_unicast[2]);
 }
 
 static uint64_t last_outgoing_rsp_hash(const fixture_t* const self)

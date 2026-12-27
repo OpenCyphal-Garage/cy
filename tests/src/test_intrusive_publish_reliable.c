@@ -883,8 +883,8 @@ static void test_send_response_ack_success_path(void)
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
     TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, fixture.last_unicast[0]);
     TEST_ASSERT_EQUAL_UINT8(44U, fixture.last_unicast[1]);
-    // seqno is serialized as u48 at offset 2.
-    TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x789A), deserialize_u48(&fixture.last_unicast[2]));
+    // seqno is serialized as u40 at offset 2.
+    TEST_ASSERT_EQUAL_UINT64(UINT64_C(0x789A), deserialize_u40(&fixture.last_unicast[2]));
     // hash at offset 8.
     TEST_ASSERT_EQUAL_UINT64(UINT64_C(0xCDEF), deserialize_u64(&fixture.last_unicast[8]));
     // message_tag at offset 16.
