@@ -1935,16 +1935,20 @@ void test_message_header_layout()
         std::vector<cy_future_t*>    futures{};
         TEST_ASSERT_NOT_NULL(pub_c);
         cy_ack_timeout_set(pub_c, ACK_TIMEOUT, 0);
-        const auto make_expected = [&](const std::uint64_t seqno, const std::uint8_t type) {
-            header_t out{ type, static_cast<unsigned char>(std::bit_width(seqno + 1U) - 1), 0U, 0xFFU };
+        const auto make_expected = [&](const std::uint64_t seqno, const std::uint8_t type, const std::uint64_t oldest) {
+            const auto log_seqno = static_cast<unsigned char>(std::bit_width(seqno + 1U) - 1);
+            const auto byte_2    = static_cast<unsigned char>((seqno >= (oldest + 256U)) ? 4U : 0U); // log-backlog
+            header_t   out{ type, log_seqno, byte_2, 0xFFU };
             for (std::size_t i = 0U; i < 8U; i++) {
                 out.at(8U + i)  = static_cast<unsigned char>((hash >> (i * 8U)) & 0xFFU);
                 out.at(16U + i) = static_cast<unsigned char>(((baseline + seqno) >> (i * 8U)) & 0xFFU);
             }
             return out;
         };
-        const auto check_last = [&](const std::uint64_t seqno, const std::uint8_t type) {
-            TEST_ASSERT_EQUAL_UINT8_ARRAY(make_expected(seqno, type).data(), headers.back().data(), header_bytes);
+        std::uint64_t oldest     = 1U; // The seqno of the oldest pending message.
+        const auto    check_last = [&](const std::uint64_t seqno, const std::uint8_t type) {
+            const header_t expected = make_expected(seqno, type, oldest);
+            TEST_ASSERT_EQUAL_UINT8_ARRAY(expected.data(), headers.back().data(), header_bytes);
         };
         for (std::uint64_t seqno = 0U; seqno < 300U; seqno++) {
             if ((seqno % 3U) == 0U) {
@@ -1962,12 +1966,13 @@ void test_message_header_layout()
         spin_to(platform, ACK_TIMEOUT);
         TEST_ASSERT_EQUAL_size_t(500U, headers.size());
         for (std::uint64_t seqno = 0U; seqno < 300U; seqno++) {
-            const auto count = std::count(headers.begin() + 300, headers.end(), make_expected(seqno, 1U));
+            const auto count = std::count(headers.begin() + 300, headers.end(), make_expected(seqno, 1U, oldest));
             TEST_ASSERT_EQUAL_INT64(((seqno % 3U) == 0U) ? 0 : 1, count);
         }
 
         // Unicast retransmission; the logarithm of the counter has grown in the meantime.
         dispatch_ack(&platform, baseline + 1U, hash, UINT64_C(0xACE), platform.now);
+        oldest = 2U;
         futures.push_back(cy_publish_reliable(pub_a, platform.now + deadline, msg));
         TEST_ASSERT_NOT_NULL(futures.back());
         check_last(300U, 1U);
@@ -1978,7 +1983,8 @@ void test_message_header_layout()
         const std::size_t unicast_count = platform.unicast_count;
         spin_to(platform, platform.now + ACK_TIMEOUT);
         TEST_ASSERT_EQUAL_size_t(unicast_count + 1U, platform.unicast_count);
-        TEST_ASSERT_EQUAL_UINT8_ARRAY(make_expected(300U, 1U).data(), platform.last_unicast.data(), header_bytes);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(
+          make_expected(300U, 1U, oldest).data(), platform.last_unicast.data(), header_bytes);
 
         for (cy_future_t* const fut : futures) {
             cy_future_destroy(fut);
@@ -2121,6 +2127,108 @@ void test_message_header_log_timeout_covers_all_reliable_messages()
     test_end(platform);
 }
 
+// The distance to the oldest message that may still be retransmitted, regardless of the publisher.
+void test_message_header_log_backlog()
+{
+    enum class outcome_t : std::uint8_t
+    {
+        acknowledged,
+        expired,
+        destroyed,
+    };
+    for (const outcome_t outcome : { outcome_t::acknowledged, outcome_t::expired, outcome_t::destroyed }) {
+        for (const bool request_first : { false, true }) {
+            test_platform_t platform{};
+            test_begin(platform);
+
+            static const char* const topic_name = "reliable/log_backlog";
+            cy_publisher_t* const    pub_a      = setup_publisher(platform, topic_name);
+            cy_publisher_t* const    pub_b      = setup_publisher(platform, topic_name);
+            cy_publisher_t* const    client     = cy_advertise_client(platform.cy, cy_str(topic_name), 64U);
+            cy_publisher_t* const    other      = setup_publisher(platform, "reliable/log_backlog_other");
+            TEST_ASSERT_NOT_NULL(client);
+            for (cy_publisher_t* const pub : { pub_a, client }) {
+                cy_ack_timeout_set(pub, ACK_TIMEOUT, ACK_TIMEOUT); // Retransmit at a constant rate.
+            }
+            const std::uint64_t hash    = topic_hash_for(platform, topic_name);
+            const cy_bytes_t    msg     = { .size = 1U, .data = "\xD1", .next = nullptr };
+            const auto&         headers = platform.message_headers;
+
+            // The deadlines are too short to affect the log-timeout, which shares the byte with the log-backlog.
+            const auto check_last = [&](const std::uint8_t log_backlog) {
+                TEST_ASSERT_EQUAL_UINT8(log_backlog << 2U, headers.back().at(2));
+            };
+            const auto publish_best_effort = [&](const std::size_t count, const std::uint8_t last_log_backlog) {
+                for (std::size_t i = 0U; i < count; i++) {
+                    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(((i % 2U) == 0U) ? pub_b : client, platform.now, msg));
+                }
+                check_last(last_log_backlog);
+                TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(other, platform.now, msg));
+                check_last(0U); // The topics are independent.
+            };
+            const auto publish_reliable = [&](const bool request, const cy_us_t deadline) {
+                cy_future_t* const out = request ? cy_request(client, deadline, ACK_TIMEOUT, msg) //
+                                                 : cy_publish_reliable(pub_a, deadline, msg);
+                TEST_ASSERT_NOT_NULL(out);
+                return out;
+            };
+            const auto finish = [&](cy_future_t* const future, const std::uint64_t tag, const cy_us_t deadline) {
+                if (outcome == outcome_t::acknowledged) {
+                    dispatch_ack(&platform, tag, hash, UINT64_C(0xACE), platform.now);
+                } else if (outcome == outcome_t::expired) {
+                    spin_to(platform, deadline);
+                } else {
+                    cy_future_destroy(future);
+                }
+            };
+
+            publish_best_effort(300U, 0U);
+            const cy_us_t       old_deadline = 4 * ACK_TIMEOUT;
+            cy_future_t* const  old_future   = publish_reliable(request_first, old_deadline);
+            const std::uint64_t old_tag      = captured_tag(platform);
+            check_last(0U);
+            publish_best_effort(255U, 0U);
+            publish_best_effort(1U, 1U);
+            const cy_us_t       new_deadline = 9 * ACK_TIMEOUT;
+            cy_future_t* const  new_future   = publish_reliable(!request_first, new_deadline);
+            const std::uint64_t new_tag      = captured_tag(platform);
+            check_last(1U);
+            publish_best_effort(1000U, 2U);
+
+            // The oldest message does not count itself when it is retransmitted.
+            const std::size_t before = headers.size();
+            spin_to(platform, ACK_TIMEOUT);
+            TEST_ASSERT_EQUAL_size_t(before + 2U, headers.size());
+            for (std::size_t i = before; i < headers.size(); i++) {
+                const bool is_old = headers.at(i).at(16) == (old_tag & 0xFFU);
+                TEST_ASSERT_EQUAL_UINT8(is_old ? 0x00U : 0x04U, headers.at(i).at(2));
+                TEST_ASSERT_EQUAL_UINT8((is_old ? old_tag : new_tag) & 0xFFU, headers.at(i).at(16));
+            }
+            TEST_ASSERT_NOT_EQUAL_UINT8(headers.at(before).at(16), headers.at(before + 1U).at(16));
+
+            // The other one becomes the oldest, so the value also decreases in its retransmissions.
+            finish(old_future, old_tag, old_deadline);
+            publish_best_effort(1U, 1U);
+            const std::size_t after = headers.size();
+            spin_to(platform, platform.now + ACK_TIMEOUT);
+            TEST_ASSERT_EQUAL_size_t(after + 1U, headers.size());
+            TEST_ASSERT_EQUAL_UINT8(new_tag & 0xFFU, headers.back().at(16));
+            check_last(0U);
+            finish(new_future, new_tag, new_deadline);
+            publish_best_effort(1U, 0U);
+
+            if (outcome != outcome_t::destroyed) {
+                cy_future_destroy(old_future);
+                cy_future_destroy(new_future);
+            }
+            for (cy_publisher_t* const pub : { pub_a, pub_b, client, other }) {
+                cy_unadvertise(pub);
+            }
+            test_end(platform);
+        }
+    }
+}
+
 } // namespace
 
 extern "C" void setUp()
@@ -2192,5 +2300,6 @@ int main()
     RUN_TEST(test_message_header_layout);
     RUN_TEST(test_message_header_log_timeout_values);
     RUN_TEST(test_message_header_log_timeout_covers_all_reliable_messages);
+    RUN_TEST(test_message_header_log_backlog);
     return UNITY_END();
 }

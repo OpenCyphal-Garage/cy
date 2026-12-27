@@ -620,6 +620,55 @@ static void test_publish_log_seqno_full_range(void)
     fixture_deinit(&fixture);
 }
 
+static void test_publish_log_backlog_full_range(void)
+{
+    // The lower two bits of the byte belong to the log-timeout; the deadline is so far that they are set.
+    static const struct
+    {
+        uint64_t distance;
+        uint8_t  log_backlog;
+    } cases[] = { { 201U, 0U },     { 255U, 0U },     { 256U, 1U },       { 1023U, 1U },    { 1024U, 2U },
+                  { 4095U, 2U },    { 4096U, 3U },    { 16383U, 3U },     { 16384U, 4U },   { 65535U, 4U },
+                  { 65536U, 5U },   { 262143U, 5U },  { 262144U, 6U },    { 1048575U, 6U }, { 1048576U, 7U },
+                  { 4194303U, 7U }, { 4194304U, 7U }, { 1ULL << 40U, 7U } }; // The last two are capped.
+    static const struct
+    {
+        uint64_t baseline;
+        uint64_t oldest_seqno;
+    } starts[] = {
+        { 1000U, 0U },             // No wraparound.
+        { UINT64_MAX - 9U, 5U },   // Between the oldest message and the other pending ones.
+        { UINT64_MAX - 150U, 0U }, // Between the pending messages and the current one.
+        { UINT64_MAX - 9U, 50U },  // Between the baseline and the oldest message.
+    };
+    for (size_t i = 0U; i < (sizeof(starts) / sizeof(starts[0])); i++) {
+        fixture_t fixture;
+        fixture_init(&fixture);
+        cy_publisher_t* const pub = cy_advertise(fixture.cy, cy_str("notify/publish/log_backlog"));
+        TEST_ASSERT_NOT_NULL(pub);
+        cy_topic_t* const topic    = cy_publisher_topic(pub);
+        topic->pub_tag_baseline    = starts[i].baseline;
+        const cy_bytes_t msg       = { .size = 1U, .data = "B", .next = NULL };
+        cy_future_t*     futures[] = { NULL, NULL, NULL };
+        for (size_t k = 0U; k < 3U; k++) { // Only the first one matters.
+            topic->pub_seqno = starts[i].oldest_seqno + ((uint64_t)k * 50U);
+            futures[k]       = cy_publish_reliable(pub, fixture.now + (40000 * MEGA), msg);
+            TEST_ASSERT_NOT_NULL(futures[k]);
+            TEST_ASSERT_EQUAL_UINT8(0x03U, fixture.last_multicast[2]);
+        }
+        for (size_t k = 0U; k < (sizeof(cases) / sizeof(cases[0])); k++) {
+            topic->pub_seqno = starts[i].oldest_seqno + cases[k].distance;
+            TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, fixture.now + 1000, msg));
+            TEST_ASSERT_EQUAL_UINT8(0x03U + (4U * cases[k].log_backlog), fixture.last_multicast[2]);
+        }
+        for (size_t k = 0U; k < 3U; k++) {
+            cy_future_destroy(futures[k]);
+        }
+        cy_unadvertise(pub);
+        fixture_deinit(&fixture);
+    }
+}
+
 static void test_publish_callback_set_after_done_immediate_destroy(void)
 {
     fixture_t fixture;
@@ -1462,6 +1511,7 @@ int main(void)
     RUN_TEST(test_publish_notify_pending_lag_destroy);
     RUN_TEST(test_publish_gives_up_beyond_max_lag);
     RUN_TEST(test_publish_log_seqno_full_range);
+    RUN_TEST(test_publish_log_backlog_full_range);
     RUN_TEST(test_publish_callback_set_after_done_immediate_destroy);
     RUN_TEST(test_request_notify_publish_pending_error_destroy);
     RUN_TEST(test_request_notify_publish_done_fatal_destroy);

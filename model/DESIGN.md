@@ -153,11 +153,14 @@ The counter is created together with the topic on the publishing node and is sha
 
 `log_timeout` tells for how long the publisher may still retransmit, so that the subscribers know for how long they have to remember what they have accepted. It is computed anew for every transmission, and it covers all reliable messages that the node has published on the topic so far, regardless of their outcome, instead of only the one that carries it, because the subscribers also have to know when no older reliable message can arrive anymore. The remaining time is less than $2^{\text{log_timeout}+1}$ seconds, unless the value is saturated.
 
+`log_backlog` tells the distance to the oldest pending reliable message on the topic, so that the subscribers can forget everything before it early; anything older that arrives nonetheless is refused. The distance is the difference between the tags of this message and that one, or zero if there is none. It is less than $2^{2 \times \text{log_backlog}+8}$, unless it is capped; the scale is coarse because the subscribers are expected to release memory in blocks.
+
 ```bash
 uint8  type
 uint6  log_seqno        # floor(log2(seqno+1))
 uint4  log_timeout      # floor(log2(remaining time in seconds, rounded up, at least 1)), saturated.
-void6
+uint3  log_backlog      # min(7, max(0, floor(log2(distance))-6)/2) with integer division; 0 if the distance is 0.
+void3
 int8   topic_log_age    # floor(log2(topic_age)) if topic_age>0 else -1.
 uint32 topic_evictions  # For pinned topics, this is 0xFFFFFFFF-subject_id.
 uint64 topic_hash       # For subject allocation collision detection and immediate consensus updates.

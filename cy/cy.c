@@ -2175,6 +2175,17 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
     return (res == CY_OK) ? pub : NULL;
 }
 
+// The distance to the oldest message that may still be retransmitted. The search starts from the initial tag because
+// the tags may wrap around.
+static byte_t compute_log_backlog(const cy_topic_t* const topic, const uint64_t tag)
+{
+    cy_tree_t* const root   = topic->pub_futures_by_tag;
+    const cy_tree_t* oldest = cavl2_lower_bound(root, &topic->pub_tag_baseline, future_cavl_compare);
+    oldest                  = (oldest != NULL) ? oldest : cavl2_min(root);
+    const uint64_t distance = (oldest != NULL) ? (tag - ((const cy_future_t*)oldest)->key) : 0U;
+    return (byte_t)min_i64(max_i64(log2_floor(distance) - 6, 0) / 2, 7);
+}
+
 // If lane is provided, unicast delivery will be used, otherwise normal multicast on the topic's subject.
 static cy_err_t do_publish_impl(cy_publisher_t* const  pub,
                                 const cy_us_t          deadline,
@@ -2193,9 +2204,10 @@ static cy_err_t do_publish_impl(cy_publisher_t* const  pub,
     CY_ASSERT(seqno < topic->pub_seqno);
     const cy_us_t now                  = cy_now(cy);
     const byte_t  log_timeout          = us_to_log_timeout(topic->pub_deadline_max - now);
+    const byte_t  log_backlog          = compute_log_backlog(topic, tag);
     byte_t        header[HEADER_BYTES] = { (byte_t)header_type,
                                            (byte_t)((byte_t)log2_floor(seqno + 1U) | (byte_t)(log_timeout << 6U)),
-                                           (byte_t)(log_timeout >> 2U),
+                                           (byte_t)((byte_t)(log_timeout >> 2U) | (byte_t)(log_backlog << 2U)),
                                            (byte_t)topic_lage(topic, now) };
     (void)serialize_u32(&header[4], topic->evictions);
     (void)serialize_u64(&header[8], topic->hash);

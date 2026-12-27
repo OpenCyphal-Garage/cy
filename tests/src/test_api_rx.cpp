@@ -338,7 +338,7 @@ void test_api_malformed_header_drops_message()
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
-// The reserved bits are the six most significant bits of byte 2.
+// The reserved bits are the three most significant bits of byte 2.
 void check_reserved_bits_are_ignored(const bool multicast)
 {
     test_platform_t platform{};
@@ -358,8 +358,8 @@ void check_reserved_bits_are_ignored(const bool multicast)
     std::uint64_t tag  = 0U;
     std::size_t   acks = 0U;
     for (const std::uint8_t type : { header_msg_best_effort, header_msg_reliable }) {
-        for (std::uint32_t i = 2U; i <= 8U; i++) { // Each bit alone and then all of them.
-            const std::uint32_t                          reserved = (i < 8U) ? (1U << i) : 0xFCU;
+        for (std::uint32_t i = 5U; i <= 8U; i++) { // Each bit alone and then all of them.
+            const std::uint32_t                          reserved = (i < 8U) ? (1U << i) : 0xE0U;
             std::array<unsigned char, header_bytes + 1U> wire{};
             make_message_header(wire.data(), type, ++tag, hash);
             wire[2] = static_cast<unsigned char>(wire[2] | reserved);

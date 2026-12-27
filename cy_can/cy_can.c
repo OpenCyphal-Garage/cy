@@ -597,7 +597,8 @@ static void build_phony_header(subject_reader_pinned_t* const self, const uint32
 {
     (void)memset(self->phony_header, 0, HEADER_BYTES);
     self->phony_header[3] = 0xFFU; // lage = -1 (int8_t)
-    // log_timeout is zero; it does not cover the reliable messages of the same remote, which come with real headers.
+    // log_timeout and log_backlog are zero; they do not cover the reliable messages of the same remote, which come with
+    // real headers.
     le_serialize_u32(&self->phony_header[4], (uint32_t)(UINT32_MAX - subject_id));
     le_serialize_u64(&self->phony_header[8], compat_topic_hash(subject_id));
 }
