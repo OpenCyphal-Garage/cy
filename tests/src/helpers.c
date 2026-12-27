@@ -34,11 +34,12 @@ static unsigned char compute_log_seqno(const uint64_t tag)
 void make_message_header(unsigned char out[24], const uint8_t type, const uint64_t tag, const uint64_t topic_hash)
 {
     // Test helper wire header layout:
-    // [0] type, [1] log-seqno, [2] reserved, [3] log-age,
+    // [0] type, [1..2] log-seqno (6 bits), log-timeout (4 bits), reserved (6 bits), [3] log-age,
     // [4..7] evictions, [8..15] topic hash, [16..23] tag.
+    // The deadline is not known here, so the log-timeout is set to the maximum.
     out[0] = (unsigned char)(type & 63U);
-    out[1] = (type <= 1U) ? compute_log_seqno(tag) : 0U;
-    out[2] = 0U;
+    out[1] = (type <= 1U) ? (unsigned char)(compute_log_seqno(tag) | 0xC0U) : 0U;
+    out[2] = (type <= 1U) ? 0x03U : 0U;
     out[3] = 0U;
     serialize_u32(&out[4], 0U);
     serialize_u64(&out[8], topic_hash);

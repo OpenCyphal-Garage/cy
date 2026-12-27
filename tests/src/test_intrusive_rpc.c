@@ -335,6 +335,7 @@ static cy_message_t* make_response_control_message(fixture_t* const fixture,
     TEST_ASSERT_TRUE(seqno <= SEQNO40_MASK);
     byte_t wire[HEADER_BYTES] = { type, tag };
     (void)serialize_u40(&wire[2], seqno);
+    wire[7] = (type == header_rsp_rel) ? 0x0FU : 0U; // The deadline is not known, so the log-timeout is the maximum.
     (void)serialize_u64(&wire[8], topic_hash);
     (void)serialize_u64(&wire[16], message_tag);
     return cy_test_message_make(&fixture->heap, wire, sizeof(wire));

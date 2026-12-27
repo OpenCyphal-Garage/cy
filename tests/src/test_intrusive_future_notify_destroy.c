@@ -367,6 +367,7 @@ static void dispatch_response_message(fixture_t* const    self,
     wire[0]                        = (byte_t)(header_type);
     wire[1]                        = response_tag;
     (void)serialize_u40(&wire[2], seqno);
+    wire[7] = (header_type == header_rsp_rel) ? 0x0FU : 0U; // The deadline is not known: log-timeout is the maximum.
     (void)serialize_u64(&wire[8], topic_hash);
     (void)serialize_u64(&wire[16], message_tag);
     wire[HEADER_BYTES]        = payload_byte;

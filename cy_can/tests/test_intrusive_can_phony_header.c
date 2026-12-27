@@ -23,7 +23,7 @@ static void check_reception(can_test_node_t* const tx,
     TEST_ASSERT_EQUAL_UINT64(tag, arrival.breadcrumb.message_tag);
     can_test_assert_message_equals(arrival.message.content, payload, size);
 
-    // Type 0, log-seqno, reserved, log-age -1, evictions 0xFFFFFFFF-123, topic hash, tag.
+    // Type 0, log-seqno, zero log-timeout, log-age -1, evictions 0xFFFFFFFF-123, topic hash, tag.
     uint8_t expected[HEADER_BYTES] = { 0x00U, log_seqno, 0x00U, 0xFFU, 0x84U, 0xFFU, 0xFFU, 0xFFU };
     le_serialize_u64(&expected[8], rapidhash("123", 3U));
     le_serialize_u64(&expected[16], tag);

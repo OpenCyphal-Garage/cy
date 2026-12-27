@@ -402,7 +402,8 @@ void inject_response_wire(e2e::sim_net_t&                   net,
     wire.at(0) = type;
     wire.at(1) = tag;
     write_u40(&wire.at(2), seqno);
-    wire.at(7) = reserved;
+    // The deadline is not known, so the log-timeout is the maximum.
+    wire.at(7) = static_cast<unsigned char>(((type == header_rsp_rel) ? 0x0FU : 0U) | reserved);
     write_u64(&wire.at(8), topic_hash);
     write_u64(&wire.at(16), message_tag);
     if (!payload.empty()) {
@@ -2301,7 +2302,85 @@ void test_api_rpc_e2e_r36_response_header_layout_and_seqno_exhaustion()
     }
 }
 
-// The byte that follows the seqno is reserved, so it must not affect the seqno.
+// The remaining time decreases with each attempt. Best-effort responses are never retransmitted.
+void test_api_rpc_e2e_r38_response_log_timeout()
+{
+    struct timeout_case_t final
+    {
+        cy_us_t      remaining;
+        std::uint8_t log_timeout;
+    };
+    static const std::array<timeout_case_t, 11> cases = { {
+      { .remaining = 0, .log_timeout = 0U },
+      { .remaining = 1, .log_timeout = 0U },
+      { .remaining = 1'000'000, .log_timeout = 0U },
+      { .remaining = 1'000'001, .log_timeout = 1U },
+      { .remaining = 3'000'000, .log_timeout = 1U },
+      { .remaining = 3'000'001, .log_timeout = 2U },
+      { .remaining = 7'000'000, .log_timeout = 2U },
+      { .remaining = 7'000'001, .log_timeout = 3U },
+      { .remaining = 32'767'000'000, .log_timeout = 14U },
+      { .remaining = 32'767'000'001, .log_timeout = 15U },
+      { .remaining = 65'535'000'001, .log_timeout = 15U }, // Capped.
+    } };
+    std::vector<e2e::frame_info_t>              frames{};
+    e2e::fault_plan_t                           faults{};
+    e2e::fault_plan_add_drop(faults, [&frames](const e2e::frame_info_t& f) {
+        const bool response = (f.header_type == header_rsp_be) || (f.header_type == header_rsp_rel);
+        if (response) {
+            frames.push_back(f);
+        }
+        return response;
+    });
+    e2e::sim_net_t net{};
+    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
+    e2e::sim_net_faults_set(net, &faults);
+    cy_us_t now = 5'000'000;
+    e2e::set_now(net, now);
+
+    cy_t* const cy = e2e::sim_net_cy(net, e2e::sim_node_a);
+    cy_ack_timeout_default_set(cy, 100'000, 100'000);
+    cy_breadcrumb_t breadcrumb{};
+    breadcrumb.cy          = cy;
+    breadcrumb.priority    = cy_prio_exceptional;
+    breadcrumb.remote_id   = e2e::sim_net_node_id(net, e2e::sim_node_b);
+    breadcrumb.topic_hash  = 38U;
+    breadcrumb.message_tag = 83U;
+
+    const auto       payload = e2e::app_payload_pack(938U, 1U);
+    const cy_bytes_t msg     = { .size = payload.size(), .data = payload.data(), .next = nullptr };
+    for (const timeout_case_t& c : cases) {
+        const std::size_t  before = frames.size();
+        cy_future_t* const fut    = cy_respond_reliable(&breadcrumb, now + c.remaining, msg);
+        TEST_ASSERT_NOT_NULL(fut);
+        cy_future_destroy(fut);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_respond(&breadcrumb, now + c.remaining, msg));
+        TEST_ASSERT_EQUAL_size_t(before + 2U, frames.size());
+        TEST_ASSERT_EQUAL_UINT8(c.log_timeout, frames.at(before).wire.at(7));
+        TEST_ASSERT_EQUAL_UINT8(0U, frames.at(before + 1U).wire.at(7));
+    }
+
+    const std::size_t  before   = frames.size();
+    const cy_us_t      deadline = now + 8'000'000;
+    cy_future_t* const fut      = cy_respond_reliable(&breadcrumb, deadline, msg);
+    TEST_ASSERT_NOT_NULL(fut);
+    e2e::drive_for(net, now, 8'100'000, step_us);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(fut));
+    std::array<std::size_t, 4> histogram{};
+    for (std::size_t i = before; i < frames.size(); i++) {
+        const cy_us_t      remaining = deadline - frames.at(i).send_time;
+        const std::uint8_t expected =
+          (remaining > 7'000'000) ? 3U : ((remaining > 3'000'000) ? 2U : ((remaining > 1'000'000) ? 1U : 0U));
+        TEST_ASSERT_EQUAL_UINT8(expected, frames.at(i).wire.at(7));
+        histogram.at(expected)++;
+    }
+    TEST_ASSERT_TRUE(std::ranges::all_of(histogram, [](const std::size_t x) { return x > 1U; }));
+
+    e2e::sim_net_faults_set(net, nullptr);
+    cleanup_case(net, now, { fut }, {}, {});
+}
+
+// The reserved bits follow the seqno, so they must not affect it.
 void test_api_rpc_e2e_r37_reserved_bits_are_ignored()
 {
     constexpr std::uint64_t seqno = 0x12'3456'789AU;
@@ -2329,7 +2408,7 @@ void test_api_rpc_e2e_r37_reserved_bits_are_ignored()
     for (const std::uint8_t type : { header_rsp_be, header_rsp_rel }) {
         const std::uint64_t expected = seqno + ((type == header_rsp_rel) ? 1U : 0U);
         inject_response_wire(
-          net, type, 0x37U, expected, req_wire.topic_hash, req_wire.tag, body, now + 1, false, 0U, 0xFFU);
+          net, type, 0x37U, expected, req_wire.topic_hash, req_wire.tag, body, now + 1, false, 0U, 0xF0U);
         const cy_response_t response = cy_response_move(request);
         TEST_ASSERT_NOT_NULL(response.message.content);
         TEST_ASSERT_EQUAL_UINT64(expected, response.seqno);
@@ -2466,6 +2545,7 @@ int main()
     RUN_TEST(test_api_rpc_e2e_r28_request_introspection_and_borrow_contract);
     RUN_TEST(test_api_rpc_e2e_r36_response_header_layout_and_seqno_exhaustion);
     RUN_TEST(test_api_rpc_e2e_r37_reserved_bits_are_ignored);
+    RUN_TEST(test_api_rpc_e2e_r38_response_log_timeout);
     RUN_TEST(test_rpc_on_pinned_topic);
     return UNITY_END();
 }

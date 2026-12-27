@@ -151,10 +151,13 @@ The message tags must be unique across reboots to avoid misattribution; for that
 
 The counter is created together with the topic on the publishing node and is shared by all publishers of this node on the topic. The _seqno_ of a message is the number of messages that the node has published on the topic before it, i.e., the difference between the tag of the message and the initial tag. The remotes do not know the initial tag, so each message carries the logarithm of its seqno, which tells them approximately how many messages precede it; it is zero only in the very first message. The value is the same in all retransmissions of the message.
 
+`log_timeout` tells for how long the publisher may still retransmit, so that the subscribers know for how long they have to remember what they have accepted. It is computed anew for every transmission, and it covers all reliable messages that the node has published on the topic so far, regardless of their outcome, instead of only the one that carries it, because the subscribers also have to know when no older reliable message can arrive anymore. The remaining time is less than $2^{\text{log_timeout}+1}$ seconds, unless the value is saturated.
+
 ```bash
 uint8  type
 uint6  log_seqno        # floor(log2(seqno+1))
-void10
+uint4  log_timeout      # floor(log2(remaining time in seconds, rounded up, at least 1)), saturated.
+void6
 int8   topic_log_age    # floor(log2(topic_age)) if topic_age>0 else -1.
 uint32 topic_evictions  # For pinned topics, this is 0xFFFFFFFF-subject_id.
 uint64 topic_hash       # For subject allocation collision detection and immediate consensus updates.
@@ -194,7 +197,8 @@ The (n)ack priority level must match that of the original response.
 uint8  type
 uint8  tag              # Chosen by the responder arbitrarily for ack correlation, if needed.
 uint40 seqno            # Incremented starting from zero for each response to this message; used for streaming.
-void8
+uint4  log_timeout      # As in messages, but only for this response; zero if best-effort. Reserved in types 6, 7.
+void4
 uint64 topic_hash       # Topic hash of the published message this response pertains to.
 uint64 message_tag      # The tag of the published message this response pertains to.
 # Payload follows, unless ACK.
