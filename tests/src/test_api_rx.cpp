@@ -1573,6 +1573,7 @@ struct subscribe_in_callback_t
 {
     test_platform_t* platform = nullptr;
     cy_future_t*     created  = nullptr;
+    bool             oom      = false; ///< If true, there is no more memory afterward.
 };
 
 extern "C" void on_arrival_subscribe_ordered(cy_future_t* const sub)
@@ -1581,11 +1582,13 @@ extern "C" void on_arrival_subscribe_ordered(cy_future_t* const sub)
     if (self->created == nullptr) {
         self->created = cy_subscribe_ordered(self->platform->cy, cy_str("rx/callback/*"), 256U, 0);
         TEST_ASSERT_NOT_NULL(self->created);
+        self->platform->alloc_counter       = 0U;
+        self->platform->fail_after_n_allocs = self->oom ? 0U : SIZE_MAX;
     }
 }
 
 /// An ordered subscriber is created while a message is being delivered. It must not report an error merely because
-/// there is no state for it yet.
+/// there is no state for it yet. If the state cannot be created, this has to be reported.
 void test_api_ordered_subscriber_created_in_callback()
 {
     for (const std::uint8_t type : { header_msg_best_effort, header_msg_reliable }) {
@@ -1617,6 +1620,71 @@ void test_api_ordered_subscriber_created_in_callback()
         TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
         TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
     }
+}
+
+void test_api_ordered_subscriber_created_in_callback_oom()
+{
+    test_platform_t platform{};
+    platform_init(&platform);
+    cy_test_message_reset_counters();
+    cy_future_t* const      pattern  = cy_subscribe(platform.cy, cy_str("rx/callback/*"), 256U);
+    cy_future_t* const      verbatim = cy_subscribe(platform.cy, cy_str("rx/callback/a"), 256U);
+    subscribe_in_callback_t context{ .platform = &platform, .oom = true };
+    TEST_ASSERT_NOT_NULL(pattern);
+    TEST_ASSERT_NOT_NULL(verbatim);
+    cy_future_context_set(verbatim, cy_user_context_t{ { &context } });
+    cy_future_callback_set(verbatim, on_arrival_subscribe_ordered);
+    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/callback/a"));
+    platform.expect_async_errors  = true;
+    dispatch_message_in_session(&platform, topic, header_msg_reliable, 0U, { 0U, 0U, 0U });
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, cy_future_error(context.created));
+    TEST_ASSERT_EQUAL_size_t(1U, platform.async_error_count);
+    TEST_ASSERT_EQUAL_size_t(1U, platform.unicast_count); // The others have accepted the message.
+    cy_future_destroy(pattern);
+    cy_future_destroy(verbatim);
+    cy_future_destroy(context.created);
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    platform_deinit(&platform);
+    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
+    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
+}
+
+/// If there is no memory for the state of a restarted publisher, that of its previous session has to be released, as it
+/// is not needed anymore. Otherwise, the publisher could remain without a subscriber for hours.
+void test_api_restart_of_publisher_without_memory()
+{
+    test_platform_t platform{};
+    platform_init(&platform);
+    cy_test_message_reset_counters();
+    cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("rx/restart/oom"), 256U);
+    TEST_ASSERT_NOT_NULL(sub);
+    const cy_topic_t* const topic     = cy_topic_find_by_name(platform.cy, cy_str("rx/restart/oom"));
+    const std::size_t       fragments = guarded_heap_allocated_fragments(&platform.core_heap);
+    for (std::uint64_t i = 0U; i < 10U; i++) { // Each one takes a block.
+        const auto log_seqno = static_cast<std::uint8_t>(std::bit_width((i * 1024U) + 1U) - 1);
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, i * 1024U, { log_seqno, 15U, 7U });
+    }
+    TEST_ASSERT_EQUAL_UINT64(10U, cy_arrival_count(sub));
+    TEST_ASSERT_TRUE(guarded_heap_allocated_fragments(&platform.core_heap) > (fragments + 5U));
+
+    platform.expect_async_errors = true;
+    platform.alloc_counter       = 0U;
+    platform.fail_after_n_allocs = 0U;
+    for (std::size_t i = 0U; i < 10U; i++) {
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, UINT64_C(1) << 40U, { 0U, 0U, 7U });
+    }
+    TEST_ASSERT_EQUAL_UINT64(10U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_size_t(10U, platform.unicast_count);
+    TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
+    platform.fail_after_n_allocs = SIZE_MAX;
+    dispatch_message_in_session(&platform, topic, header_msg_reliable, UINT64_C(1) << 40U, { 0U, 0U, 7U });
+    TEST_ASSERT_EQUAL_UINT64(11U, cy_arrival_count(sub));
+
+    cy_future_destroy(sub);
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    platform_deinit(&platform);
+    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
+    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// The numbers that are unreachable in practice are not accepted because the tags could no longer be compared.
@@ -2007,6 +2075,8 @@ int main()
     RUN_TEST(test_api_log_expiration_without_subscribers);
     RUN_TEST(test_api_message_nack_conditions);
     RUN_TEST(test_api_ordered_subscriber_created_in_callback);
+    RUN_TEST(test_api_ordered_subscriber_created_in_callback_oom);
+    RUN_TEST(test_api_restart_of_publisher_without_memory);
     RUN_TEST(test_api_invalid_log_seqno);
     RUN_TEST(test_api_remote_states_are_kept_since_the_last_reception);
     RUN_TEST(test_api_ordered_disposed_subscriber_drops_interned_messages);

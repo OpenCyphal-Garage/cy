@@ -66,7 +66,7 @@ _Why accepted_: the subscriber has to forget the message at some point. The maxi
 
 ### 🪐 Extremely long deadline
 
-The publisher cannot announce more than several hours. If the deadline is later than that and nothing is received from the publisher for that long, then a message whose acknowledgment is lost is delivered again. Ordered subscribers may deliver it after a newer one.
+The publisher cannot announce more than several hours. If the deadline is later than that, the acknowledgment of a message is lost, and no copy of it is received for that long, then it is delivered again. If nothing at all is received from the publisher for that long, then ordered subscribers may also deliver a message after a newer one.
 
 _Example_: the deadline is 2 days, and the connection is lost for 20 hours right after the message is delivered.
 

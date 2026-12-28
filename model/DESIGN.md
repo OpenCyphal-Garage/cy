@@ -266,7 +266,7 @@ The interval between the attempts grows exponentially, but not beyond a limit. W
 
 #### Log
 
-The log is a set of numbers, such as the tags of messages. It grows on demand: a small bitmap block is allocated for each group of adjacent numbers once one of them is accepted. If a group is complete, its block is merged with the next one. Hence, without losses, the log takes a constant amount of memory regardless of how many messages are received. After a temporary loss of connectivity, the messages that were published in the meantime and those that are published afterward arrive at the same time, so the log grows in proportion to the number of pending messages until all of them are received.
+The log is a set of numbers, such as the tags of messages. It grows on demand: a small bitmap block is allocated for each group of adjacent numbers once one of them is accepted. A group does not need a block of its own anymore if all of its numbers are accepted. Hence, as long as there are no gaps, a single block moves along with the newest number, so no more memory is needed regardless of how many messages are received. After a temporary loss of connectivity, the messages that were published in the meantime and those that are published afterward arrive at the same time, so the log grows in proportion to the number of pending messages until all of them are received.
 
 There is no limit on the size of the log because it is known when each block can be released: when its messages are finished, or when the announced time is over. When the sender stops transmitting, there may still be copies in transit. The longest transit time is the only thing that the receiver has to assume, so it is configurable.
 
@@ -274,7 +274,7 @@ If there is no memory for another block, the message is ignored, so it will be r
 
 #### Messages
 
-A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, the time when it expires, and what is known about the first tag of the publisher. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new, but they may close the gaps in the log between the reliable ones.
+A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, the time when it expires, and what is known about the first tag of the publisher. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new. They leave gaps in the log between the reliable ones, but these are closed if there is a block for them already.
 
 A publisher that has restarted starts with an unrelated tag, because the tags are initialized randomly. Each message tells approximately how many others precede it, which gives a range for the first tag. Every message narrows this range down. If there is no overlap, the message belongs to another session, so the state is replaced with a new one. No timeouts are involved, and since the tags are 64 bits wide, a restart practically cannot go unnoticed.
 

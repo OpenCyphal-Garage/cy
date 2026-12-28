@@ -863,7 +863,7 @@ typedef struct
     bitmap_t  bitmap[BITMAP_WORDS(RXLOG_BLOCK_BITS)];
 } rxlog_block_t;
 static_assert((sizeof(void*) > 4) || (sizeof(rxlog_block_t) <= (64 - 8)), "o1heap block spill");
-static_assert(BITMAP_WORDS(RXLOG_BLOCK_BITS) == 2, "see rxlog_block_merge()");
+static_assert(BITMAP_WORDS(RXLOG_BLOCK_BITS) == 2, "see rxlog_block_is_complete()");
 
 // The cleanup visits a few items per call, starting from the cursors, or from the beginning if they are NULL.
 typedef struct
@@ -924,23 +924,35 @@ static bool rxlog_test(const rxlog_block_t* const block, const uint64_t number)
            (is_before(number, block->first) || bitmap_test(block->bitmap, (size_t)(number % RXLOG_BLOCK_BITS)));
 }
 
+static bool rxlog_block_is_complete(const rxlog_block_t* const block)
+{
+    return (block->bitmap[0] & block->bitmap[1]) == UINT64_MAX;
+}
+
 // There must be no block that covers the number. NULL if out of memory.
-// The block has to be either used via rxlog_accept() or destroyed afterward.
-static rxlog_block_t* rxlog_block_new(const cy_t* const  cy,
+// If the block is new, it has to be either used via rxlog_accept() or destroyed afterward.
+static rxlog_block_t* rxlog_block_add(const cy_t* const  cy,
                                       rxlog_set_t* const set,
                                       rxlog_t* const     log,
                                       const uint64_t     number)
 {
-    rxlog_block_t* const block = (rxlog_block_t*)mem_alloc_zero(cy, sizeof(rxlog_block_t));
-    if (block != NULL) {
-        const rxlog_block_key_t key = rxlog_block_key(log, number);
-        block->log                  = log;
-        block->first                = key.first;
-        block->dead_at              = BIG_BANG;
-        const cy_tree_t* const ins =
-          cavl2_find_or_insert(&set->blocks, &key, rxlog_block_cavl_compare, &block->index, cavl2_trivial_factory);
-        CY_ASSERT(ins == &block->index);
-        (void)ins;
+    const rxlog_block_key_t key   = rxlog_block_key(log, number);
+    rxlog_block_t*          block = rxlog_find(set, log, key.first - 1U);
+    if ((block != NULL) && rxlog_block_is_complete(block)) { // Move on; its position in the index remains the same.
+        block->first = key.first;
+        block->run++;
+        memset(block->bitmap, 0, sizeof(block->bitmap));
+    } else {
+        block = (rxlog_block_t*)mem_alloc_zero(cy, sizeof(rxlog_block_t));
+        if (block != NULL) {
+            block->log     = log;
+            block->first   = key.first;
+            block->dead_at = BIG_BANG;
+            const cy_tree_t* const ins =
+              cavl2_find_or_insert(&set->blocks, &key, rxlog_block_cavl_compare, &block->index, cavl2_trivial_factory);
+            CY_ASSERT(ins == &block->index);
+            (void)ins;
+        }
     }
     return block;
 }
@@ -961,18 +973,6 @@ static void rxlog_block_prolong(rxlog_block_t* const block, const cy_us_t dead_a
     block->log->dead_at = later(block->log->dead_at, dead_at);
 }
 
-// If the block is complete, it is replaced with the next one, if there is one.
-static void rxlog_block_merge(const cy_t* const cy, rxlog_set_t* const set, rxlog_block_t* const block)
-{
-    const bool           complete = (block->bitmap[0] & block->bitmap[1]) == UINT64_MAX;
-    rxlog_block_t* const next     = complete ? rxlog_find(set, block->log, block->first + RXLOG_BLOCK_BITS) : NULL;
-    if (next != NULL) {
-        next->run += block->run + 1U;
-        next->dead_at = later(next->dead_at, block->dead_at);
-        rxlog_block_destroy(cy, set, block);
-    }
-}
-
 // The block must cover the number, which must not be accepted yet. Invalidates the block.
 static void rxlog_accept(const cy_t* const    cy,
                          rxlog_set_t* const   set,
@@ -981,16 +981,16 @@ static void rxlog_accept(const cy_t* const    cy,
                          const cy_us_t        dead_at)
 {
     CY_ASSERT(!rxlog_test(block, number));
-    const bool is_new = block->dead_at == BIG_BANG;
     bitmap_set(block->bitmap, (size_t)(number % RXLOG_BLOCK_BITS));
     rxlog_block_prolong(block, dead_at);
-    if (is_new) {
-        rxlog_block_t* const previous = rxlog_find(set, block->log, block->first - 1U);
-        if (previous != NULL) {
-            rxlog_block_merge(cy, set, previous);
+    if (rxlog_block_is_complete(block)) { // It is replaced with the next one, if there is one.
+        rxlog_block_t* const next = rxlog_find(set, block->log, block->first + RXLOG_BLOCK_BITS);
+        if (next != NULL) {
+            next->run += block->run + 1U;
+            next->dead_at = later(next->dead_at, block->dead_at);
+            rxlog_block_destroy(cy, set, block);
         }
     }
-    rxlog_block_merge(cy, set, block);
 }
 
 // Best-effort items are not retransmitted, so they are only recorded to complete the block sooner, if there is one.
@@ -2828,7 +2828,7 @@ static bool on_response(cy_topic_t* const       topic,
             }
         }
         if ((log != NULL) && (block == NULL)) {
-            block = rxlog_block_new(cy, set, &log->log, number);
+            block = rxlog_block_add(cy, set, &log->log, number);
         }
         if (block == NULL) { // The remote will retransmit and we might be able to accept it then.
             ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
@@ -3024,7 +3024,7 @@ typedef struct subscriber_t
 
     subscriber_params_t params;
 
-    cy_tree_t* index_reordering_by_remote_id;
+    cy_tree_t* index_reordering_by_session;
 } subscriber_t;
 
 static bool subscriber_done(const cy_future_t* const base)
@@ -3118,6 +3118,16 @@ static void subscriber_notify_error(subscriber_t* const self, const cy_err_t err
 // --------------------------------------------------------------------------------------------------------------------
 // MESSAGE ORDERING RECOVERY TO MITIGATE TRANSPORT REORDERING AND RELIABLE RETRANSMISSIONS
 
+// What we know about a remote publisher on a topic, shared by all of our subscribers.
+// If the remote restarts, it chooses a new first tag, so the state is replaced with a new one.
+typedef struct
+{
+    rxlog_t  log;       // The accepted tags.
+    uint64_t first_min; // The range of the first tag of the session, narrowed down with every message.
+    uint64_t first_max;
+} session_t;
+static_assert((sizeof(void*) > 4) || (sizeof(session_t) <= (64 - 8)), "o1heap block spill");
+
 // Maximum number of interned messages to keep. If more messages need to be stored, the oldest ones will be forcibly
 // evicted, advancing the frontier tag.
 #define REORDERING_CAPACITY 16U
@@ -3147,8 +3157,8 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
 // is closed by advancing the expected tag; if missing messages show up later, they are considered late and dropped.
 // Each subscription must have its own instance because they may use different settings (e.g., reordering window).
 //
-// This only exists as long as the session_t of the same remote on the same topic: the tags of another session are
-// unrelated, and as long as there may be late messages, the last tag must not be forgotten.
+// This exists as long as the session: the tags of another session are unrelated, and as long as there may be late
+// messages, the last tag must not be forgotten.
 //
 // A slot may be ejected on timeout asynchronously with message arrival, which is why the reordering state has to
 // store the full state associated with the message. A pattern subscription may receive messages from multiple topics
@@ -3159,10 +3169,9 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
 //       8~16 elements, ordered by tag with a fixed (tag-index) offset. New arrivals shift the array.
 typedef struct
 {
-    cy_tree_t    index;   // For lookup when new messages received by (remote-ID, topic hash).
-    olga_event_t timeout; // Expires on reordering window closure.
-
-    uint64_t remote_id;
+    cy_tree_t        index;   // By the session.
+    olga_event_t     timeout; // Expires on reordering window closure.
+    const session_t* session;
 
     // Metadata needed for asynchronous ejection.
     // The topic will be kept alive by our subscription, so there is no lifetime issue. Same for the substitutions.
@@ -3177,10 +3186,10 @@ typedef struct
 
 typedef struct
 {
-    cy_lane_t     lane;
-    subscriber_t* subscriber;
-    cy_topic_t*   topic;
-    uint64_t      tag;
+    const session_t* session;
+    subscriber_t*    subscriber;
+    cy_topic_t*      topic;
+    uint64_t         tag;
 } reordering_context_t;
 
 // Remove the slot and invoke the user callback.
@@ -3207,7 +3216,7 @@ static void reordering_eject(reordering_t* const self, reordering_slot_t* const 
     CY_ASSERT(slot->message.content != NULL);
     const cy_arrival_t arrival =
       make_arrival(self->topic,
-                   (cy_lane_t){ .id = self->remote_id, .ctx = self->unicast_ctx, .prio = slot->priority },
+                   (cy_lane_t){ .id = self->session->log.remote_id, .ctx = self->unicast_ctx, .prio = slot->priority },
                    slot->tag,
                    slot->message);
     mem_free(cy, slot); // Free the slot before the callback to give the application more memory to work with.
@@ -3262,8 +3271,8 @@ static void reordering_destroy(reordering_t* const self, const bool silenced)
     }
     CY_ASSERT(self->interned_by_tag == NULL);
     olga_cancel(&self->topic->cy->olga, &self->timeout);
-    CY_ASSERT(cavl2_is_inserted(self->subscriber->index_reordering_by_remote_id, &self->index));
-    cavl2_remove(&self->subscriber->index_reordering_by_remote_id, &self->index);
+    CY_ASSERT(cavl2_is_inserted(self->subscriber->index_reordering_by_session, &self->index));
+    cavl2_remove(&self->subscriber->index_reordering_by_session, &self->index);
     mem_free(cy, self);
 }
 
@@ -3285,7 +3294,7 @@ static bool reordering_push(reordering_t* const   self,
     if (!is_before(self->last_tag, tag)) {
         CY_TRACE(cy,
                  "🔢 LATE/DUP: N%016jx tag=%016jx last_tag=%016jx",
-                 (uintmax_t)self->remote_id,
+                 (uintmax_t)self->session->log.remote_id,
                  (uintmax_t)tag,
                  (uintmax_t)self->last_tag);
         return false;
@@ -3303,7 +3312,7 @@ static bool reordering_push(reordering_t* const   self,
         return false;
     }
 
-    const cy_lane_t lane = { .id = self->remote_id, .ctx = self->unicast_ctx, .prio = priority };
+    const cy_lane_t lane = { .id = self->session->log.remote_id, .ctx = self->unicast_ctx, .prio = priority };
 
     // The next expected message can be ejected immediately. No need to allocate state, happy fast path, most common.
     if (tag == (self->last_tag + 1U)) {
@@ -3323,7 +3332,7 @@ static bool reordering_push(reordering_t* const   self,
     // It may still be a duplicate if somehow it made it past the topic-wise duplicate filter, so we check for that too.
     reordering_slot_t* const slot = mem_alloc_zero(cy, sizeof(reordering_slot_t));
     if (slot == NULL) {
-        CY_TRACE(cy, "🔢 OUT OF MEMORY: N%016jx tag=%016jx", (uintmax_t)self->remote_id, (uintmax_t)tag);
+        CY_TRACE(cy, "🔢 OUT OF MEMORY: N%016jx tag=%016jx", (uintmax_t)self->session->log.remote_id, (uintmax_t)tag);
         ON_ASYNC_ERROR(cy, self->topic, CY_ERR_MEMORY);
         subscriber_notify_error(self->subscriber, CY_ERR_MEMORY);
         return false;
@@ -3332,7 +3341,7 @@ static bool reordering_push(reordering_t* const   self,
       &self->interned_by_tag, &tag, reordering_slot_cavl_compare, &slot->index_tag, cavl2_trivial_factory);
     if (slot_tree != &slot->index_tag) {
         // There is already an interned message with the same tag, drop the duplicate.
-        CY_TRACE(cy, "🔢 DUP: N%016jx tag=%016jx", (uintmax_t)self->remote_id, (uintmax_t)tag);
+        CY_TRACE(cy, "🔢 DUP: N%016jx tag=%016jx", (uintmax_t)self->session->log.remote_id, (uintmax_t)tag);
         mem_free(cy, slot);
         return true; // Duplicate accepted for reliability semantics; idempotent drop for the application.
     }
@@ -3351,12 +3360,9 @@ static bool reordering_push(reordering_t* const   self,
 
 static int32_t reordering_cavl_compare(const void* const user, const cy_tree_t* const node)
 {
-    const reordering_context_t* const outer = (const reordering_context_t*)user;
-    const reordering_t*               inner = (const reordering_t*)node;
-    if (outer->lane.id == inner->remote_id) {
-        return (outer->topic->hash == inner->topic->hash) ? 0 : ((outer->topic->hash > inner->topic->hash) ? +1 : -1);
-    }
-    return (outer->lane.id > inner->remote_id) ? +1 : -1;
+    const uintptr_t outer = (uintptr_t)user;
+    const uintptr_t inner = (uintptr_t)((const reordering_t*)node)->session;
+    return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
 }
 
 static cy_tree_t* reordering_cavl_factory(void* const user)
@@ -3365,7 +3371,7 @@ static cy_tree_t* reordering_cavl_factory(void* const user)
     reordering_t* const               self  = mem_alloc_zero(outer->subscriber->root->cy, sizeof(reordering_t));
     if (self != NULL) {
         self->timeout    = OLGA_EVENT_INIT;
-        self->remote_id  = outer->lane.id;
+        self->session    = outer->session;
         self->subscriber = outer->subscriber;
         self->topic      = outer->topic;
         // We don't know if the first message is in order or not. For example, if we receive tag 3, we don't know if
@@ -3375,7 +3381,7 @@ static cy_tree_t* reordering_cavl_factory(void* const user)
     }
     CY_TRACE(outer->topic->cy,
              "🔢 REORDERING: N%016jx tag=%016jx: %s",
-             (uintmax_t)outer->lane.id,
+             (uintmax_t)outer->session->log.remote_id,
              (uintmax_t)outer->tag,
              (self != NULL) ? "ok" : "OUT OF MEMORY");
     return (self != NULL) ? &self->index : NULL;
@@ -3383,16 +3389,6 @@ static cy_tree_t* reordering_cavl_factory(void* const user)
 
 // --------------------------------------------------------------------------------------------------------------------
 // SESSIONS
-
-// What we know about a remote publisher on a topic, shared by all of our subscribers.
-// If the remote restarts, it chooses a new first tag, so the state is replaced with a new one.
-typedef struct
-{
-    rxlog_t  log;       // The accepted tags.
-    uint64_t first_min; // The range of the first tag of the session, narrowed down with every message.
-    uint64_t first_max;
-} session_t;
-static_assert((sizeof(void*) > 4) || (sizeof(session_t) <= (64 - 8)), "o1heap block spill");
 
 static int32_t session_cavl_compare(const void* const user, const cy_tree_t* const node)
 {
@@ -3417,10 +3413,9 @@ static bool session_match(session_t* const self, const uint64_t first_min, const
 static void session_discard(cy_topic_t* const topic, session_t* const self)
 {
     CY_TRACE(topic->cy, "🧹 %s N%016jx", topic_repr(topic).str, (uintmax_t)self->log.remote_id);
-    const reordering_context_t key = { .lane = { .id = self->log.remote_id }, .topic = topic };
     for (const cy_topic_coupling_t* cpl = topic->couplings; cpl != NULL; cpl = cpl->next) {
         for (const subscriber_t* sub = cpl->root->head; sub != NULL; sub = sub->next) {
-            cy_tree_t* const rr = cavl2_find(sub->index_reordering_by_remote_id, &key, reordering_cavl_compare);
+            cy_tree_t* const rr = cavl2_find(sub->index_reordering_by_session, self, reordering_cavl_compare);
             if (rr != NULL) {
                 reordering_destroy((reordering_t*)rr, false);
             }
@@ -3496,11 +3491,11 @@ static bool on_message(cy_t* const           cy,
             return true; // Already received, ack but don't process.
         }
     } else if (reliable || ordered) {
+        if (known != NULL) {
+            session_discard(topic, known);
+        }
         self = (session_t*)mem_alloc_zero(cy, sizeof(session_t));
         if (self != NULL) {
-            if (known != NULL) {
-                session_discard(topic, known);
-            }
             self->log.remote_id = lane.id;
             self->log.mark      = mark;
             self->log.dead_at   = dead_at;
@@ -3513,7 +3508,7 @@ static bool on_message(cy_t* const           cy,
 
     // The memory is allocated in advance: if there is none, the remote will retransmit, and we might accept it then.
     if (reliable && (block == NULL)) {
-        block = (self != NULL) ? rxlog_block_new(cy, &topic->sub_log, &self->log, tag) : NULL;
+        block = (self != NULL) ? rxlog_block_add(cy, &topic->sub_log, &self->log, tag) : NULL;
         if (block == NULL) {
             // We could notify subscribers about the error, but the value of that notification is rather low.
             ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
@@ -3539,21 +3534,20 @@ static bool on_message(cy_t* const           cy,
             const bool use_reordering = (sub->params.reordering_window >= 0); // minimums enforced at API level
             if (use_reordering) {
                 reordering_context_t ctx = {
-                    .lane       = lane,
+                    .session    = self,
                     .subscriber = sub,
                     .topic      = topic, // The topic and coupling references will be kept alive by the subscriber.
                     .tag        = tag,
                 };
-                // Will either find an existing state or create a new one; NULL on OOM only.
+                // Will either find an existing state or create a new one; NULL if there is no session or on OOM.
                 reordering_t* const rr = (self == NULL)
                                            ? NULL
-                                           : (reordering_t*)cavl2_find_or_insert(&sub->index_reordering_by_remote_id, //
-                                                                                 &ctx,
+                                           : (reordering_t*)cavl2_find_or_insert(&sub->index_reordering_by_session, //
+                                                                                 self,
                                                                                  reordering_cavl_compare,
                                                                                  &ctx,
                                                                                  reordering_cavl_factory);
-                if (rr != NULL) { // Simply ignore on OOM, nothing we can do.
-                    CY_ASSERT(rr->remote_id == lane.id);
+                if (rr != NULL) {
                     CY_ASSERT(rr->topic == topic);
                     CY_ASSERT(rr->subscriber == sub);
                     rr->unicast_ctx = lane.ctx; // keep the latest known return path discovery from the transport
@@ -3572,7 +3566,7 @@ static bool on_message(cy_t* const           cy,
                     if (rr->interned_count > 0) { // The state must not expire while messages are held.
                         self->log.dead_at = later(self->log.dead_at, now + sub->params.reordering_window);
                     }
-                } else if (ordered) { // Otherwise, the subscriber has just been created by one of the callbacks.
+                } else if (ordered || (self != NULL)) { // Otherwise, sub has just been created by one of the callbacks.
                     ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
                     subscriber_notify_error(sub, CY_ERR_MEMORY);
                 }
@@ -3908,8 +3902,8 @@ static void subscriber_destroy(subscriber_t* const self)
 #endif
 
     // Drop all pending ordered messages first because the states keep pointers into topic couplings.
-    while (self->index_reordering_by_remote_id != NULL) {
-        reordering_t* const rr = CAVL2_TO_OWNER(cavl2_min(self->index_reordering_by_remote_id), reordering_t, index);
+    while (self->index_reordering_by_session != NULL) {
+        reordering_t* const rr = CAVL2_TO_OWNER(cavl2_min(self->index_reordering_by_session), reordering_t, index);
         CY_ASSERT(rr != NULL);
         reordering_destroy(rr, true);
     }

@@ -67,7 +67,7 @@ static bool accept(fixture_t* const   self,
 {
     rxlog_block_t* block = rxlog_find(set, log, number);
     TEST_ASSERT_FALSE(rxlog_test(block, number));
-    block = (block != NULL) ? block : rxlog_block_new(&self->cy, set, log, number);
+    block = (block != NULL) ? block : rxlog_block_add(&self->cy, set, log, number);
     if (block != NULL) {
         rxlog_accept(&self->cy, set, block, number, dead_at);
         TEST_ASSERT_TRUE(rxlog_test(rxlog_find(set, log, number), number));
@@ -108,6 +108,44 @@ static void test_rxlog_complete_blocks_are_merged(void)
             TEST_ASSERT_TRUE(rxlog_is_empty(&set));
             fixture_deinit(&fix);
         }
+    }
+}
+
+/// Without gaps, there is one allocation in total, so there is nothing that could fail later. Another log in the same
+/// set must not be affected. A gap takes another block, after which the memory is not needed again.
+static void test_rxlog_no_allocations_without_gaps(void)
+{
+    static const uint64_t origins[] = { 0U, 1280U, UINT64_MAX - 1279U, UINT64_MAX - 639U };
+    for (size_t k = 0U; k < (sizeof(origins) / sizeof(origins[0])); k++) {
+        fixture_t   fix;
+        rxlog_set_t set = { 0 };
+        fixture_init(&fix, 5U);
+        rxlog_t* const other = log_new(&fix, &set, 0U, 0U);
+        rxlog_t* const log   = log_new(&fix, &set, 1U, origins[k]);
+        TEST_ASSERT_TRUE(accept(&fix, &set, other, 1000U, 1000));
+        TEST_ASSERT_TRUE(accept(&fix, &set, log, origins[k], 1000));
+        fix.oom_one_in = 1U;
+        for (uint64_t i = 1U; i < 1280U; i++) {
+            TEST_ASSERT_TRUE(accept(&fix, &set, log, origins[k] + i, 1000 + (cy_us_t)i));
+            TEST_ASSERT_EQUAL_size_t(2U, count_blocks(&set));
+        }
+        TEST_ASSERT_FALSE(accept(&fix, &set, log, origins[k] + 1408U, 5000)); // Not adjacent.
+        TEST_ASSERT_FALSE(accept(&fix, &set, other, 1024U, 5000));            // The previous one is not complete.
+        fix.oom_one_in = 0U;
+        TEST_ASSERT_TRUE(accept(&fix, &set, log, origins[k] + 1408U, 5000));
+        fix.oom_one_in = 1U;
+        TEST_ASSERT_EQUAL_size_t(3U, count_blocks(&set));
+        for (uint64_t i = 1280U; i < 1408U; i++) {
+            TEST_ASSERT_TRUE(accept(&fix, &set, log, origins[k] + i, 1000));
+        }
+        TEST_ASSERT_EQUAL_size_t(2U, count_blocks(&set));
+        for (uint64_t i = 0U; i < 1420U; i++) {
+            const uint64_t n = origins[k] + i;
+            TEST_ASSERT_EQUAL(i <= 1408U, rxlog_test(rxlog_find(&set, log, n), n));
+        }
+        TEST_ASSERT_TRUE(rxlog_test(rxlog_find(&set, other, 1000U), 1000U));
+        rxlog_destroy_all(&fix.cy, &set);
+        fixture_deinit(&fix);
     }
 }
 
@@ -376,6 +414,7 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_rxlog_complete_blocks_are_merged);
+    RUN_TEST(test_rxlog_no_allocations_without_gaps);
     RUN_TEST(test_rxlog_merged_block_keeps_latest_expiration);
     RUN_TEST(test_rxlog_cleanup_is_iterative);
     RUN_TEST(test_rxlog_model);

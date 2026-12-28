@@ -85,15 +85,15 @@ static void test_reordering_cleanup_during_insert(void)
 
     // Structural post-conditions: stale states reaped, exactly the new state remains, tree well-formed.
     for (size_t i = 0; i < n_remotes; i++) {
-        TEST_ASSERT_NULL(find_reordering_state(sub, topic, remotes[i]));
+        TEST_ASSERT_NULL(find_session(topic, remotes[i]));
     }
-    cy_tree_t* const root = sub->index_reordering_by_remote_id;
+    cy_tree_t* const root = sub->index_reordering_by_session;
     TEST_ASSERT_NOT_NULL(root);
     TEST_ASSERT_NULL(root->up);
     TEST_ASSERT_NULL(root->lr[0]);
     TEST_ASSERT_NULL(root->lr[1]);
     const reordering_t* const nd = CAVL2_TO_OWNER(root, reordering_t, index);
-    TEST_ASSERT_EQUAL_UINT64(new_remote, nd->remote_id);
+    TEST_ASSERT_EQUAL_PTR(find_session(topic, new_remote), nd->session);
     TEST_ASSERT_EQUAL_PTR(topic, nd->topic);
 
     cy_future_destroy(sub_future);

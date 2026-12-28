@@ -239,20 +239,17 @@ static inline void inject_message(msg_fixture_t* const    self,
     inject_message_from(self, topic, UINT64_C(0xBEEF), reliable, tag, marker);
 }
 
-// Finds a reordering state by (remote-ID, topic) in the subscriber's index, or NULL if absent.
-static inline cy_tree_t* find_reordering_state(subscriber_t* const sub,
-                                               cy_topic_t* const   topic,
-                                               const uint64_t      remote_id)
-{
-    reordering_context_t key = { 0 };
-    key.lane.id              = remote_id;
-    key.topic                = topic;
-    return cavl2_find(sub->index_reordering_by_remote_id, &key, reordering_cavl_compare);
-}
-
 static inline session_t* find_session(const cy_topic_t* const topic, const uint64_t remote_id)
 {
     return (session_t*)cavl2_find(topic->sub_log.logs, &remote_id, session_cavl_compare);
+}
+
+// Finds the reordering state of the subscriber, or NULL if absent.
+static inline cy_tree_t* find_reordering_state(const subscriber_t* const sub,
+                                               const cy_topic_t* const   topic,
+                                               const uint64_t            remote_id)
+{
+    return cavl2_find(sub->index_reordering_by_session, find_session(topic, remote_id), reordering_cavl_compare);
 }
 
 // True if the message is in the log.

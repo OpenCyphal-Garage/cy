@@ -1509,7 +1509,7 @@ static void test_topic_destroy_clears_associations_and_logs(void)
             &topic->sub_log.logs, &remote_id, session_cavl_compare, &session->log.index, cavl2_trivial_factory));
         for (uint64_t i = 0U; i < remote_id; i++) {
             const uint64_t       tag   = i * 1000U;
-            rxlog_block_t* const block = rxlog_block_new(fix.cy, &topic->sub_log, &session->log, tag);
+            rxlog_block_t* const block = rxlog_block_add(fix.cy, &topic->sub_log, &session->log, tag);
             TEST_ASSERT_NOT_NULL(block);
             rxlog_accept(fix.cy, &topic->sub_log, block, tag, 1);
         }
