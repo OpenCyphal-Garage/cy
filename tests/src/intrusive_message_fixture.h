@@ -33,6 +33,8 @@ typedef struct
     size_t        ack_count;
     ack_capture_t acks[ACK_CAPTURE_CAPACITY];
 
+    byte_t log_timeout; ///< Announced by the injected messages.
+
     subject_tracker_t active_readers;
     subject_tracker_t active_writers;
 } msg_fixture_t;
@@ -179,6 +181,7 @@ static inline void fixture_init(msg_fixture_t* const self)
     self->now                              = 1000000;
     self->rand_state                       = UINT64_C(0xFEEDFACECAFEBEEF);
     self->fail_after                       = SIZE_MAX;
+    self->log_timeout                      = 15U;
     self->cy                               = cy_new(&self->platform, cy_str("home"), cy_str(""));
     TEST_ASSERT_NOT_NULL(self->cy);
 }
@@ -210,6 +213,8 @@ static inline void inject_message_from(msg_fixture_t* const    self,
 {
     byte_t wire[HEADER_BYTES + 4U];
     make_message_header(wire, reliable ? header_msg_rel : header_msg_be, tag, topic->hash);
+    wire[1] = (byte_t)((wire[1] & 0x3FU) | (byte_t)(self->log_timeout << 6U));
+    wire[2] = (byte_t)((wire[2] & 0xFCU) | (self->log_timeout >> 2U));
     wire[3] = 0xFF; // lage=-1
     (void)serialize_u32(&wire[4], topic->evictions);
     wire[HEADER_BYTES + 0U] = marker;
@@ -245,10 +250,21 @@ static inline cy_tree_t* find_reordering_state(subscriber_t* const sub,
     return cavl2_find(sub->index_reordering_by_remote_id, &key, reordering_cavl_compare);
 }
 
-static inline dedup_t* find_dedup(cy_topic_t* const topic, const uint64_t remote_id)
+static inline session_t* find_session(const cy_topic_t* const topic, const uint64_t remote_id)
 {
-    return CAVL2_TO_OWNER(
-      cavl2_find(topic->sub_index_dedup_by_remote_id, &remote_id, dedup_cavl_compare), dedup_t, index_remote_id);
+    return (session_t*)cavl2_find(topic->sub_log.logs, &remote_id, session_cavl_compare);
+}
+
+// True if the message is in the log.
+static inline bool is_accepted(const cy_topic_t* const topic, const uint64_t remote_id, const uint64_t tag)
+{
+    return rxlog_test(rxlog_find(&topic->sub_log, (rxlog_t*)find_session(topic, remote_id), tag), tag);
+}
+
+// How long the state of a session is kept after the last message with the given log-timeout.
+static inline cy_us_t session_lifetime(const byte_t log_timeout)
+{
+    return ((2LL << log_timeout) * MEGA) + SESSION_LIFETIME_us;
 }
 
 // Number of captured ACK/NACK frames carrying the given tag.

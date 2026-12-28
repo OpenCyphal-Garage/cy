@@ -25,7 +25,7 @@ static unsigned char compute_log_seqno(const uint64_t tag)
 {
     const uint64_t seqno = tag + (UINT64_C(1) << 32U);
     unsigned char  out   = 0U;
-    while ((out < 63U) && (seqno >= ((UINT64_C(2) << out) - 1U))) {
+    while ((out < 48U) && (seqno >= ((UINT64_C(2) << out) - 1U))) {
         out++;
     }
     return out;

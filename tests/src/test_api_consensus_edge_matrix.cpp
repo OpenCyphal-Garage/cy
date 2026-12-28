@@ -351,6 +351,15 @@ void test_api_consensus_edge_implicit_topic_expiry_large_time_jump_with_ordered_
     e2e::sim_net_t net{};
     TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init_ex(net, cfg));
 
+    cy_publisher_t* const pub = cy_advertise(e2e::sim_net_cy(net, publisher_node), cy_str(topic_name));
+    TEST_ASSERT_NOT_NULL(pub);
+    const std::uint64_t topic_hash = cy_topic_hash(cy_publisher_topic(pub));
+
+    // The first message is not seen by the subscriber, so it waits for it when the second one arrives.
+    cy_us_t now = 0;
+    publish_best_effort(pub, publisher_id, 0U, now);
+    e2e::drive_for_all(net, now, 200'000, step_us);
+
     arrival_capture_t capture{};
 
     cy_future_t* const sub = cy_subscribe_ordered(
@@ -361,11 +370,6 @@ void test_api_consensus_edge_implicit_topic_expiry_large_time_jump_with_ordered_
     cy_future_context_set(sub, ctx);
     cy_future_callback_set(sub, on_arrival_capture);
 
-    cy_publisher_t* const pub = cy_advertise(e2e::sim_net_cy(net, publisher_node), cy_str(topic_name));
-    TEST_ASSERT_NOT_NULL(pub);
-    const std::uint64_t topic_hash = cy_topic_hash(cy_publisher_topic(pub));
-
-    cy_us_t now = 0;
     e2e::drive_for_all(net, now, 200'000, step_us);
     e2e::set_now_all(net, now);
     publish_best_effort(pub, publisher_id, 1U, now);
@@ -380,13 +384,16 @@ void test_api_consensus_edge_implicit_topic_expiry_large_time_jump_with_ordered_
     cy_unadvertise(pub);
     e2e::drive_for_all(net, now, 10'000, step_us);
 
-    // Adversarial jump: advance directly beyond implicit timeout in one spin.
+    // Adversarial jump: advance directly beyond implicit timeout in one spin. The message is still held.
     now += expiry_timeout_us + 5'000'000;
-    e2e::set_now_all(net, now);
-    TEST_ASSERT_EQUAL_INT(CY_OK, e2e::drive_round_all(net, now));
+    e2e::drive_for_all(net, now, 50'000, step_us);
+    TEST_ASSERT_EQUAL_size_t(0U, capture.samples.size());
+    TEST_ASSERT_TRUE(topic_exists_by_hash_iter(e2e::sim_net_cy(net, subscriber_node), topic_hash));
 
-    // Retiring the topic should decouple and flush the queued ordered state via reordering_eject_all().
-    TEST_ASSERT_TRUE(count_by_publisher(capture, publisher_id) > 0U);
+    // Same but beyond the reordering window. The topic is no longer needed once the message is delivered.
+    now += 100'000'000;
+    e2e::drive_for_all(net, now, 50'000, step_us);
+    TEST_ASSERT_EQUAL_size_t(1U, count_by_publisher(capture, publisher_id));
     TEST_ASSERT_FALSE(topic_exists_by_hash_iter(e2e::sim_net_cy(net, subscriber_node), topic_hash));
     cleanup_case(net, now, { sub }, {});
 }

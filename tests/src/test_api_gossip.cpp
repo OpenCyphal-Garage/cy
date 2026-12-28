@@ -617,10 +617,10 @@ void assert_only_capture_is_broadcast_gossip(const test_platform_t& platform,
 void assert_topic_expires_at(test_platform_t& p, const std::uint64_t hash, const cy_us_t at)
 {
     p.now = at - 1'000'000;
-    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    spin_for(p, 10'000); // The topics are visited one at a time.
     TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(p.cy, hash));
     p.now = at + 1'000'000;
-    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(p.cy));
+    spin_for(p, 10'000);
     TEST_ASSERT_NULL(cy_topic_find_by_hash(p.cy, hash));
 }
 

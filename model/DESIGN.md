@@ -256,13 +256,19 @@ Currently, the name has to be non-empty. Empty-name scouts are reserved for futu
 
 ### Retransmissions
 
-A reliable message or response is retransmitted until it is acknowledged, or until there is no time left for another attempt before the deadline. The acknowledgement may be lost as well, so the receiver has to keep a log of what it has accepted recently in order to recognize duplicates. The log is finite, so a retransmission may arrive when the receiver can no longer tell if it has accepted the original. This takes many newer transmissions in between, so it mostly happens after a temporary loss of connectivity.
+A reliable message or response is retransmitted until it is acknowledged, or until there is no time left for another attempt before the deadline. The acknowledgement may be lost as well, so the receiver has to keep a log of what it has accepted in order to recognize duplicates.
 
-The guiding principle is that nodes should assume as little as possible about each other. The length of the log and even its kind are private to each node.
+The guiding principle is that nodes should assume as little as possible about each other. A receiver cannot know for how long a retransmission may still arrive. If it guesses, it either forgets too early, so the same message is delivered twice, or it has to refuse whatever it is not sure about, so messages are lost. Therefore, publishers state what their subscribers would otherwise have to guess: how many messages they have published, for how long they may still retransmit, and which messages are finished; see the headers above. With this information, nothing is forgotten before it is safe, so what is not in the log is always new. A message is delivered once, or it is not acknowledged.
 
 The interval between the attempts grows exponentially, but not beyond a limit. Without it, the last attempt could take place long before the deadline, so the message would be lost if the remote becomes reachable again later than that. The limit also bounds the delay after the remote becomes reachable again. The price is more useless traffic while it is not. An attempt is aborted when the next one is due, so the limit also bounds the time that a message may take to transmit, except for the last attempt, which can take all of the remaining time; this is why there is no single value that fits every application, and the limit can be changed per node and per publisher.
 
-The log is discarded if nothing is heard from the remote for a long time. If the connectivity is lost for longer than that, then a message whose acknowledgement was lost may be delivered again. On the other hand, the logs of the remotes that are gone for good and of the completed requests are kept for this long too, so this is a tradeoff between correctness and memory. Implicit topics expire after the same time, because the logs belong to a topic and cannot outlive it. A restart of the remote is not detected by a timeout, see below.
+#### Log
+
+The log is a set of numbers, such as the tags of messages. It grows on demand: a small bitmap block is allocated for each group of adjacent numbers once one of them is accepted. If a group is complete, its block is merged with the next one. Hence, without losses, the log takes a constant amount of memory regardless of how many messages are received. After a temporary loss of connectivity, the messages that were published in the meantime and those that are published afterward arrive at the same time, so the log grows in proportion to the number of pending messages until all of them are received.
+
+There is no limit on the size of the log because it is known when each block can be released: when its messages are finished, or when the announced time is over. When the sender stops transmitting, there may still be copies in transit. The longest transit time is the only thing that the receiver has to assume, so it is configurable.
+
+If there is no memory for another block, the message is ignored, so it will be retransmitted, and there may be enough memory by then.
 
 #### Responses
 
@@ -284,11 +290,15 @@ A server could save some traffic by not retrying the responses that the client i
 
 #### Messages
 
-A subscriber does not reply to a message that is older than its log, for the same reason: it cannot tell if it is a duplicate. Delivering it could mean that the application receives the same message twice, possibly minutes apart, which would violate the at-most-once guarantee without anyone noticing. Refusing it means that this subscriber may lose the message, but at least it does not mislead the publisher by acknowledging it.
+A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, the time when it expires, and what is known about the first tag of the publisher. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new, but they may close the gaps in the log between the reliable ones.
 
-Thus, a lost message can only be recovered until the subscriber receives a message that is newer by the length of the log or more. The higher the message rate, the shorter the time that the log covers. Therefore, long delivery deadlines are of little help on high-rate topics.
+A publisher that has restarted starts with an unrelated tag, because the tags are initialized randomly. Each message tells approximately how many others precede it, which gives a range for the first tag. Every message narrows this range down. If there is no overlap, the message belongs to another session, so the state is replaced with a new one. No timeouts are involved, and since the tags are 64 bits wide, a restart practically cannot go unnoticed.
 
-A publisher that has restarted also starts with an unrelated tag, because the tags are initialized randomly. A tag that is far behind the last seen one is therefore considered a new session instead of an old message. The threshold is a compromise between recognizing very old messages and the probability of ignoring a publisher that has just restarted, which is negligible because the tags are 64 bits wide.
+Ordered subscribers depend on the same state. Each of them only adds a buffer for the messages that have arrived too early, and the last tag that it has delivered. If the state is replaced, the messages in the buffer are delivered before those of the new session. If the range shows that nothing precedes a message, it is delivered at once; otherwise, a subscriber that has just joined cannot know if the first message that it receives has overtaken others.
+
+A message that is still in transit while its publisher restarts may arrive after those of the new session, so it replaces their state. A potential improvement is to remember the range of the previous session and its expiration, and ignore the messages from there.
+
+If there are no subscribers anymore, the log is only used to acknowledge the retransmissions of the messages that were accepted earlier. The messages that arrive then do not affect its expiration, because the topic cannot be removed until then.
 
 The publisher does not give up on a message until the deadline, unless it is about to reach this threshold (with a margin because newer messages may overtake a retransmission), because it does not know which messages are still remembered by which subscriber. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes even more losses.
 
@@ -328,8 +338,8 @@ Also, the library has to manage the lifetime of subscriptions created automatica
 such subscriptions and their topics are called "implicit" and they expire automatically when there is no
 activity for a certain large predefined timeout.
 A topic also becomes implicit once it has neither local publishers nor verbatim subscribers left. The timeout is counted
-anew from that moment, because the state is still needed to acknowledge retransmissions and in case the topic is
-advertised or subscribed to again soon. Unless there is a matching pattern subscriber, network activity does not
+anew from that moment in case the topic is advertised or subscribed to again soon. The logs belong to the topic, so it is
+also kept for as long as any of them is needed. Unless there is a matching pattern subscriber, network activity does not
 postpone the expiration, so the retention of unused topics is bounded. Adding a pattern subscriber does not restart
 the timeout by itself; the network activity that follows, such as the scout responses, does.
 

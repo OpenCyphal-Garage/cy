@@ -14,13 +14,37 @@ Anything that is neither listed here nor documented in the API is a defect and s
 
 Unless noted otherwise, the publisher finds out because the message is not acknowledged. If there are several subscribers, it only finds out if none of them has acknowledged the message.
 
-### ⚖️ Retry older than the log
+### ⛔ Lack of memory
 
-A lost message or response cannot be recovered once the receiver has seen a reliable one from the same sender that is newer by the length of the log or more, even if that one had to be dropped due to lack of memory. Best-effort messages on the same topic count towards the difference.
+A message is lost if the subscriber does not have enough memory to remember that it has accepted it at any time until the deadline.
 
-_Example_: 10 messages per second are published with a deadline of 10 minutes, and the connection is lost for 5 minutes. When it is restored, some of the retries arrive after much newer messages, so they are refused.
+_Example_: all memory is used by the application, and the deadline is one second.
 
-_Why accepted_: the receiver no longer knows if it has already accepted the message, and delivering it twice is worse than losing it. A longer log takes more memory for every remote.
+_Why accepted_: otherwise, the message could be delivered again when it is retransmitted.
+
+### 🪐 Overtaken message to an unknown subscriber
+
+If a message has been acknowledged by all subscribers that the publisher knows, it tells everyone that the message is finished. A subscriber that the publisher does not know yet ignores the message if it arrives after many newer ones.
+
+_Example_: 2000 messages per second are published. One of them is delayed by 200 ms on its way to a subscriber that has just joined, whereas the other subscriber has already acknowledged it.
+
+_Why accepted_: the publisher does not wait for unknown subscribers anyway. If the message had been lost instead of delayed, it would not have been retransmitted.
+
+### 🪐 Millions of newer messages
+
+A message can only be recovered until a very large number of newer messages have been published on the topic, because the publisher cannot express larger distances.
+
+_Example_: 10000 messages per second are published with a deadline of 10 minutes, and the connection is lost for 8 minutes. The first messages that are published after the loss of the connection are not delivered.
+
+_Why accepted_: the publisher and the subscribers have to remember all pending messages, so this is only relevant if there are gigabytes of memory.
+
+### ⚖️ Retry of a response older than the log
+
+A lost response cannot be recovered once the client has seen a reliable one from the same server that is newer by the length of the log or more, even if that one had to be dropped due to lack of memory.
+
+_Example_: 10 responses per second are sent with a deadline of 10 minutes, and the connection is lost for 5 minutes. When it is restored, some of the retries arrive after much newer responses, so they are refused.
+
+_Why accepted_: the client no longer knows if it has already accepted the response, and delivering it twice is worse than losing it. A longer log takes more memory for every remote.
 
 ### 🪐 Too many newer messages
 
@@ -48,13 +72,29 @@ _Why accepted_: the copies sent via the redundant interfaces may be delayed rela
 
 ## Message duplication
 
-### ⚖️ Long loss of connectivity
+### ⛔ Transit longer than expected
 
-A message is delivered twice if its acknowledgment is lost and the next retry arrives after a long silence, because the log has been discarded by then.
+A message may be delivered twice if one of its copies arrives after a delay that is longer than the configured maximum. Ordered subscribers may deliver it after a newer one.
 
-_Example_: the connection is lost right after a message with a deadline of 15 minutes is delivered, and is restored 11 minutes later.
+_Example_: a node has a redundant interface that is disconnected. The driver keeps a message for 10 minutes until the interface is connected again, although the deadline has passed. In the meantime, the message is delivered via the other interface, and the publisher goes silent.
 
-_Why accepted_: the logs of the remotes that are gone for good have to be discarded at some point to keep the memory usage bounded.
+_Why accepted_: the subscriber has to forget the message at some point. The maximum can be configured.
+
+### 🪐 Extremely long deadline
+
+The publisher cannot announce more than several hours. If the deadline is later than that and nothing is received from the publisher for that long, then a message whose acknowledgment is lost is delivered again. Ordered subscribers may deliver it after a newer one.
+
+_Example_: the deadline is 2 days, and the connection is lost for 20 hours right after the message is delivered.
+
+_Why accepted_: the announced time could be longer, but then a publisher that is gone for good would be remembered for days.
+
+### 🪐 Restart of the publisher
+
+If a message from before the restart of the publisher arrives after the first messages from after the restart, then either of them may be delivered twice if their acknowledgments are lost. Ordered subscribers may deliver them in the wrong order.
+
+_Example_: a publisher restarts within a second. One of its last messages is delayed in a redundant network by two seconds.
+
+_Why accepted_: it takes an unusual delay in addition to a very fast restart. The subscribers could remember the previous session as well, but this would add complexity to the reception of every message.
 
 ### ⛔ Change of the CAN node-ID
 
@@ -63,16 +103,6 @@ A message is delivered twice if its acknowledgment is lost and the publisher cha
 _Example_: a new node joins the bus with the node-ID that is already used by the publisher, so the publisher chooses another one.
 
 _Why accepted_: the node-ID is the only identity that a CAN transfer carries, so the publisher appears to be a new node. Cyphal/UDP is not affected.
-
-## Message reordering
-
-### 🪐 Expiration of the ordering state
-
-An ordered subscriber may deliver a message after a newer one if no new messages arrive from the publisher for a long time, because it no longer remembers which message was delivered last.
-
-_Example_: message 2 is delivered while message 1 is lost, and then the publisher goes silent. All retries of message 1 are lost for 10 minutes, and the next one gets through.
-
-_Why accepted_: same as for duplication after a long loss of connectivity. Retries of other messages only prolong the state if they reach the ordered subscriber; the ones that are behind the log or recognized as duplicates are dropped before that. Changing that would complicate the reception of every message to cover only a small part of such cases.
 
 ## False success
 

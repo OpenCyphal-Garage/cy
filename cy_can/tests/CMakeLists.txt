@@ -91,6 +91,7 @@ target_compile_definitions(test_api_can_spin PRIVATE CY_CAN_NONBLOCKING_SPIN_LIM
 cy_can_add_test(test_api_can_redundancy_lifecycle test_api_can_redundancy_lifecycle.c)
 cy_can_add_test(test_api_can_tombstone_revival test_api_can_tombstone_revival.c)
 cy_can_add_test(test_api_can_failures test_api_can_failures.c)
+cy_can_add_test(test_api_can_sessions test_api_can_sessions.c)
 cy_can_add_test(test_intrusive_can_phony_header test_intrusive_can_phony_header.c)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
