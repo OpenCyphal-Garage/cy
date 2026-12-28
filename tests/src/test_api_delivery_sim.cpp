@@ -424,9 +424,9 @@ extern "C" void on_responded(cy_future_t* const future)
         response_t& rec           = self.sim->responses.at(self.responses.at(future));
         rec.success               = cy_future_error(future) == CY_OK;
         rec.nack                  = cy_future_error(future) == CY_ERR_NACK;
-        const record_t& request   = self.sim->records.at(rec.request);
-        const bool      restarted = self.sim->nodes.at(request.node)->session != request.session;
-        if (rec.nack && !restarted && (rec.received || request.open)) {
+        const record_t& req       = self.sim->records.at(rec.request);
+        const bool      restarted = self.sim->nodes.at(req.node)->session != req.session;
+        if (rec.nack && !restarted && (rec.received || req.open)) {
             self.sim->fail("response " + std::to_string(self.responses.at(future)) + " mistakenly rejected");
         }
         self.responses.erase(future);
