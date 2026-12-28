@@ -3463,12 +3463,12 @@ static bool on_message(cy_t* const           cy,
 
     // Without subscribers we cannot accept, so we only re-ack the messages accepted earlier in case our acks got lost.
     // The state must not be prolonged, otherwise the remotes could keep unused topics forever.
-    bool subscribed = false;
-    bool ordered    = false;
+    bool    subscribed = false;
+    cy_us_t window     = -1; // The longest reordering window; negative if there are no ordered subscribers.
     for (const cy_topic_coupling_t* cpl = topic->couplings; cpl != NULL; cpl = cpl->next) {
         for (const subscriber_t* sub = cpl->root->head; sub != NULL; sub = sub->next) {
             subscribed = subscribed || !sub->disposed;
-            ordered    = ordered || (!sub->disposed && (sub->params.reordering_window >= 0));
+            window     = sub->disposed ? window : later(window, sub->params.reordering_window);
         }
     }
     if (!subscribed) {
@@ -3476,7 +3476,8 @@ static bool on_message(cy_t* const           cy,
     }
 
     // Best-effort messages are never retransmitted, so they are always new, but they update the state like all others.
-    const cy_us_t  dead_at = rxlog_expiration(now, log_timeout);
+    const bool     ordered = window >= 0;
+    const cy_us_t  dead_at = rxlog_expiration(now, log_timeout) + later(window, 0);
     const uint64_t mark    = tag - (256ULL << (2U * log_backlog)) + 1U;
     if (self != known) { // The remote has restarted.
         session_discard(topic, known);
@@ -3566,9 +3567,6 @@ static bool on_message(cy_t* const           cy,
                         // future. But the reality is that RELIABLE delivery where acknowledgements are semantically
                         // significant to the application is rarely used with ORDERED subscribers.
                         acknowledge = true;
-                    }
-                    if (rr->interned_count > 0) { // The state must not expire while messages are held.
-                        self->log.dead_at = later(self->log.dead_at, now + sub->params.reordering_window);
                     }
                 } else if (ordered || (self != NULL)) { // Otherwise, sub has just been created by one of the callbacks.
                     ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);

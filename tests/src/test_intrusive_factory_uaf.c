@@ -27,7 +27,7 @@ static void test_session_cleanup_during_insert(void)
     for (size_t i = 0; i < n_remotes; i++) { // all entries present before staleness
         TEST_ASSERT_NOT_NULL(find_session(topic, remotes[i]));
     }
-    fix.now += session_lifetime(15U) + 1; // Let every entry expire.
+    fix.now += session_lifetime(15U, 0) + 1; // Let every entry expire.
 
     // Reliable messages from a brand-new remote drive the insert and the cleanup.
     const uint64_t new_remote = 999U;
@@ -74,7 +74,7 @@ static void test_reordering_cleanup_during_insert(void)
     }
 
     // Let every session expire (no spin -> poll() does not pre-sweep).
-    fix.now += session_lifetime(15U) + 1;
+    fix.now += session_lifetime(15U, 50 * KILO) + 1;
 
     const uint64_t new_remote = 999U;
     for (size_t i = 0; i <= (n_remotes / RXLOG_CLEANUP_VISITS); i++) {

@@ -390,7 +390,13 @@ void test_api_consensus_edge_implicit_topic_expiry_large_time_jump_with_ordered_
     TEST_ASSERT_EQUAL_size_t(0U, capture.samples.size());
     TEST_ASSERT_TRUE(topic_exists_by_hash_iter(e2e::sim_net_cy(net, subscriber_node), topic_hash));
 
-    // Same but beyond the reordering window. The topic is no longer needed once the message is delivered.
+    // Same but beyond the reordering window. The state is still needed because there may be older messages in transit.
+    now += 100'000'000;
+    e2e::drive_for_all(net, now, 50'000, step_us);
+    TEST_ASSERT_EQUAL_size_t(1U, count_by_publisher(capture, publisher_id));
+    TEST_ASSERT_TRUE(topic_exists_by_hash_iter(e2e::sim_net_cy(net, subscriber_node), topic_hash));
+
+    // The state has expired, so the topic is no longer needed.
     now += 100'000'000;
     e2e::drive_for_all(net, now, 50'000, step_us);
     TEST_ASSERT_EQUAL_size_t(1U, count_by_publisher(capture, publisher_id));

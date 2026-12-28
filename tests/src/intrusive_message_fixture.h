@@ -259,9 +259,10 @@ static inline bool is_accepted(const cy_topic_t* const topic, const uint64_t rem
 }
 
 // How long the state of a session is kept after the last message with the given log-timeout.
-static inline cy_us_t session_lifetime(const byte_t log_timeout)
+// The reordering window is zero if there are no ordered subscribers.
+static inline cy_us_t session_lifetime(const byte_t log_timeout, const cy_us_t reordering_window)
 {
-    return ((2LL << log_timeout) * MEGA) + CY_CONFIG_TRANSIT_MAX_us;
+    return ((2LL << log_timeout) * MEGA) + CY_CONFIG_TRANSIT_MAX_us + reordering_window;
 }
 
 // Number of captured ACK/NACK frames carrying the given tag.

@@ -187,7 +187,8 @@ static void test_reliable_reordering_self_disposal_no_false_ack(void)
 
     cy_future_callback_set(sub, cy_future_destroy); // auto-dispose on first delivery
 
-    fix.now += session_lifetime(15U) + 1; // let the session expire without spinning, so its slot stays interned
+    fix.now +=
+      session_lifetime(15U, 50 * KILO) + 1; // let the session expire without spinning, so its slot stays interned
 
     // Remote B (reliable): the cleanup ejects A's slot -> delivery -> callback disposes sub. B must not be
     // acked.
@@ -280,7 +281,7 @@ static void test_empty_session_reaped(void)
     TEST_ASSERT_NULL(topic->sub_log.blocks);
 
     // Let it expire, then any later receive drives the cleanup.
-    fix.now += session_lifetime(15U) + 1;
+    fix.now += session_lifetime(15U, 100 * KILO) + 1;
     inject_message_from(&fix, topic, UINT64_C(0xF00D), true, 2000U, 20U);
     TEST_ASSERT_NULL(find_session(topic, remote));
     TEST_ASSERT_NOT_NULL(subr->index_reordering_by_session); // Only that of the other remote.
@@ -316,7 +317,7 @@ static void test_reliable_late_retransmit_never_resurrected(void)
     // longer than the lifetime. Every retransmit must be refused: no ack, no delivery.
     const uint64_t tag_stale = 995U;
     for (size_t i = 0U; i < 8U; i++) {
-        fix.now += session_lifetime(0U) - (200 * KILO);
+        fix.now += session_lifetime(0U, 100 * KILO) - (200 * KILO);
         inject_message(&fix, topic, true, tag_stale, 99U);
         TEST_ASSERT_EQUAL_size_t(0U, count_acks_with_tag(&fix, tag_stale));
         TEST_ASSERT_EQUAL_UINT64(3U, cy_arrival_count(sub));
