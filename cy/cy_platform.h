@@ -123,12 +123,9 @@ struct cy_platform_t
 };
 
 /// Identifies a remote node that originated a message along with the information needed to send a response if needed.
-/// All messages from the same remote-ID on a topic are expected to come from one publishing node that numbers them
-/// using one tag counter. The platform layer may use more than one remote-ID per node if necessary to meet this
-/// requirement.
 typedef struct cy_lane_t
 {
-    uint64_t             id;   ///< The remote-ID, unique within the network.
+    uint64_t             id;   ///< Uniquely identifies the remote node within the network.
     cy_unicast_context_t ctx;  ///< Transport-specific metadata needed to send a unicast message to this remote.
     cy_prio_t            prio; ///< Stored here to allow rx/tx priority matching.
 } cy_lane_t;

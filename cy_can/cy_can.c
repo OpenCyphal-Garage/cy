@@ -28,7 +28,7 @@
 /// Service-ID reserved for v1.1 unicast transfers over Cyphal/CAN.
 #define UNICAST_SERVICE_ID 511U
 
-/// Added to the remote-ID of the headerless messages, see cy_can.h.
+/// Compatibility mode: added to the node-ID to obtain the remote-ID of the messages without a header, see cy_can.h.
 #define REMOTE_ID_HEADERLESS 256U
 
 #ifndef CY_CAN_NONBLOCKING_SPIN_LIMIT
