@@ -9,12 +9,12 @@ static const cy_us_t spin_slice_us = (cy_us_t)10000;
 
 enum
 {
-    MESSAGE_CAPACITY = 256
+    message_capacity = 256
 };
 
 typedef struct
 {
-    uint8_t  received[MESSAGE_CAPACITY]; // How many times each one of them.
+    uint8_t  received[message_capacity]; // How many times each one of them.
     size_t   total;
     size_t   inversions; // How many reliable messages have arrived after a newer reliable one.
     int      last_reliable;

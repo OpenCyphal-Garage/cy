@@ -1,4 +1,3 @@
-#define CY_CONFIG_REQUEST_ACK_RETENTION_us 7000000LL
 #include <cy.c> // NOLINT(bugprone-suspicious-include)
 #include <unity.h>
 #include "guarded_heap.h"
@@ -939,14 +938,14 @@ static void test_first_responses_share_memory(void)
 {
     enum
     {
-        COUNT = 10000
+        request_count = 10000
     };
     static const uint64_t baselines[] = { 0U, 1000U, UINT64_MAX - 5000U };
     for (size_t b = 0U; b < (sizeof(baselines) / sizeof(baselines[0])); b++) {
         fixture_t fixture;
         fixture_init(&fixture);
         cy_topic_t topic;
-        for (uint64_t i = 0U; i < COUNT; i++) {
+        for (uint64_t i = 0U; i < request_count; i++) {
             const uint64_t    tag  = baselines[b] + i;
             rxlog_set_t       log  = (i > 0U) ? topic.request_log : (rxlog_set_t){ 0 };
             request_future_t* fut  = make_request_future(&fixture, &topic, tag, 20000); // Resets the topic.
@@ -960,7 +959,7 @@ static void test_first_responses_share_memory(void)
             cy_future_destroy(&fut->base);
             TEST_ASSERT_TRUE(guarded_heap_allocated_fragments(&fixture.heap) <= 4U); // Two logs, one block each.
         }
-        for (uint64_t i = 0U; i < COUNT; i++) {
+        for (uint64_t i = 0U; i < request_count; i++) {
             TEST_ASSERT_TRUE(respond_with_timeout(&fixture, &topic, NULL, baselines[b] + i, 1U, 0U, true, 0U));
             TEST_ASSERT_FALSE(respond_with_timeout(&fixture, &topic, NULL, baselines[b] + i, 2U, 0U, true, 0U));
             TEST_ASSERT_FALSE(respond_with_timeout(&fixture, &topic, NULL, baselines[b] + i, 1U, 1U, true, 0U));
@@ -977,9 +976,9 @@ static void test_long_stream_reaches_steady_state(void)
 {
     enum
     {
-        ALL_RELIABLE,
-        MIXED,
-        LOSSY,
+        all_reliable,
+        mixed,
+        lossy,
         MODE_COUNT
     };
     for (int mode = 0; mode < MODE_COUNT; mode++) {
@@ -992,11 +991,11 @@ static void test_long_stream_reaches_steady_state(void)
         const uint64_t    iterations = 20 * (uint64_t)lifetime;
         for (uint64_t i = 0U; i < iterations; i++) {
             fixture.now += period;
-            const bool special = ((i % RXLOG_BLOCK_BITS) == 50U) && (mode != ALL_RELIABLE);
-            if (!special || (mode == MIXED)) {
+            const bool special = ((i % RXLOG_BLOCK_BITS) == 50U) && (mode != all_reliable);
+            if (!special || (mode == mixed)) {
                 TEST_ASSERT_TRUE(respond(&fixture, fut, 7U, i, !special));
             }
-            const size_t limit = 2U + ((mode == LOSSY) ? (2U * (lifetime / RXLOG_BLOCK_BITS)) : 0U);
+            const size_t limit = 2U + ((mode == lossy) ? (2U * (lifetime / RXLOG_BLOCK_BITS)) : 0U);
             TEST_ASSERT_TRUE(cavl_count(topic.request_log.blocks) <= limit);
         }
         cy_future_destroy(&fut->base);

@@ -84,26 +84,27 @@ static void test_rxlog_complete_blocks_are_merged(void)
 {
     enum
     {
-        COUNT = 1280 // Ten blocks.
+        number_count = 1280 // Ten blocks.
     };
-    static const uint64_t origins[] = { 0U, 1U, 12345U, UINT64_MAX - (COUNT / 2U), UINT64_MAX - 5U };
+    static const uint64_t origins[] = { 0U, 1U, 12345U, UINT64_MAX - (number_count / 2U), UINT64_MAX - 5U };
     for (size_t k = 0U; k < (sizeof(origins) / sizeof(origins[0])); k++) {
         for (int order = 0; order < 3; order++) {
             fixture_t   fix;
             rxlog_set_t set = { 0 };
             fixture_init(&fix, 1U);
             rxlog_t* const log = log_new(&fix, &set, 1U, origins[k]);
-            for (uint64_t i = 0U; i < COUNT; i++) {
-                const uint64_t ix = (order == 0) ? i : ((order == 1) ? (COUNT - 1U - i) : ((i * 7U) % COUNT));
+            for (uint64_t i = 0U; i < number_count; i++) {
+                const uint64_t ix =
+                  (order == 0) ? i : ((order == 1) ? (number_count - 1U - i) : ((i * 7U) % number_count));
                 TEST_ASSERT_TRUE(accept(&fix, &set, log, origins[k] + ix, 1000));
             }
             const bool aligned = (origins[k] % RXLOG_BLOCK_BITS) == 0U;
             TEST_ASSERT_EQUAL_size_t(aligned ? 1U : 2U, count_blocks(&set)); // The first one lacks a few numbers.
-            for (uint64_t i = 0U; i < COUNT; i++) {
+            for (uint64_t i = 0U; i < number_count; i++) {
                 TEST_ASSERT_TRUE(rxlog_test(rxlog_find(&set, log, origins[k] + i), origins[k] + i));
             }
             TEST_ASSERT_FALSE(rxlog_test(rxlog_find(&set, log, origins[k] - 1U), origins[k] - 1U));
-            TEST_ASSERT_FALSE(rxlog_test(rxlog_find(&set, log, origins[k] + COUNT), origins[k] + COUNT));
+            TEST_ASSERT_FALSE(rxlog_test(rxlog_find(&set, log, origins[k] + number_count), origins[k] + number_count));
             rxlog_destroy_all(&fix.cy, &set);
             TEST_ASSERT_TRUE(rxlog_is_empty(&set));
             fixture_deinit(&fix);
@@ -189,39 +190,39 @@ static void test_rxlog_cleanup_is_iterative(void)
 {
     enum
     {
-        LOGS   = 5,
-        BLOCKS = 200
+        log_count   = 5,
+        block_count = 200
     };
     fixture_t   fix;
     rxlog_set_t set = { 0 };
     fixture_init(&fix, 3U);
-    rxlog_t* logs[LOGS] = { 0 };
-    for (uint64_t i = 0U; i < LOGS; i++) {
+    rxlog_t* logs[log_count] = { 0 };
+    for (uint64_t i = 0U; i < log_count; i++) {
         logs[i] = log_new(&fix, &set, i, 0U);
-        for (uint64_t b = 0U; b < BLOCKS; b++) { // Every other one is long-lived.
+        for (uint64_t b = 0U; b < block_count; b++) { // Every other one is long-lived.
             TEST_ASSERT_TRUE(accept(&fix, &set, logs[i], b * 1000U, ((b % 2U) == 0U) ? 1000 : 1000000));
         }
     }
     const size_t fragments = guarded_heap_allocated_fragments(&fix.heap);
-    TEST_ASSERT_EQUAL_size_t((size_t)LOGS * (1U + BLOCKS), fragments);
+    TEST_ASSERT_EQUAL_size_t((size_t)log_count * (1U + block_count), fragments);
 
     // The mark jumps ahead over all blocks of one log except one; another log is discarded.
     logs[0]->mark = 199000U;
     rxlog_discard(&fix.cy, &set, logs[1]);
     TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&fix.heap)); // Nothing is released at once.
     size_t calls = 0U;
-    for (size_t now = fragments; calls < ((LOGS * BLOCKS) / RXLOG_CLEANUP_VISITS); calls++) {
+    for (size_t now = fragments; calls < ((log_count * block_count) / RXLOG_CLEANUP_VISITS); calls++) {
         rxlog_clean_blocks(&fix.cy, &set, 2000);
         const size_t next = guarded_heap_allocated_fragments(&fix.heap);
         TEST_ASSERT_TRUE((now - next) <= (RXLOG_CLEANUP_VISITS + 1U)); // Plus the discarded log itself.
         now = next;
     }
-    TEST_ASSERT_EQUAL_size_t(1U + ((LOGS - 2U) * (BLOCKS / 2U)), count_blocks(&set));
-    TEST_ASSERT_EQUAL_size_t(1U + ((LOGS - 2U) * (BLOCKS / 2U)) + (LOGS - 1U),
+    TEST_ASSERT_EQUAL_size_t(1U + ((log_count - 2U) * (block_count / 2U)), count_blocks(&set));
+    TEST_ASSERT_EQUAL_size_t(1U + ((log_count - 2U) * (block_count / 2U)) + (log_count - 1U),
                              guarded_heap_allocated_fragments(&fix.heap));
-    for (size_t i = 0U; i < LOGS; i++) {
-        for (uint64_t b = 0U; (i != 1U) && (b < BLOCKS); b++) {
-            const bool expect = (i == 0U) ? (b == (BLOCKS - 1U)) : ((b % 2U) == 1U);
+    for (size_t i = 0U; i < log_count; i++) {
+        for (uint64_t b = 0U; (i != 1U) && (b < block_count); b++) {
+            const bool expect = (i == 0U) ? (b == (block_count - 1U)) : ((b % 2U) == 1U);
             TEST_ASSERT_EQUAL(expect, rxlog_test(rxlog_find(&set, logs[i], b * 1000U), b * 1000U));
         }
     }
@@ -233,8 +234,8 @@ static void test_rxlog_cleanup_is_iterative(void)
 
 enum
 {
-    MODEL_LOGS    = 3,
-    MODEL_NUMBERS = 4096
+    model_logs    = 3,
+    model_numbers = 4096
 };
 
 /// What must be remembered. Zero expiration time means that the number is not accepted.
@@ -243,15 +244,15 @@ typedef struct
     rxlog_t* log;
     uint64_t origin;
     uint64_t mark; ///< Relative to the origin.
-    cy_us_t  dead_at[MODEL_NUMBERS];
+    cy_us_t  dead_at[model_numbers];
 } model_log_t;
 
 /// Whatever is accepted and still needed must be found, and whatever has never been accepted must not be found.
 static void model_check(const rxlog_set_t* const set, const model_log_t* const logs, const cy_us_t now)
 {
-    for (size_t i = 0U; i < MODEL_LOGS; i++) {
+    for (size_t i = 0U; i < model_logs; i++) {
         if (logs[i].log != NULL) {
-            for (uint64_t k = 0U; k < MODEL_NUMBERS; k++) {
+            for (uint64_t k = 0U; k < model_numbers; k++) {
                 const uint64_t number = logs[i].origin + k;
                 const bool     found  = rxlog_test(rxlog_find(set, logs[i].log, number), number);
                 const cy_us_t  dead   = logs[i].dead_at[k];
@@ -269,7 +270,7 @@ static void model_check(const rxlog_set_t* const set, const model_log_t* const l
         TEST_ASSERT_TRUE((block->log->dead_at == BIG_BANG) || (block->log->dead_at >= block->dead_at));
         if ((previous != NULL) && (previous->log == block->log)) {
             const uint64_t distance = (block->first - previous->first) / RXLOG_BLOCK_BITS;
-            TEST_ASSERT_TRUE((distance > block->run) && (distance < MODEL_NUMBERS));
+            TEST_ASSERT_TRUE((distance > block->run) && (distance < model_numbers));
             const bool complete = (previous->bitmap[0] & previous->bitmap[1]) == UINT64_MAX;
             TEST_ASSERT_TRUE(!complete || (distance > (block->run + 1U)));
         }
@@ -280,7 +281,7 @@ static void model_check(const rxlog_set_t* const set, const model_log_t* const l
 /// Random operations on several logs that share the same set are compared against a trivial model.
 static void test_rxlog_model(void)
 {
-    static model_log_t logs[MODEL_LOGS];
+    static model_log_t logs[model_logs];
     for (uint64_t seed = 1U; seed <= 60U; seed++) {
         fixture_t   fix;
         rxlog_set_t set = { 0 };
@@ -292,14 +293,14 @@ static void test_rxlog_model(void)
         const cy_us_t lifetime = (cy_us_t)(1U + rnd(&fix, 3000U));
         for (size_t step = 0U; step < 12000U; step++) {
             now += (cy_us_t)rnd(&fix, 2U);
-            const size_t       ix  = (size_t)rnd(&fix, MODEL_LOGS);
+            const size_t       ix  = (size_t)rnd(&fix, model_logs);
             model_log_t* const log = &logs[ix];
             if (log->log == NULL) {
                 memset(log, 0, sizeof(*log));
-                log->origin = (rnd(&fix, 2U) == 0U) ? (0U - rnd(&fix, MODEL_NUMBERS)) : rnd(&fix, UINT64_MAX);
+                log->origin = (rnd(&fix, 2U) == 0U) ? (0U - rnd(&fix, model_numbers)) : rnd(&fix, UINT64_MAX);
                 log->log    = log_new(&fix, &set, ix, log->origin);
             }
-            const uint64_t       k     = rnd(&fix, rnd(&fix, MODEL_NUMBERS) + 1U); // Prefer the lower ones.
+            const uint64_t       k     = rnd(&fix, rnd(&fix, model_numbers) + 1U); // Prefer the lower ones.
             const uint64_t       n     = log->origin + k;
             rxlog_block_t* const block = rxlog_find(&set, log->log, n);
             const cy_us_t        dead  = now + (cy_us_t)rnd(&fix, (uint64_t)lifetime);
@@ -313,7 +314,7 @@ static void test_rxlog_model(void)
                     log->log->mark = log->origin + log->mark;
                     break;
                 case 2U: // Many at once.
-                    for (uint64_t i = k; (i < MODEL_NUMBERS) && (i < (k + 1000U)); i++) {
+                    for (uint64_t i = k; (i < model_numbers) && (i < (k + 1000U)); i++) {
                         const uint64_t m = log->origin + i;
                         if (!rxlog_test(rxlog_find(&set, log->log, m), m) && accept(&fix, &set, log->log, m, dead)) {
                             log->dead_at[i] = dead;
@@ -343,9 +344,9 @@ static void test_rxlog_model(void)
         TEST_ASSERT_EQUAL((seed % 3U) == 0U, refused > 0U);
         for (size_t i = 0U; set.blocks != NULL; i++) { // Eventually, everything expires, incl. the logs.
             rxlog_clean_blocks(&fix.cy, &set, now + lifetime);
-            TEST_ASSERT_TRUE(i < ((MODEL_LOGS * MODEL_NUMBERS) / RXLOG_BLOCK_BITS));
+            TEST_ASSERT_TRUE(i < ((model_logs * model_numbers) / RXLOG_BLOCK_BITS));
         }
-        for (size_t i = 0U; (i < MODEL_LOGS) && (set.logs != NULL); i++) {
+        for (size_t i = 0U; (i < model_logs) && (set.logs != NULL); i++) {
             rxlog_t* const log = rxlog_next_expired(&set, now + lifetime);
             if (log != NULL) {
                 rxlog_discard(&fix.cy, &set, log);

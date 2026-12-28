@@ -72,18 +72,18 @@ struct subscriber_t
 /// The index of the message in the record is its payload.
 struct record_t
 {
-    std::size_t   node    = 0U;
-    std::uint64_t session = 0U; ///< Changes when the publisher restarts.
-    std::string   topic{};
-    bool          reliable = false;
-    cy_us_t       done_at  = INT64_MAX; ///< When the publisher stopped waiting.
-    bool          success  = false;
-    bool          failure  = false;
-    bool          excused  = false; ///< An ordered subscriber was destroyed while it could be holding the message.
-    bool          request  = false;
-    bool          open     = false;    ///< The client is waiting for the responses.
-    std::set<std::size_t> required{};  ///< The nodes that must deliver the message.
-    std::set<std::size_t> delivered{}; ///< The nodes that have done so.
+    std::size_t           node    = 0U;
+    std::uint64_t         session = 0U; ///< Changes when the publisher restarts.
+    std::string           topic{};
+    bool                  reliable = false;
+    cy_us_t               done_at  = INT64_MAX; ///< When the publisher stopped waiting.
+    bool                  success  = false;
+    bool                  failure  = false;
+    std::set<std::size_t> excused{}; ///< Nodes where an ordered subscriber was destroyed while it could be holding it.
+    bool                  request = false;
+    bool                  open    = false; ///< The client is waiting for the responses.
+    std::set<std::size_t> required{};      ///< The nodes that must deliver the message.
+    std::set<std::size_t> delivered{};     ///< The nodes that have done so.
 };
 
 /// The index of the response in the record is its payload.
@@ -500,8 +500,9 @@ void unsubscribe(node_t& self, const std::size_t index)
     const subscriber_t& sub = *self.subscribers.at(index);
     cy_future_destroy(sub.future);
     for (const auto& [id, at] : sub.held) {
-        record_t& rec = self.sim->records.at(id);
-        rec.excused   = rec.excused || ((self.sim->now - at) < (max_window * 2));
+        if ((self.sim->now - at) < (max_window * 2)) {
+            self.sim->records.at(id).excused.insert(self.index);
+        }
     }
     self.subscribers.erase(self.subscribers.begin() + static_cast<std::ptrdiff_t>(index));
 }
@@ -604,7 +605,9 @@ void receive(node_t& self, const frame_t& frame)
         std::uint64_t payload = 0U;
         std::uint64_t hash    = 0U;
         std::memcpy(&payload, &frame.data.at(header_bytes), sizeof(payload));
-        std::memcpy(&hash, &frame.data.at(8U), sizeof(hash));
+        for (std::size_t i = 0U; i < sizeof(hash); i++) {
+            hash |= std::uint64_t{ frame.data.at(8U + i) } << (i * 8U);
+        }
         const auto id = static_cast<std::size_t>(payload);
         // Ordered subscribers can refuse late messages. Pattern subscribers may not know the topic yet.
         record_t&  rec      = self.sim->records.at(id);
@@ -698,13 +701,12 @@ void finalize(simulator_t& sim)
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
     for (std::size_t id = 0U; id < sim.records.size(); id++) {
         const record_t& rec = sim.records.at(id);
-        if (rec.excused) {
-            continue;
-        }
-        if (rec.success && rec.delivered.empty()) {
+        if (rec.success && rec.delivered.empty() && rec.excused.empty()) {
             sim.fail("message " + std::to_string(id) + " reported as delivered but it is not");
         }
-        if (!std::ranges::includes(rec.delivered, rec.required)) {
+        if (!std::ranges::all_of(rec.required, [&](const std::size_t x) {
+                return rec.delivered.contains(x) || rec.excused.contains(x);
+            })) {
             sim.fail("message " + std::to_string(id) + " lost");
         }
     }

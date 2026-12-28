@@ -3450,16 +3450,16 @@ static bool on_message(cy_t* const           cy,
     const cy_us_t now = cy_now(cy); // The message timestamp may be much older because it is that of the first frame.
     session_clean(topic, now);      // Before the lookup because it may release the state that we need.
 
-    const uint32_t   fields      = (uint32_t)header[1] + ((uint32_t)header[2] * 256U);
-    const byte_t     log_timeout = (byte_t)((fields >> 6U) & 15U);
-    const byte_t     log_backlog = (byte_t)((fields >> 10U) & 7U);
-    const uint64_t   tag         = deserialize_u64(&header[16]);
-    const uint64_t   seqno_min   = (1ULL << (fields & 63U)) - 1U;
-    const uint64_t   first_max   = tag - seqno_min;
-    const uint64_t   first_min   = first_max - seqno_min; // The seqno is up to two times larger.
-    session_t* const known       = (session_t*)cavl2_find(topic->sub_log.logs, &lane.id, session_cavl_compare);
-    session_t*       self        = ((known != NULL) && session_match(known, first_min, first_max)) ? known : NULL;
-    rxlog_block_t*   block       = rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
+    const uint32_t fields      = (uint32_t)header[1] + ((uint32_t)header[2] * 256U);
+    const byte_t   log_timeout = (byte_t)((fields >> 6U) & 15U);
+    const byte_t   log_backlog = (byte_t)((fields >> 10U) & 7U);
+    const uint64_t tag         = deserialize_u64(&header[16]);
+    const uint64_t seqno_min   = (1ULL << (fields & 63U)) - 1U;
+    const uint64_t first_max   = tag - seqno_min;
+    const uint64_t first_min   = first_max - seqno_min; // The seqno is up to two times larger.
+    session_t*     known       = (session_t*)cavl2_find(topic->sub_log.logs, &lane.id, session_cavl_compare);
+    session_t*     self        = ((known != NULL) && session_match(known, first_min, first_max)) ? known : NULL;
+    rxlog_block_t* block       = rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
 
     // Without subscribers we cannot accept, so we only re-ack the messages accepted earlier in case our acks got lost.
     // The state must not be prolonged, otherwise the remotes could keep unused topics forever.
@@ -3478,6 +3478,10 @@ static bool on_message(cy_t* const           cy,
     // Best-effort messages are never retransmitted, so they are always new, but they update the state like all others.
     const cy_us_t  dead_at = rxlog_expiration(now, log_timeout);
     const uint64_t mark    = tag - (256ULL << (2U * log_backlog)) + 1U;
+    if (self != known) { // The remote has restarted.
+        session_discard(topic, known);
+        known = NULL;
+    }
     if (self != NULL) {
         self->log.dead_at = later(self->log.dead_at, dead_at);
         self->log.mark    = is_before(self->log.mark, mark) ? mark : self->log.mark;
@@ -3491,9 +3495,6 @@ static bool on_message(cy_t* const           cy,
             return true; // Already received, ack but don't process.
         }
     } else if (reliable || ordered) {
-        if (known != NULL) {
-            session_discard(topic, known);
-        }
         self = (session_t*)mem_alloc_zero(cy, sizeof(session_t));
         if (self != NULL) {
             self->log.remote_id = lane.id;
@@ -3510,6 +3511,9 @@ static bool on_message(cy_t* const           cy,
     if (reliable && (block == NULL)) {
         block = (self != NULL) ? rxlog_block_add(cy, &topic->sub_log, &self->log, tag) : NULL;
         if (block == NULL) {
+            if (self != known) { // Do not hold the memory that others may need, as there is nothing to remember yet.
+                session_discard(topic, self);
+            }
             // We could notify subscribers about the error, but the value of that notification is rather low.
             ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
             return false;
