@@ -174,7 +174,9 @@ Sent in response to a reliable message publication. The priority level must matc
 
 Acknowledgements are sent in response to successfully receiving a reliable message such that it is either passed to the application, or scheduled to be passed soon.
 
-Negative acknowledgements are currently used only with unicast messages. A negative acknowledgement is sent back to the message sender if a reliable message is unicast to a node that has no matching subscriber for the topic of the message. This is used to actively inform the sender that the local node is no longer interested in the topic after a local subscriber is destroyed, such that the sender can cease delivery attempts early without waiting for its corresponding local states to expire. The case when a subscriber exists but does not accept the message for any reason (e.g., OOM, ordering violation, etc.) is notably excluded at the moment.
+A negative acknowledgement is sent if a reliable message is unicast to a node that knows the topic but has no subscribers on it, i.e., after they are destroyed. This informs the publisher that the node is no longer interested, such that it can cease the delivery attempts early instead of waiting for the deadline.
+
+There is no reply if the topic is not known, because it might be about to be discovered by a pattern subscriber, or if a subscriber exists but does not accept the message for any reason, such as lack of memory or an ordering violation. In either case, the next attempt may be successful.
 
 Multicast messages do not use negative acknowledgements because once a subscriber is destroyed, subject membership is ceased, so further messages from that topic will be unlikely to arrive.
 

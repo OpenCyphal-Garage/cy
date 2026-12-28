@@ -1227,6 +1227,59 @@ void test_api_delivery_sim_response_after_client_left()
     TEST_ASSERT_NULL(cy_topic_find_by_name(client.cy, cy_str("t/a")));
     finalize(sim);
 }
+
+/// The pattern subscriber is disconnected for so long that its topic is retired. When the connection is restored, the
+/// retransmissions arrive before it discovers the topic again. The publisher must not be told to stop.
+void test_api_delivery_sim_rediscovery()
+{
+    constexpr std::size_t count = 100U;
+    for (std::uint64_t seed = 1U; seed <= 10U; seed++) {
+        simulator_t sim{};
+        sim.rng.seed(seed);
+        node_t& publisher = add_node(sim, 10 * second);
+        node_t& verbatim  = add_node(sim, 10 * second);
+        node_t& pattern   = add_node(sim, 10 * second);
+        advertise(publisher, "/t/a");
+        subscribe(verbatim, "/t/a", -1);
+        const subscriber_t& sub = subscribe(pattern, "/t/>", -1);
+        spin_for(sim, 20 * second);
+        publish(publisher, "/t/a", second); // The publisher learns about both of them.
+        spin_for(sim, 2 * second);
+        TEST_ASSERT_EQUAL_size_t(1U, sub.received.size());
+        pattern.outages.emplace_back(sim.now, sim.now + (702 * second));
+        spin_for(sim, 602 * second);
+        for (std::size_t i = 0U; i < count; i++) {
+            publish(publisher, "/t/a", 600 * second);
+            spin_for(sim, second);
+        }
+        TEST_ASSERT_NULL(cy_topic_find_by_name(pattern.cy, cy_str("t/a")));
+        spin_for(sim, 200 * second);
+        TEST_ASSERT_EQUAL_size_t(count + 1U, sub.received.size());
+        TEST_ASSERT_TRUE(publisher.pending.empty());
+        finalize(sim);
+    }
+}
+
+/// The publisher is told that the subscriber has left, so it does not have to wait for it until the deadline.
+void test_api_delivery_sim_unsubscription()
+{
+    simulator_t sim{};
+    sim.rng.seed(10U);
+    node_t& publisher = add_node(sim, 10 * second);
+    node_t& first     = add_node(sim, 10 * second);
+    node_t& other     = add_node(sim, 10 * second);
+    subscribe(first, "/t/a", -1);
+    subscribe(other, "/t/a", -1);
+    spin_for(sim, second);
+    publish(publisher, "/t/a", second);
+    spin_for(sim, 2 * second);
+    unsubscribe(other, 0U);
+    publish(publisher, "/t/a", 1000 * second);
+    spin_for(sim, 2 * second);
+    TEST_ASSERT_TRUE(publisher.pending.empty());
+    TEST_ASSERT_TRUE(sim.records.back().success);
+    finalize(sim);
+}
 } // namespace
 
 extern "C" void setUp() { cy_test_message_reset_counters(); }
@@ -1247,6 +1300,8 @@ int main(const int argc, const char* const argv[])
         RUN_TEST(test_api_delivery_sim_restart_and_overtaking);
         RUN_TEST(test_api_delivery_sim_retirement);
         RUN_TEST(test_api_delivery_sim_response_after_client_left);
+        RUN_TEST(test_api_delivery_sim_rediscovery);
+        RUN_TEST(test_api_delivery_sim_unsubscription);
     }
     RUN_TEST(test_api_delivery_sim_random);
     return UNITY_END();

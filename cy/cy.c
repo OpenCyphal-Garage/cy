@@ -4828,9 +4828,10 @@ void cy_on_message(cy_platform_t* const  platform,
             // Negative ack are used only when we see that the remote is trying to reach us using unicast and we have
             // no subscribers on this topic (anymore) but the remote believes that we do; a negative ack is used to
             // inform the remote that it should cease delivery attempts to save work instead of waiting for timeout.
-            // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
-            const bool has_subscribers = (topic != NULL) && (topic->couplings != NULL);
-            if ((reliable && accepted) || (reliable && unicast && !has_subscribers)) {
+            // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc., or if the
+            // topic is not known, because a pattern subscriber may be about to discover it.
+            const bool unsubscribed = (topic != NULL) && (topic->couplings == NULL);
+            if (reliable && (accepted || (unicast && unsubscribed))) {
                 send_message_ack(cy, topic, lane, tag, hash, accepted);
             }
             break;
