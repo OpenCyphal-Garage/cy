@@ -1,9 +1,10 @@
 // Shared fixture for intrusive tests that drive the real cy_on_message() path and inspect internals.
-// Include only after <cy.c>; requires linking message.c.
+// Include only after <cy.c>; requires linking helpers.c and message.c.
 #pragma once
 
 #include <unity.h>
 #include "guarded_heap.h"
+#include "helpers.h"
 #include "message.h"
 #include "intrusive_fixture_utils.h"
 #include <string.h>
@@ -207,10 +208,10 @@ static inline void inject_message_from(msg_fixture_t* const    self,
                                        const uint64_t          tag,
                                        const byte_t            marker)
 {
-    byte_t wire[HEADER_BYTES + 4U] = { reliable ? header_msg_rel : header_msg_be, 0, 0, 0xFF /* lage=-1 */ };
+    byte_t wire[HEADER_BYTES + 4U];
+    make_message_header(wire, reliable ? header_msg_rel : header_msg_be, tag, topic->hash);
+    wire[3] = 0xFF; // lage=-1
     (void)serialize_u32(&wire[4], topic->evictions);
-    (void)serialize_u64(&wire[8], topic->hash);
-    (void)serialize_u64(&wire[16], tag);
     wire[HEADER_BYTES + 0U] = marker;
     wire[HEADER_BYTES + 1U] = (byte_t)(marker + 1U);
     wire[HEADER_BYTES + 2U] = (byte_t)(marker + 2U);

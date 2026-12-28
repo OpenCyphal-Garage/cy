@@ -160,6 +160,15 @@ static void le_serialize_u64(uint_least8_t* const ptr, const uint64_t value)
     }
 }
 
+static uint_least8_t log2_floor(const uint64_t x)
+{
+    uint_least8_t out = 0;
+    while ((x >> out) > 1U) {
+        out++;
+    }
+    return out;
+}
+
 /// Portable decimal conversion for subject-ID -> topic name hash. Buffer must be at least 11 bytes.
 static size_t uint_to_decimal(uint32_t value, char* const buf)
 {
@@ -422,9 +431,11 @@ static void v_on_msg_13b(canard_subscription_t* const self,
                  (int)multiframe);
         return;
     }
-    // Stamp precomputed phony header with incrementing tag.
+    // Stamp precomputed phony header with incrementing tag. The first tag is 1, so it equals (seqno+1).
+    // The counter is shared by all remotes.
     pinned->phony_tag++;
     (void)memcpy(msg->seg0, pinned->phony_header, HEADER_BYTES);
+    msg->seg0[1] = log2_floor(pinned->phony_tag); // log_seqno
     le_serialize_u64(msg->seg0 + 16, pinned->phony_tag);
     msg->seg0_len = HEADER_BYTES;
 
@@ -586,6 +597,8 @@ static void build_phony_header(subject_reader_pinned_t* const self, const uint32
 {
     (void)memset(self->phony_header, 0, HEADER_BYTES);
     self->phony_header[3] = 0xFFU; // lage = -1 (int8_t)
+    // log_timeout and log_backlog are zero; they do not cover the reliable messages of the same remote, which come with
+    // real headers.
     le_serialize_u32(&self->phony_header[4], (uint32_t)(UINT32_MAX - subject_id));
     le_serialize_u64(&self->phony_header[8], compat_topic_hash(subject_id));
 }
