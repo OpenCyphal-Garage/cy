@@ -1908,41 +1908,53 @@ void test_api_best_effort_messages_prolong_the_state()
 /// window. As long as it exists, the messages that are older than the last one are refused.
 void test_api_ordered_state_expiration()
 {
-    constexpr cy_us_t                            second = 1'000'000;
-    static constexpr std::array<std::uint8_t, 2> types  = { header_msg_best_effort, header_msg_reliable };
-    static constexpr std::array<cy_us_t, 3>      longer = { 0, 100 * second, 1000 * second };
-    for (const std::uint8_t type : types) {
-        for (const cy_us_t window : longer) {
-            for (const bool expired : { false, true }) {
-                test_platform_t platform{};
-                platform_init(&platform);
-                cy_test_message_reset_counters();
-                cy_future_t* const sub   = cy_subscribe_ordered(platform.cy, cy_str("rx/window"), 256U, 0);
-                cy_future_t* const other = cy_subscribe_ordered(platform.cy, cy_str("rx/window"), 256U, window);
-                TEST_ASSERT_NOT_NULL(sub);
-                TEST_ASSERT_NOT_NULL(other);
-                const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/window"));
-                platform.now                  = second;
-                dispatch_message_in_session(&platform, topic, type, 12U, { 3U, 0U, 7U });
-                platform.now += window + 1;
-                TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
-                TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
-                TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(other));
-
-                platform.now = second + ((2 + 60) * second) + window + (expired ? 1 : 0);
-                dispatch_message_in_session(&platform, topic, type, 11U, { 3U, 0U, 7U });
-                platform.now += window + 1;
-                TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
-                TEST_ASSERT_EQUAL_UINT64(expired ? 2U : 1U, cy_arrival_count(sub));
-                TEST_ASSERT_EQUAL_UINT64(expired ? 2U : 1U, cy_arrival_count(other));
-
-                cy_future_destroy(sub);
-                cy_future_destroy(other);
-                TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
-                platform_deinit(&platform);
-                TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-                TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
+    constexpr cy_us_t second = 1'000'000;
+    struct scenario_t
+    {
+        std::uint8_t           type;
+        std::array<cy_us_t, 2> windows; ///< In the order of creation.
+    };
+    static constexpr std::array<scenario_t, 6> scenarios = { {
+      { header_msg_best_effort, { 0, 0 } },
+      { header_msg_best_effort, { 0, 100 * second } },
+      { header_msg_best_effort, { 1000 * second, 0 } },
+      { header_msg_reliable, { 0, 0 } },
+      { header_msg_reliable, { 0, 1000 * second } },
+      { header_msg_reliable, { 100 * second, 0 } },
+    } };
+    for (const scenario_t& scenario : scenarios) {
+        const cy_us_t window = std::max(scenario.windows.front(), scenario.windows.back());
+        for (const bool expired : { false, true }) {
+            test_platform_t platform{};
+            platform_init(&platform);
+            cy_test_message_reset_counters();
+            std::array<cy_future_t*, 2> subs{};
+            for (std::size_t i = 0U; i < subs.size(); i++) {
+                subs.at(i) = cy_subscribe_ordered(platform.cy, cy_str("rx/window"), 256U, scenario.windows.at(i));
+                TEST_ASSERT_NOT_NULL(subs.at(i));
             }
+            const auto check = [&](const std::uint64_t arrivals) {
+                platform.now += window + 1; // Nothing is held anymore.
+                TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+                for (const cy_future_t* const sub : subs) {
+                    TEST_ASSERT_EQUAL_UINT64(arrivals, cy_arrival_count(sub));
+                }
+            };
+            const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/window"));
+            platform.now                  = second;
+            dispatch_message_in_session(&platform, topic, scenario.type, 12U, { 3U, 0U, 7U });
+            check(1U);
+            platform.now = second + ((2 + 60) * second) + window + (expired ? 1 : 0);
+            dispatch_message_in_session(&platform, topic, scenario.type, 11U, { 3U, 0U, 7U });
+            check(expired ? 2U : 1U);
+
+            for (cy_future_t* const sub : subs) {
+                cy_future_destroy(sub);
+            }
+            TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+            platform_deinit(&platform);
+            TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
+            TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
         }
     }
 }

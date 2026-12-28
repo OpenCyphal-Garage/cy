@@ -603,7 +603,7 @@ static void build_phony_header(subject_reader_pinned_t* const self, const uint32
 {
     (void)memset(self->phony_header, 0, HEADER_BYTES);
     self->phony_header[3] = 0xFFU; // lage = -1 (int8_t)
-    // log_timeout and log_backlog are zero because there are no reliable messages with this remote-ID.
+    // log_timeout and log_backlog are zero: the tags are assigned upon arrival, so no older messages can follow.
     le_serialize_u32(&self->phony_header[4], (uint32_t)(UINT32_MAX - subject_id));
     le_serialize_u64(&self->phony_header[8], compat_topic_hash(subject_id));
 }

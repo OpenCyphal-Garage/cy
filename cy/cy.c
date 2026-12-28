@@ -79,9 +79,9 @@ struct cy_tree_t
 // The longest time that a message may take from its transmission until the receiver processes it, including the time in
 // the queues of the drivers and of the network equipment. It should have some margin for the drift of the clocks.
 //
-// What a node remembers about the messages and responses that it has accepted is discarded this long after the end of
-// the time that the sender has announced. If this is too small, a very late copy may be accepted again. Larger values
-// take more memory.
+// What a node remembers about the messages and responses that it has accepted is kept for at least this long after the
+// end of the time that the sender has announced. If this is too small, a very late copy may be accepted again. Larger
+// values take more memory.
 #ifndef CY_CONFIG_TRANSIT_MAX_us
 #define CY_CONFIG_TRANSIT_MAX_us (60 * MEGA)
 #endif

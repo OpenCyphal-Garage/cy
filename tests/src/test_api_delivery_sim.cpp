@@ -1208,7 +1208,7 @@ void test_api_delivery_sim_restart_and_overtaking()
         };
         const std::size_t late = publish(publisher, "/t/a");
         const std::size_t next = publish(publisher, "/t/a", timeout);
-        spin_for(sim, 50 * second); // The state would have expired by now if the message was not held.
+        spin_for(sim, 50 * second);
         TEST_ASSERT_FALSE(ordered.received.contains(next));
         TEST_ASSERT_TRUE(unordered.received.contains(next));
         sim.drop = {};
