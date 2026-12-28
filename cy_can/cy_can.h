@@ -89,6 +89,15 @@ typedef struct
 /// such that distinct nodes are likely to have distinct seed, and the same node after a reboot starts with a new seed.
 /// See cy_platform_vtable_t documentation for recommendations on how to implement PRNG seeding on an embedded system.
 ///
+/// The lower 8 bits of the remote-ID of a message (see cy_breadcrumb_t) are the node-ID of its sender. Bit 8 is set if
+/// the message has no session-layer header, as in Cyphal/CAN v1.0, so these messages appear to come from another remote
+/// than the other ones sent by the same node:
+///
+/// - It is not possible to respond to them because the sender could not match the response with its message.
+/// - The order is not maintained between them and the other messages.
+/// - They are numbered per topic, not per node. If several nodes publish on the topic, then ordered subscribers may
+///   hold the messages until the end of the reordering window.
+///
 /// Returns NULL on failure. The iface_count must be in [1, CANARD_IFACE_COUNT].
 cy_platform_t* cy_can_new(const uint_least8_t          iface_count,
                           const size_t                 tx_queue_capacity,

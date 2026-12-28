@@ -4,6 +4,13 @@
 
 static const cy_us_t spin_slice_us = (cy_us_t)10000;
 
+static subject_reader_pinned_t* find_reader(const can_test_node_t* const rx)
+{
+    return (subject_reader_pinned_t*)canard_find_subscription(
+             cy_can_canard(rx->platform), canard_kind_message_13b, 123U)
+      ->user_context;
+}
+
 // The session layer strips the header, so the received message has to be inspected to see it.
 static void check_reception(can_test_node_t* const tx,
                             can_test_node_t* const rx,
@@ -20,6 +27,7 @@ static void check_reception(can_test_node_t* const tx,
     can_test_spin_pair(tx, rx, 1U, spin_slice_us);
     const cy_arrival_t arrival = cy_arrival_move(sub);
     TEST_ASSERT_NOT_NULL(arrival.message.content);
+    TEST_ASSERT_EQUAL_UINT64(256U + cy_can_canard(tx->platform)->node_id, arrival.breadcrumb.remote_id);
     TEST_ASSERT_EQUAL_UINT64(tag, arrival.breadcrumb.message_tag);
     can_test_assert_message_equals(arrival.message.content, payload, size);
 
@@ -44,24 +52,40 @@ static void test_intrusive_can_phony_header(void)
     can_test_node_make_cy(&tx, "phony_header_tx");
     can_test_node_make_cy(&rx, "phony_header_rx");
     cy_publisher_t* const pub = cy_advertise(tx.cy, cy_str("123#123"));
-    cy_future_t* const    sub = cy_subscribe(rx.cy, cy_str("123#123"), 64U);
+    cy_future_t*          sub = cy_subscribe(rx.cy, cy_str("123#123"), 64U);
     TEST_ASSERT_NOT_NULL(pub);
     TEST_ASSERT_NOT_NULL(sub);
     can_test_spin_pair(&tx, &rx, 4U, spin_slice_us);
 
+    const uint64_t       baseline    = find_reader(&rx)->phony_tag_baseline;
     static const uint8_t log_seqno[] = { 0U, 1U, 1U, 2U, 2U, 2U, 2U, 3U, 3U, 3U, 3U, 3U, 3U, 3U, 3U, 4U, 4U };
     for (size_t i = 0U; i < sizeof(log_seqno); i++) {
-        check_reception(&tx, &rx, pub, sub, i + 1U, log_seqno[i]);
+        check_reception(&tx, &rx, pub, sub, baseline + i, log_seqno[i]);
+    }
+    for (uint8_t i = 5U; i <= 48U; i++) { // The session layer does not support larger ones.
+        const uint64_t seqno          = (UINT64_C(1) << i) - 2U;
+        find_reader(&rx)->phony_seqno = seqno;
+        check_reception(&tx, &rx, pub, sub, baseline + seqno, (uint8_t)(i - 1U));
+        check_reception(&tx, &rx, pub, sub, baseline + seqno + 1U, i);
     }
 
-    subject_reader_pinned_t* const reader =
-      (subject_reader_pinned_t*)canard_find_subscription(cy_can_canard(rx.platform), canard_kind_message_13b, 123U)
-        ->user_context;
-    for (uint8_t i = 5U; i < 64U; i++) {
-        reader->phony_tag = (UINT64_C(1) << i) - 2U;
-        check_reception(&tx, &rx, pub, sub, (UINT64_C(1) << i) - 1U, (uint8_t)(i - 1U));
-        check_reception(&tx, &rx, pub, sub, UINT64_C(1) << i, i);
-    }
+    // The numbering continues if the reader is revived.
+    find_reader(&rx)->phony_seqno = 100U;
+    cy_future_destroy(sub);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(rx.cy)); // Destroys the reader but does not finalize it yet.
+    sub = cy_subscribe(rx.cy, cy_str("123#123"), 64U);
+    TEST_ASSERT_NOT_NULL(sub);
+    check_reception(&tx, &rx, pub, sub, baseline + 100U, 6U);
+
+    // A new reader is like a restarted publisher.
+    cy_future_destroy(sub);
+    can_test_spin_pair(&tx, &rx, 4U, spin_slice_us);
+    sub = cy_subscribe(rx.cy, cy_str("123#123"), 64U);
+    TEST_ASSERT_NOT_NULL(sub);
+    const uint64_t new_baseline = find_reader(&rx)->phony_tag_baseline;
+    TEST_ASSERT_TRUE((new_baseline - baseline + (UINT64_C(1) << 48U)) > (UINT64_C(1) << 49U)); // Far away.
+    check_reception(&tx, &rx, pub, sub, new_baseline, 0U);
+    check_reception(&tx, &rx, pub, sub, new_baseline + 1U, 1U);
 
     cy_unadvertise(pub);
     cy_future_destroy(sub);

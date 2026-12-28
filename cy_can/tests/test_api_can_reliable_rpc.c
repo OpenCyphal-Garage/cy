@@ -420,7 +420,7 @@ static void test_api_can_anonymous_13b_message_cannot_be_answered(void)
     {
         cy_arrival_t arrival = cy_arrival_move(sub);
         TEST_ASSERT_NOT_NULL(arrival.message.content);
-        TEST_ASSERT_EQUAL_UINT64(CANARD_NODE_ID_ANONYMOUS, arrival.breadcrumb.remote_id);
+        TEST_ASSERT_EQUAL_UINT64(256U + CANARD_NODE_ID_ANONYMOUS, arrival.breadcrumb.remote_id);
         TEST_ASSERT_EQUAL_UINT8(CANARD_NODE_ID_ANONYMOUS, arrival.breadcrumb.unicast_ctx.state[0]);
         can_test_assert_message_equals(arrival.message.content, payload, sizeof(payload));
         TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT,
@@ -437,6 +437,56 @@ static void test_api_can_anonymous_13b_message_cannot_be_answered(void)
     can_test_node_destroy(&node);
 }
 
+// The best-effort messages of a node are sent without the header if the topic is compatible with v1.0, so they appear
+// to come from another remote than its reliable ones.
+static void test_api_can_headerless_messages_have_distinct_remote_id(void)
+{
+    const uint8_t   payload[] = { 1U, 2U, 3U };
+    can_test_bus_t  bus;
+    can_test_node_t a;
+    can_test_node_t b;
+    can_test_bus_init(&bus);
+    can_test_node_prepare(&a, &bus, 1U, false, false);
+    can_test_node_prepare(&b, &bus, 1U, false, false);
+    can_test_node_make_platform(&a, 256U, 0U);
+    can_test_node_make_platform(&b, 256U, 0U);
+    can_test_node_make_cy(&a, "remote_id_a");
+    can_test_node_make_cy(&b, "remote_id_b");
+    cy_publisher_t* const pub = cy_advertise(a.cy, cy_str("204#204"));
+    cy_future_t* const    sub = cy_subscribe(b.cy, cy_str("204#204"), 64U);
+    TEST_ASSERT_NOT_NULL(pub);
+    TEST_ASSERT_NOT_NULL(sub);
+    can_test_spin_pair(&a, &b, 4U, spin_slice_us);
+    const uint64_t   node_id  = cy_can_canard(a.platform)->node_id;
+    const cy_bytes_t message  = { sizeof(payload), payload, NULL };
+    const cy_us_t    deadline = cy_now(a.cy) + (30 * spin_slice_us);
+
+    cy_future_t* const fut = cy_publish_reliable(pub, deadline, message);
+    TEST_ASSERT_NOT_NULL(fut);
+    TEST_ASSERT_TRUE(can_test_spin_pair_until_future_done(&a, &b, fut, 80U, spin_slice_us));
+    cy_arrival_t reliable = cy_arrival_move(sub);
+    TEST_ASSERT_NOT_NULL(reliable.message.content);
+    TEST_ASSERT_EQUAL_UINT64(node_id, reliable.breadcrumb.remote_id);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_respond(&reliable.breadcrumb, deadline, message));
+
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub, deadline, message));
+    can_test_spin_pair(&a, &b, 4U, spin_slice_us);
+    cy_arrival_t headerless = cy_arrival_move(sub);
+    TEST_ASSERT_NOT_NULL(headerless.message.content);
+    TEST_ASSERT_EQUAL_UINT64(node_id + 256U, headerless.breadcrumb.remote_id);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_respond(&headerless.breadcrumb, deadline, message));
+    TEST_ASSERT_NULL(cy_respond_reliable(&headerless.breadcrumb, deadline, message));
+
+    cy_message_refcount_dec(reliable.message.content);
+    cy_message_refcount_dec(headerless.message.content);
+    cy_future_destroy(fut);
+    cy_unadvertise(pub);
+    cy_future_destroy(sub);
+    can_test_spin_pair(&a, &b, 4U, spin_slice_us);
+    can_test_node_destroy(&a);
+    can_test_node_destroy(&b);
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -450,5 +500,6 @@ int main(void)
     RUN_TEST(test_api_can_request_response_streaming_and_reliable_response);
     RUN_TEST(test_api_can_response_rejects_invalid_remote_node_ids);
     RUN_TEST(test_api_can_anonymous_13b_message_cannot_be_answered);
+    RUN_TEST(test_api_can_headerless_messages_have_distinct_remote_id);
     return UNITY_END();
 }
