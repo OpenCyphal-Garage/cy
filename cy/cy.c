@@ -3501,8 +3501,7 @@ static bool on_message(cy_t* const           cy,
         }
     }
 
-    // The memory is allocated in advance: if there is none, the remote will retransmit and we might be able to accept
-    // it.
+    // The memory is allocated in advance: if there is none, the remote will retransmit, and we might accept it then.
     if (reliable && (block == NULL)) {
         block = (self != NULL) ? rxlog_block_new(cy, &topic->sub_log, &self->log, tag) : NULL;
         if (block == NULL) {
