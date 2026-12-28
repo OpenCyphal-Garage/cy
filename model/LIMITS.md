@@ -12,7 +12,7 @@ Anything that is neither listed here nor documented in the API is a defect and s
 
 ## Message loss
 
-Unless noted otherwise, the publisher finds out because the message is not acknowledged. If there are several subscribers, it only finds out if none of them has acknowledged the message.
+Unless noted otherwise, the same applies to responses. The publisher finds out because the message is not acknowledged. If there are several subscribers, it only finds out if none of them has acknowledged the message.
 
 ### ⛔ Lack of memory
 
@@ -37,14 +37,6 @@ A message can only be recovered until a very large number of newer messages have
 _Example_: 10000 messages per second are published with a deadline of 10 minutes, and the connection is lost for 8 minutes. The first messages that are published after the loss of the connection are not delivered.
 
 _Why accepted_: the publisher and the subscribers have to remember all pending messages, so this is only relevant if there are gigabytes of memory.
-
-### ⚖️ Retry of a response older than the log
-
-A lost response cannot be recovered once the client has seen a reliable one from the same server that is newer by the length of the log or more, even if that one had to be dropped due to lack of memory.
-
-_Example_: 10 responses per second are sent with a deadline of 10 minutes, and the connection is lost for 5 minutes. When it is restored, some of the retries arrive after much newer responses, so they are refused.
-
-_Why accepted_: the client no longer knows if it has already accepted the response, and delivering it twice is worse than losing it. A longer log takes more memory for every remote.
 
 ### 🪐 Too many newer messages
 
@@ -143,14 +135,6 @@ While a redundant interface is not working, the outgoing acknowledgments are acc
 _Example_: a node acknowledges hundreds of messages while one of its two interfaces is disconnected, and then sends nothing for several seconds until it is reconnected. The acknowledgment of a message with a deadline of 1 second that is published right after that is ignored.
 
 _Why accepted_: it takes a burst of traffic that is followed by silence and by the reconnection shortly afterward, and it only affects short deadlines until the old acknowledgments are sent.
-
-### ⚖️ Response forgotten by the client
-
-A server may receive a NACK for a response that the client has accepted, if the acknowledgment is lost and the client no longer remembers the response when the retry arrives.
-
-_Example_: the client accepts a response, destroys the request, and the connection is lost for 11 minutes.
-
-_Why accepted_: the records of completed requests have to be discarded at some point to keep the memory usage bounded. The client is no longer listening anyway.
 
 ## Harmless deviations
 

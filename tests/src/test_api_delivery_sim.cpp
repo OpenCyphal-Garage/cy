@@ -1,9 +1,11 @@
-// Several nodes exchange messages over a simulated network in simulated time. The guarantees of the session layer are
-// checked against a record of everything that has been published:
+// Several nodes exchange messages, requests, and streams of responses over a simulated network in simulated time. The
+// guarantees of the session layer are checked against a record of everything that has been sent:
 //
 // - No subscriber receives the same message twice. Ordered subscribers receive them in the order of publication.
 // - A message that arrives while its publisher is still waiting for the outcome is delivered.
 // - If the publisher is told that the message is delivered, it is delivered.
+// - The same applies to responses. In addition, the server is only told to stop if the client is gone, and never for a
+//   response that the client has accepted.
 //
 // The longest transit time that the nodes are configured for is short and different on each of them, otherwise the
 // states would live so long that their expiration would not be tested.
@@ -42,9 +44,13 @@ constexpr std::size_t header_bytes = 24U;
 constexpr std::size_t node_count   = 3U; ///< The first one publishes more than others.
 constexpr cy_us_t     max_window   = 2 * second;
 
-constexpr std::uint8_t header_msg_be  = 0U;
-constexpr std::uint8_t header_msg_rel = 1U;
-constexpr std::uint8_t header_msg_ack = 2U;
+constexpr std::uint8_t header_msg_be   = 0U;
+constexpr std::uint8_t header_msg_rel  = 1U;
+constexpr std::uint8_t header_msg_ack  = 2U;
+constexpr std::uint8_t header_msg_nack = 3U;
+constexpr std::uint8_t header_rsp_rel  = 5U;
+constexpr std::uint8_t header_rsp_ack  = 6U;
+constexpr std::uint8_t header_rsp_nack = 7U;
 
 struct simulator_t;
 
@@ -65,15 +71,40 @@ struct subscriber_t
 /// The index of the message in the record is its payload.
 struct record_t
 {
+    std::size_t   node    = 0U;
     std::uint64_t session = 0U; ///< Changes when the publisher restarts.
     std::string   topic{};
     bool          reliable = false;
     cy_us_t       done_at  = INT64_MAX; ///< When the publisher stopped waiting.
     bool          success  = false;
     bool          failure  = false;
-    bool          excused  = false;    ///< An ordered subscriber was destroyed while it could be holding the message.
+    bool          excused  = false; ///< An ordered subscriber was destroyed while it could be holding the message.
+    bool          request  = false;
+    bool          open     = false;    ///< The client is waiting for the responses.
     std::set<std::size_t> required{};  ///< The nodes that must deliver the message.
     std::set<std::size_t> delivered{}; ///< The nodes that have done so.
+};
+
+/// The index of the response in the record is its payload.
+struct response_t
+{
+    std::size_t request  = 0U; ///< The index of the message.
+    bool        reliable = false;
+    bool        required = false;
+    bool        received = false;
+    bool        success  = false;
+    bool        nack     = false;
+};
+
+struct stream_t
+{
+    cy_breadcrumb_t breadcrumb{};
+    std::size_t     request  = 0U;
+    std::size_t     count    = 0U; ///< The number of remaining responses.
+    cy_us_t         period   = 0;
+    cy_us_t         timeout  = 0;
+    double          reliable = 0; ///< The probability.
+    cy_us_t         next     = 0;
 };
 
 struct frame_t
@@ -104,6 +135,9 @@ struct node_t : cy_platform_t
     std::vector<subscriber_t*>               subscribers{};
     std::map<std::string, cy_publisher_t*>   publishers{};
     std::map<cy_future_t*, std::size_t>      pending{};
+    std::map<cy_future_t*, std::size_t>      requests{};
+    std::map<cy_future_t*, std::size_t>      responses{}; ///< Those that are not acknowledged yet.
+    std::vector<stream_t>                    streams{};
     std::vector<std::pair<cy_us_t, cy_us_t>> outages{};
 };
 
@@ -122,6 +156,8 @@ struct simulator_t
     std::vector<std::unique_ptr<node_t>> nodes{};
     std::priority_queue<frame_t>         network{};
     std::deque<record_t>                 records{};
+    std::deque<response_t>               responses{};
+    std::function<stream_t()>            respond{}; ///< If set, invoked for every request to choose the parameters.
     std::deque<subscriber_t>             subscribers{};
     std::string                          name{};
     std::string                          failure{};
@@ -162,7 +198,10 @@ void transmit(node_t& self, const std::size_t destination, frame_t frame, const 
     simulator_t& sim  = *self.sim;
     frame.source      = self.index;
     frame.destination = destination;
-    const auto loss   = (frame.data.at(0) == header_msg_ack) ? sim.ack_loss : sim.loss;
+    const auto type   = frame.data.at(0);
+    const bool ack    = (type == header_msg_ack) || (type == header_msg_nack) || //
+                     (type == header_rsp_ack) || (type == header_rsp_nack);
+    const auto loss = ack ? sim.ack_loss : sim.loss;
     if (is_connected(self) && !(sim.drop ? sim.drop(frame) : sim.chance(loss))) {
         frame.at = sim.now + 1000;
         // Some of the frames are stuck in the transmission queue, but not longer than allowed, or in the network.
@@ -312,7 +351,14 @@ extern "C" void on_arrival(cy_future_t* const future)
         auto&        self = *static_cast<subscriber_t*>(cy_future_context(future).ptr[0]);
         simulator_t& sim  = *static_cast<simulator_t*>(cy_future_context(future).ptr[1]);
         record_t&    rec  = sim.records.at(id);
-        rec.delivered.insert(self.node);
+        // If there are several subscribers on the node, only one of them can respond.
+        if (rec.delivered.insert(self.node).second && rec.request && sim.respond) {
+            stream_t stream   = sim.respond();
+            stream.breadcrumb = arrival.breadcrumb;
+            stream.request    = id;
+            stream.next       = sim.now;
+            sim.nodes.at(self.node)->streams.push_back(stream);
+        }
         self.held.erase(id);
         if (!self.received.insert(id).second) {
             sim.fail("message " + std::to_string(id) + " repeated");
@@ -343,6 +389,72 @@ extern "C" void on_published(cy_future_t* const future)
         rec.failure    = !rec.success;
         retire_future(self, future);
     }
+}
+
+extern "C" void on_response(cy_future_t* const future)
+{
+    const cy_response_t response = cy_response_move(future);
+    if (response.message.content != nullptr) { // Otherwise, it is a timeout.
+        const node_t&     self = *static_cast<node_t*>(cy_future_context(future).ptr[0]);
+        const std::size_t id   = payload_id(response.message.content);
+        cy_message_refcount_dec(response.message.content);
+        response_t& rec = self.sim->responses.at(id);
+        if (rec.received || (rec.request != self.requests.at(future))) {
+            self.sim->fail("response " + std::to_string(id) + " repeated or misdelivered");
+        }
+        rec.received = true;
+    }
+}
+
+extern "C" void on_responded(cy_future_t* const future)
+{
+    if (cy_future_done(future)) {
+        node_t&     self          = *static_cast<node_t*>(cy_future_context(future).ptr[0]);
+        response_t& rec           = self.sim->responses.at(self.responses.at(future));
+        rec.success               = cy_future_error(future) == CY_OK;
+        rec.nack                  = cy_future_error(future) == CY_ERR_NACK;
+        const record_t& request   = self.sim->records.at(rec.request);
+        const bool      restarted = self.sim->nodes.at(request.node)->session != request.session;
+        if (rec.nack && !restarted && (rec.received || request.open)) {
+            self.sim->fail("response " + std::to_string(self.responses.at(future)) + " mistakenly rejected");
+        }
+        self.responses.erase(future);
+        cy_future_destroy(future);
+    }
+}
+
+void serve(node_t& self)
+{
+    const no_oom_t guard(enter(self));
+    for (stream_t& x : self.streams) {
+        for (; (x.count > 0U) && (x.next <= self.sim->now); x.next += x.period) {
+            x.count--;
+            response_t rec{};
+            rec.request                 = x.request;
+            rec.reliable                = self.sim->chance(x.reliable);
+            const std::uint64_t payload = self.sim->responses.size();
+            const cy_bytes_t    message = { .size = sizeof(payload), .data = &payload, .next = nullptr };
+            self.sim->responses.push_back(rec);
+            if (rec.reliable) {
+                cy_future_t* const future = cy_respond_reliable(&x.breadcrumb, cy_now(self.cy) + x.timeout, message);
+                TEST_ASSERT_NOT_NULL(future);
+                self.responses[future] = static_cast<std::size_t>(payload);
+                cy_future_context_set(future, cy_user_context_t{ { &self } });
+                cy_future_callback_set(future, on_responded);
+            } else {
+                TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_respond(&x.breadcrumb, cy_now(self.cy) + second, message));
+            }
+        }
+    }
+    std::erase_if(self.streams, [](const stream_t& x) { return x.count == 0U; });
+}
+
+void close_request(node_t& self, cy_future_t* const future)
+{
+    enter(self);
+    self.sim->records.at(self.requests.at(future)).open = false;
+    self.requests.erase(future);
+    cy_future_destroy(future);
 }
 
 void start(node_t& self)
@@ -392,6 +504,14 @@ void stop(node_t& self)
     while (!self.pending.empty()) {
         retire_future(self, self.pending.begin()->first);
     }
+    while (!self.requests.empty()) {
+        close_request(self, self.requests.begin()->first);
+    }
+    for (const auto& [future, id] : self.responses) {
+        cy_future_destroy(future);
+    }
+    self.responses.clear();
+    self.streams.clear();
     for (const auto& [topic, publisher] : self.publishers) {
         cy_unadvertise(publisher);
     }
@@ -420,6 +540,7 @@ std::size_t publish(node_t& self, const std::string& topic, const cy_us_t timeou
     const no_oom_t        guard(enter(self));
     const std::size_t     id = self.sim->records.size();
     record_t              rec{};
+    rec.node     = self.index;
     rec.session  = self.session;
     rec.topic    = topic;
     rec.reliable = timeout > 0;
@@ -436,6 +557,30 @@ std::size_t publish(node_t& self, const std::string& topic, const cy_us_t timeou
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_publish(publisher, cy_now(self.cy) + second, message));
     }
     return id;
+}
+
+/// The responses are accepted until close_request().
+cy_future_t* request(node_t& self, const std::string& topic, const cy_us_t timeout)
+{
+    cy_publisher_t* const publisher = advertise(self, topic);
+    const no_oom_t        guard(enter(self));
+    const std::size_t     id = self.sim->records.size();
+    record_t              rec{};
+    rec.node    = self.index;
+    rec.session = self.session;
+    rec.topic   = topic;
+    rec.done_at = self.sim->now; // Unknown.
+    rec.request = true;
+    rec.open    = true;
+    self.sim->records.push_back(rec);
+    const std::uint64_t payload = id;
+    const cy_bytes_t    message = { .size = sizeof(payload), .data = &payload, .next = nullptr };
+    cy_future_t* const  future  = cy_request(publisher, cy_now(self.cy) + timeout, second, message);
+    TEST_ASSERT_NOT_NULL(future);
+    self.requests[future] = id;
+    cy_future_context_set(future, cy_user_context_t{ { &self } });
+    cy_future_callback_set(future, on_response);
+    return future;
 }
 
 void receive(node_t& self, const frame_t& frame)
@@ -465,6 +610,12 @@ void receive(node_t& self, const frame_t& frame)
                 x->held.insert_or_assign(id, self.sim->now);
             }
         }
+    }
+    if (frame.data.at(0) == header_rsp_rel) {
+        std::uint64_t payload = 0U;
+        std::memcpy(&payload, &frame.data.at(header_bytes), sizeof(payload));
+        response_t& rec = self.sim->responses.at(static_cast<std::size_t>(payload));
+        rec.required    = rec.required || (self.sim->records.at(rec.request).open && (self.oom <= 0));
     }
     cy_message_t* const message = cy_test_message_make(&self.heap, frame.data.data(), frame.data.size());
     TEST_ASSERT_NOT_NULL(message);
@@ -515,6 +666,7 @@ void spin(simulator_t& sim, const cy_us_t step)
     for (const auto& node : sim.nodes) {
         enter(*node);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_until(node->cy, 0));
+        serve(*node);
     }
 }
 
@@ -545,6 +697,12 @@ void finalize(simulator_t& sim)
             sim.fail("message " + std::to_string(id) + " lost");
         }
     }
+    for (std::size_t id = 0U; id < sim.responses.size(); id++) {
+        const response_t& rec = sim.responses.at(id);
+        if ((rec.success || rec.required) && !rec.received) {
+            sim.fail("response " + std::to_string(id) + (rec.success ? " falsely acknowledged" : " lost"));
+        }
+    }
     TEST_ASSERT_MESSAGE(sim.failure.empty(), (sim.name + sim.failure).c_str());
 }
 
@@ -556,6 +714,10 @@ struct totals_t
     std::size_t reliable  = 0U;
     std::size_t delivered = 0U;
     std::size_t failed    = 0U;
+    std::size_t requests  = 0U;
+    std::size_t responses = 0U;
+    std::size_t received  = 0U;
+    std::size_t rejected  = 0U;
 };
 
 void random_subscribe(node_t& self)
@@ -566,16 +728,21 @@ void random_subscribe(node_t& self)
     subscribe(self, name, ordered ? static_cast<cy_us_t>(sim.uniform() * static_cast<double>(max_window)) : -1);
 }
 
-void random_publish(node_t& self, const bool reliable, const double max_timeout)
+void random_advertise(node_t& self, const std::string& topic)
 {
-    simulator_t&      sim    = *self.sim;
-    const std::string topic  = sim.chance(0.7) ? "/t/a" : "/t/b";
-    const bool        is_new = !self.publishers.contains(topic);
-    if (is_new && sim.chance(0.5)) {
+    simulator_t& sim = *self.sim;
+    if (!self.publishers.contains(topic) && sim.chance(0.5)) {
         cy_ack_timeout_set(advertise(self, topic),
                            static_cast<cy_us_t>(sim.log_uniform(0.05, 2) * 1e6),
                            static_cast<cy_us_t>(sim.log_uniform(0.5, 60) * 1e6));
     }
+}
+
+void random_publish(node_t& self, const bool reliable, const double max_timeout)
+{
+    simulator_t&      sim   = *self.sim;
+    const std::string topic = sim.chance(0.7) ? "/t/a" : "/t/b";
+    random_advertise(self, topic);
     publish(self, topic, reliable ? static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6) : 0);
 }
 
@@ -584,16 +751,17 @@ void random_case(const std::uint64_t seed, totals_t& totals)
     simulator_t sim{};
     sim.name = "seed " + std::to_string(seed) + ": ";
     sim.rng.seed(seed);
-    const auto   duration    = static_cast<cy_us_t>(sim.log_uniform(100, 1500) * 1e6);
-    const double max_timeout = sim.log_uniform(1, 300);
-    const double rate        = sim.log_uniform(0.05, 3);
-    const double reliable    = sim.uniform();
-    const bool   oom         = sim.chance(0.3);
-    sim.loss                 = sim.chance(0.3) ? 0 : (sim.uniform() * 0.5);
-    sim.ack_loss             = sim.chance(0.3) ? 0 : (sim.uniform() * 0.7);
-    sim.stuck                = 0.05;
-    sim.slow                 = 0.2;
-    sim.transit_max          = INT64_MAX;
+    const auto   duration     = static_cast<cy_us_t>(sim.log_uniform(100, 1500) * 1e6);
+    const double max_timeout  = sim.log_uniform(1, 300);
+    const double rate         = sim.log_uniform(0.05, 3);
+    const double reliable     = sim.uniform();
+    const bool   oom          = sim.chance(0.3);
+    const double request_rate = sim.chance(0.5) ? 0 : sim.log_uniform(0.001, 0.03);
+    sim.loss                  = sim.chance(0.3) ? 0 : (sim.uniform() * 0.5);
+    sim.ack_loss              = sim.chance(0.3) ? 0 : (sim.uniform() * 0.7);
+    sim.stuck                 = 0.05;
+    sim.slow                  = 0.2;
+    sim.transit_max           = INT64_MAX;
     for (std::size_t i = 0U; i < node_count; i++) {
         node_t& node    = add_node(sim, static_cast<cy_us_t>(sim.log_uniform(1.5, 30) * 1e6));
         node.rate       = 1 + ((sim.uniform() - 0.5) * 1e-4);
@@ -605,6 +773,14 @@ void random_case(const std::uint64_t seed, totals_t& totals)
             node.outages.emplace_back(from, at);
         }
     }
+    sim.respond = [&] {
+        stream_t out{};
+        out.count    = sim.chance(0.5) ? 1U : static_cast<std::size_t>(sim.log_uniform(1, 1000));
+        out.period   = static_cast<cy_us_t>(sim.log_uniform(0.01, 5) * 1e6);
+        out.timeout  = static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6);
+        out.reliable = sim.chance(0.5) ? 1 : sim.uniform();
+        return out;
+    };
     node_t& first = *sim.nodes.front();
     random_subscribe(*sim.nodes.at(1U));
     random_subscribe(*sim.nodes.at(2U));
@@ -625,6 +801,15 @@ void random_case(const std::uint64_t seed, totals_t& totals)
                 random_publish(node, sim.chance(reliable), max_timeout);
             }
         }
+        if (sim.chance(request_rate)) {
+            random_advertise(first, "/t/a");
+            request(first, "/t/a", static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6));
+        }
+        if (sim.chance(request_rate) && !first.requests.empty()) {
+            close_request(
+              first,
+              std::next(first.requests.begin(), static_cast<std::ptrdiff_t>(sim.rng() % first.requests.size()))->first);
+        }
         if (sim.chance(0.001) && !first.pending.empty()) {
             enter(first);
             retire_future(first, first.pending.begin()->first);
@@ -641,7 +826,11 @@ void random_case(const std::uint64_t seed, totals_t& totals)
             restart(first);
         }
     }
-    while (!sim.network.empty() || !first.pending.empty() || !sim.nodes.at(1U)->pending.empty()) {
+    const auto is_busy = [](const std::unique_ptr<node_t>& x) { return !x->pending.empty() || !x->responses.empty(); };
+    for (const auto& node : sim.nodes) {
+        node->streams.clear();
+    }
+    while (!sim.network.empty() || std::ranges::any_of(sim.nodes, is_busy)) {
         spin(sim, step);
     }
     for (const record_t& rec : sim.records) {
@@ -649,6 +838,12 @@ void random_case(const std::uint64_t seed, totals_t& totals)
         totals.reliable += rec.reliable ? 1U : 0U;
         totals.delivered += rec.success ? 1U : 0U;
         totals.failed += rec.failure ? 1U : 0U;
+        totals.requests += rec.request ? 1U : 0U;
+    }
+    for (const response_t& rec : sim.responses) {
+        totals.responses++;
+        totals.received += rec.received ? 1U : 0U;
+        totals.rejected += rec.nack ? 1U : 0U;
     }
     finalize(sim);
 }
@@ -666,8 +861,9 @@ void test_api_delivery_sim_random()
         random_case(seed, totals);
     }
     std::cout << "published " << totals.published << ", reliable " << totals.reliable << ", delivered "
-              << totals.delivered << ", failed " << totals.failed << "\n";
-    TEST_ASSERT_TRUE(totals.delivered > 0U);
+              << totals.delivered << ", failed " << totals.failed << ", requests " << totals.requests << ", responses "
+              << totals.responses << ", received " << totals.received << ", rejected " << totals.rejected << "\n";
+    TEST_ASSERT_TRUE((totals.delivered > 0U) && (totals.received > 0U) && (totals.rejected > 0U));
 }
 
 // =====================================================================================================================
@@ -729,6 +925,52 @@ void test_api_delivery_sim_outages()
             spin(sim, 10'000);
         }
         TEST_ASSERT_TRUE((guarded_heap_allocated_fragments(&node.heap) - fragments) <= 5U);
+        finalize(sim);
+    }
+}
+
+/// Same for streams of responses.
+void test_api_delivery_sim_stream_outages()
+{
+    struct scenario_t
+    {
+        cy_us_t     period;
+        cy_us_t     outage;
+        cy_us_t     timeout;
+        std::size_t count;
+    };
+    for (const scenario_t& x : {
+           scenario_t{ 100'000, 300 * second, 600 * second, 4500U },
+           scenario_t{ 10'000, 60 * second, 120 * second, 10'000U },
+         }) {
+        simulator_t sim{};
+        sim.rng.seed(8U);
+        node_t& client = add_node(sim, 10 * second);
+        node_t& server = add_node(sim, 10 * second);
+        sim.respond    = [&] {
+            stream_t out{};
+            out.count    = x.count;
+            out.period   = x.period;
+            out.timeout  = x.timeout;
+            out.reliable = 1;
+            return out;
+        };
+        subscribe(server, "/t/a", -1);
+        spin_for(sim, second);
+        request(client, "/t/a", second);
+        spin_for(sim, second);
+        const std::size_t fragments = guarded_heap_allocated_fragments(&client.heap);
+        std::size_t       peak      = 0U;
+        client.outages.emplace_back(sim.now, sim.now + x.outage);
+        while (!server.streams.empty() || !server.responses.empty()) {
+            spin(sim, 10'000);
+            peak = std::max(peak, guarded_heap_allocated_fragments(&client.heap));
+        }
+        TEST_ASSERT_EQUAL_size_t(x.count, sim.responses.size());
+        TEST_ASSERT_TRUE(std::ranges::all_of(sim.responses, [](const response_t& r) { return r.success; }));
+        const auto missed = static_cast<std::size_t>(x.outage / x.period);
+        TEST_ASSERT_TRUE((peak - fragments) < ((missed / 128U) + 5U));
+        TEST_ASSERT_TRUE((guarded_heap_allocated_fragments(&client.heap) - fragments) <= 3U);
         finalize(sim);
     }
 }
@@ -801,7 +1043,7 @@ void test_api_delivery_sim_very_long_deadline()
 /// published after a restart of the publisher.
 void test_api_delivery_sim_ordered_best_effort_only()
 {
-    for (const char* const name : { "/t/a" }) {
+    for (const char* const name : { "/t/a", "/t/>" }) {
         simulator_t sim{};
         sim.rng.seed(3U);
         node_t& publisher = add_node(sim, second);
@@ -936,15 +1178,54 @@ void test_api_delivery_sim_retirement()
             retire_future(publisher, publisher.pending.begin()->first);
             restart(publisher); // Nobody publishes on these topics anymore.
         }
-        spin_for(sim, 30 * second);
+        spin_for(sim, 590 * second);
+        TEST_ASSERT_TRUE(exists("t/a"));
+        TEST_ASSERT_TRUE(exists("t/b"));
+        spin_for(sim, 20 * second);
         TEST_ASSERT_TRUE(exists("t/a"));
         TEST_ASSERT_FALSE(exists("t/b"));
-        spin_for(sim, 960 * second);
+        spin_for(sim, 410 * second);
         TEST_ASSERT_TRUE(exists("t/a"));
-        spin_for(sim, 1100 * second);
+        spin_for(sim, 20 * second);
         TEST_ASSERT_FALSE(exists("t/a"));
         finalize(sim);
     }
+}
+
+/// The client accepts a response and then stops using the topic. The server does not receive the acknowledgment until
+/// much later, when the topic would have been retired if it was not for the log.
+void test_api_delivery_sim_response_after_client_left()
+{
+    simulator_t sim{};
+    sim.rng.seed(9U);
+    node_t& client = add_node(sim, 10 * second);
+    node_t& server = add_node(sim, 10 * second);
+    sim.respond    = [&] {
+        stream_t out{};
+        out.count    = 1U;
+        out.period   = second;
+        out.timeout  = 1000 * second;
+        out.reliable = 1;
+        return out;
+    };
+    subscribe(server, "/t/a", -1);
+    spin_for(sim, second);
+    sim.drop = [](const frame_t& frame) { return frame.data.at(0) == header_rsp_ack; };
+    request(client, "/t/a", second);
+    spin_for(sim, second);
+    TEST_ASSERT_EQUAL_size_t(1U, sim.responses.size());
+    TEST_ASSERT_TRUE(sim.responses.front().received);
+    close_request(client, client.requests.begin()->first);
+    cy_unadvertise(client.publishers.begin()->second);
+    client.publishers.clear();
+    client.outages.emplace_back(sim.now, sim.now + (900 * second));
+    sim.drop = {};
+    spin_for(sim, 950 * second);
+    TEST_ASSERT_TRUE(sim.responses.front().success);
+    TEST_ASSERT_NOT_NULL(cy_topic_find_by_name(client.cy, cy_str("t/a")));
+    spin_for(sim, 300 * second);
+    TEST_ASSERT_NULL(cy_topic_find_by_name(client.cy, cy_str("t/a")));
+    finalize(sim);
 }
 } // namespace
 
@@ -958,12 +1239,14 @@ int main(const int argc, const char* const argv[])
         seeds() = { std::strtoull(argv[1], nullptr, 10), std::strtoull(argv[2], nullptr, 10) };
     } else {
         RUN_TEST(test_api_delivery_sim_outages);
+        RUN_TEST(test_api_delivery_sim_stream_outages);
         RUN_TEST(test_api_delivery_sim_growth_while_pending);
         RUN_TEST(test_api_delivery_sim_very_long_deadline);
         RUN_TEST(test_api_delivery_sim_ordered_best_effort_only);
         RUN_TEST(test_api_delivery_sim_longest_announced_time_applies);
         RUN_TEST(test_api_delivery_sim_restart_and_overtaking);
         RUN_TEST(test_api_delivery_sim_retirement);
+        RUN_TEST(test_api_delivery_sim_response_after_client_left);
     }
     RUN_TEST(test_api_delivery_sim_random);
     return UNITY_END();

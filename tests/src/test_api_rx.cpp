@@ -1471,11 +1471,12 @@ void test_api_reliable_finished_is_refused()
     }
 }
 
-/// Without subscribers, the messages that were accepted earlier are still acknowledged, but the state is not prolonged.
+/// Without subscribers, the messages that were accepted earlier are still acknowledged, but nothing is prolonged.
 /// Otherwise, the remote could keep an unused topic forever.
 void test_api_log_expiration_without_subscribers()
 {
-    constexpr cy_us_t lifetime = 600'000'000 + 2'000'000;
+    constexpr cy_us_t log_lifetime   = 60'000'000 + 2'000'000;
+    constexpr cy_us_t topic_lifetime = 600'000'000;
     test_platform_t   platform{};
     platform_init(&platform);
     cy_test_message_reset_counters();
@@ -1487,21 +1488,20 @@ void test_api_log_expiration_without_subscribers()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(1U, platform.unicast_count);
     const std::size_t fragments = guarded_heap_allocated_fragments(&platform.core_heap);
-    for (std::uint64_t i = 1U; platform.now < lifetime; i++) {
+    for (std::uint64_t i = 1U; topic() != nullptr; i++) {
+        TEST_ASSERT_TRUE(platform.now <= topic_lifetime);
+        const bool known = platform.now <= log_lifetime;
         dispatch_message_in_session(&platform, topic(), header_msg_reliable, 0U, { 0U, 0U, 7U });
-        TEST_ASSERT_EQUAL_UINT8(header_msg_ack, platform.last_unicast.front());
+        TEST_ASSERT_EQUAL_UINT8(known ? header_msg_ack : header_msg_nack, platform.last_unicast.front());
         dispatch_message_in_session(&platform, topic(), header_msg_reliable, i, { 0U, 0U, 7U }); // Another session.
         TEST_ASSERT_EQUAL_UINT8(header_msg_nack, platform.last_unicast.front());
         dispatch_message_in_session(&platform, topic(), header_msg_best_effort, i, { 0U, 0U, 7U });
         TEST_ASSERT_EQUAL_size_t(1U + (2U * i), platform.unicast_count);
-        TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
-        platform.now += lifetime / 100;
+        TEST_ASSERT_EQUAL_size_t(fragments - (known ? 0U : 2U), guarded_heap_allocated_fragments(&platform.core_heap));
+        platform.now += log_lifetime / 100;
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     }
-    TEST_ASSERT_NOT_NULL(topic());
-    platform.now = lifetime + 1;
-    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
-    TEST_ASSERT_NULL(topic()); // The topic itself has expired a little earlier.
+    TEST_ASSERT_TRUE(platform.now > topic_lifetime);
     platform_deinit(&platform);
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
@@ -1537,7 +1537,7 @@ void test_api_invalid_log_seqno()
 /// The latest of all announced times applies.
 void test_api_log_expiration()
 {
-    constexpr cy_us_t lifetime = 600'000'000;
+    constexpr cy_us_t lifetime = 60'000'000;
     for (std::uint8_t log_timeout = 0U; log_timeout < 16U; log_timeout++) {
         test_platform_t platform{};
         platform_init(&platform);

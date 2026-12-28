@@ -270,24 +270,6 @@ There is no limit on the size of the log because it is known when each block can
 
 If there is no memory for another block, the message is ignored, so it will be retransmitted, and there may be enough memory by then.
 
-#### Responses
-
-A client replies to a reliable response as follows:
-
-- ACK: the response is accepted, either now or earlier.
-- NACK: the request no longer exists.
-- No reply: the request exists but the response is not accepted. In particular, this applies if the response is older than the log.
-
-In the latter case, the client does not know if it has already accepted the response, so either reply could be wrong: an ACK could confirm a response that was lost, and a NACK could end a stream that is still needed. Silence is always safe. At worst, the server sends a few useless retries, and reports at the deadline that the delivery of this one response is not confirmed. Hence, the following cannot end a stream:
-
-- The connection is lost for a while, and by the time the retries get through, the client has already received much newer responses.
-- A newer response overtakes the retry of an old one in transit.
-- The log of the client is shorter or longer than the server might expect.
-
-If the client leaves, it sends a NACK for anything that it does not remember accepting, be it a new response or a retry, so the server finds out immediately.
-
-A server could save some traffic by not retrying the responses that the client is unlikely to accept. Cy does not do that because it would have to guess what the client remembers, and a wrong guess means giving up on a response that could have been delivered. The tradeoff is that after a long loss of connectivity, the old responses are retried in vain until their deadlines.
-
 #### Messages
 
 A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, the time when it expires, and what is known about the first tag of the publisher. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new, but they may close the gaps in the log between the reliable ones.
@@ -301,6 +283,20 @@ A message that is still in transit while its publisher restarts may arrive after
 If there are no subscribers anymore, the log is only used to acknowledge the retransmissions of the messages that were accepted earlier. The messages that arrive then do not affect its expiration, because the topic cannot be removed until then.
 
 The publisher does not give up on a message until the deadline, unless it is about to reach this threshold (with a margin because newer messages may overtake a retransmission), because it does not know which messages are still remembered by which subscriber. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes even more losses.
+
+#### Responses
+
+Each response is announced on its own, so there is nothing else to know about the server. Therefore, the log of responses has no sessions, and each block expires independently; otherwise, the log of a long stream would grow for as long as some of the responses are missing. Most requests have only one response per server, so the first responses to the requests that were sent one after another share a block.
+
+A client replies to a reliable response as follows:
+
+- ACK: the response is accepted, either now or earlier.
+- NACK: the request no longer exists, and the response was not accepted before.
+- No reply: the request exists but there is not enough memory to accept the response.
+
+In the latter case, a NACK would end a stream that is still needed, whereas silence only causes another retry.
+
+The log does not depend on the request. If the client leaves right after it has accepted a response and the acknowledgement is lost, the next copy is acknowledged as well, so the server is not misled. For anything else, be it a new response or a retry, the client sends a NACK, so the server finds out immediately that it can stop.
 
 ### CRDT gossips
 

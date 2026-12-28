@@ -9,4 +9,4 @@ extern
 #endif
   int64_t delivery_sim_transit_max_us;
 
-#define SESSION_LIFETIME_us delivery_sim_transit_max_us
+#define CY_CONFIG_TRANSIT_MAX_us delivery_sim_transit_max_us

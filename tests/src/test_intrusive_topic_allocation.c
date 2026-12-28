@@ -1573,9 +1573,9 @@ static void test_retire_expired_implicit_topic(void)
       fixture_make_topic(&fix, "alloc/implicit/retire", UINT64_C(0x10000000000011C0), 0U, LAGE_MIN);
     const uint64_t hash = topic->hash;
     topic->ts_animated  = 0;
-    topic_retire_if_expired(topic, SESSION_LIFETIME_us);
+    topic_retire_if_expired(topic, IMPLICIT_TOPIC_TIMEOUT_us);
     TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(fix.cy, hash));
-    topic_retire_if_expired(topic, SESSION_LIFETIME_us + 1);
+    topic_retire_if_expired(topic, IMPLICIT_TOPIC_TIMEOUT_us + 1);
     TEST_ASSERT_NULL(cy_topic_find_by_hash(fix.cy, hash));
     fixture_deinit(&fix);
 }
