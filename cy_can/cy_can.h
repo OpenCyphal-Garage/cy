@@ -95,8 +95,9 @@ typedef struct
 ///
 /// - It is not possible to respond to them because the sender could not match the response with its message.
 /// - The order is not maintained between them and the other messages.
-/// - They are numbered per topic, not per node. If several nodes publish on the topic, then ordered subscribers may
-///   hold the messages until the end of the reordering window.
+/// - They are numbered per topic, not per node, and the sender counts them along with its other messages. Hence, if
+///   several nodes publish on the topic, or if a node sends both kinds of messages, then ordered subscribers may hold
+///   the messages until the end of the reordering window.
 ///
 /// Returns NULL on failure. The iface_count must be in [1, CANARD_IFACE_COUNT].
 cy_platform_t* cy_can_new(const uint_least8_t          iface_count,

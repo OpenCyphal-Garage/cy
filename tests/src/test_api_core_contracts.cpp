@@ -1654,15 +1654,14 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
     TEST_ASSERT_TRUE(saw_clean_run);
 }
 
-/// Test dedup OOM during on_message for reliable messages.
-/// Covers line 3458 (dedup_t allocation fails).
-void test_api_core_dedup_oom_on_reliable_message()
+/// A reliable message is dropped if there is no memory to remember it.
+void test_api_core_session_oom_on_reliable_message()
 {
     test_platform_t platform{};
     platform_init(&platform);
-    cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("oom/dedup/topic"), 256U);
+    cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("oom/session/topic"), 256U);
     TEST_ASSERT_NOT_NULL(sub);
-    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("oom/dedup/topic"));
+    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("oom/session/topic"));
     TEST_ASSERT_NOT_NULL(topic);
 
     // First, deliver a reliable message successfully so the internal state is set up.
@@ -1685,7 +1684,7 @@ void test_api_core_dedup_oom_on_reliable_message()
     const cy_arrival_t arr = cy_arrival_move(sub);
     cy_message_refcount_dec(arr.message.content);
 
-    // Now fail the dedup allocation for a new remote so the dedup_t allocation fails.
+    // Now fail the allocation of the session state for a new remote.
     platform.alloc_counter       = 0U;
     platform.fail_after_n_allocs = 0U; // Fail immediately.
     {
@@ -1696,7 +1695,7 @@ void test_api_core_dedup_oom_on_reliable_message()
         cy_message_t* const msg = cy_test_message_make(&platform.message_heap, wire.data(), wire.size());
         TEST_ASSERT_NOT_NULL(msg);
 
-        // Use a different remote_id to trigger a new dedup entry allocation.
+        // Use a different remote_id to trigger a new allocation.
         const cy_lane_t lane = { .id = UINT64_C(0xDEF), .ctx = { { 0 } }, .prio = cy_prio_nominal };
         cy_message_ts_t mts{};
         mts.timestamp = platform.now + 1;
@@ -1705,7 +1704,7 @@ void test_api_core_dedup_oom_on_reliable_message()
     }
     platform.fail_after_n_allocs = SIZE_MAX;
 
-    // The message should have been dropped (dedup OOM), so the subscriber should NOT have a new message.
+    // The message should have been dropped (OOM), so the subscriber should NOT have a new message.
     TEST_ASSERT_FALSE(cy_future_done(sub));
 
     cy_future_destroy(sub);
@@ -1960,7 +1959,7 @@ int main()
     RUN_TEST(test_api_core_gossip_oom_sweep_resolves_collision);
     RUN_TEST(test_api_core_subscribe_larger_extent_grows_reader);
     RUN_TEST(test_api_core_subscribe_then_advertise_oom_sweep);
-    RUN_TEST(test_api_core_dedup_oom_on_reliable_message);
+    RUN_TEST(test_api_core_session_oom_on_reliable_message);
     RUN_TEST(test_api_core_gossip_coupling_oom_sweep);
     RUN_TEST(test_api_core_gossip_pins_topic_with_pub_writer);
     RUN_TEST(test_cy_resolve_uses_node_home_and_namespace);

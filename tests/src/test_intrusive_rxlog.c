@@ -348,6 +348,13 @@ static void test_session_match(void)
         TEST_ASSERT_FALSE(session_match(&self, other - rnd(&fix, limit), other));
         TEST_ASSERT_EQUAL_UINT64(old.first_min, self.first_min);
         TEST_ASSERT_EQUAL_UINT64(old.first_max, self.first_max);
+        // The comparison is ambiguous halfway around the circle.
+        for (uint64_t k = 0U; k < 7U; k++) {
+            const uint64_t opposite = first + (UINT64_C(1) << 63U) + k - 3U;
+            TEST_ASSERT_FALSE(session_match(&self, opposite - rnd(&fix, limit), opposite));
+            TEST_ASSERT_FALSE(session_match(&self, opposite, opposite));
+            TEST_ASSERT_FALSE(session_match(&self, opposite, opposite + rnd(&fix, limit)));
+        }
         // The bounds are exact at the ends of the range of each logarithm.
         const uint64_t span = (UINT64_C(1) << rnd(&fix, LOG_SEQNO_MAX)) - 1U;
         TEST_ASSERT_TRUE(session_match(&self, (first + span) - (2U * span), first));

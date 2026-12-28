@@ -4,6 +4,7 @@
 // - No subscriber receives the same message twice. Ordered subscribers receive them in the order of publication.
 // - A message that arrives while its publisher is still waiting for the outcome is delivered.
 // - If the publisher is told that the message is delivered, it is delivered.
+// - The lack of memory is only reported if there is any.
 // - The same applies to responses. In addition, the server is only told to stop if the client is gone, and never for a
 //   response that the client has accepted.
 //
@@ -127,9 +128,10 @@ struct node_t : cy_platform_t
     std::size_t                              index = 0U;
     guarded_heap_t                           heap{};
     cy_us_t                                  transit_max = 0;
-    cy_us_t                                  offset      = 0; ///< Of the clock.
-    double                                   rate        = 1; ///< Of the clock.
-    double                                   oom         = 0; ///< The probability of an allocation failure.
+    cy_us_t                                  offset      = 0;     ///< Of the clock.
+    double                                   rate        = 1;     ///< Of the clock.
+    double                                   oom         = 0;     ///< The probability of an allocation failure.
+    bool                                     scarce      = false; ///< True if allocations may fail.
     std::uint64_t                            session     = 0U;
     std::set<std::uint32_t>                  readers{};
     std::vector<subscriber_t*>               subscribers{};
@@ -158,6 +160,7 @@ struct simulator_t
     std::deque<record_t>                 records{};
     std::deque<response_t>               responses{};
     std::function<stream_t()>            respond{}; ///< If set, invoked for every request to choose the parameters.
+    std::function<void(subscriber_t&)>   react{};   ///< If set, invoked at the end of the callback of the subscriber.
     std::deque<subscriber_t>             subscribers{};
     std::string                          name{};
     std::string                          failure{};
@@ -344,20 +347,25 @@ std::size_t payload_id(const cy_message_t* const message)
 
 extern "C" void on_arrival(cy_future_t* const future)
 {
+    auto&              self    = *static_cast<subscriber_t*>(cy_future_context(future).ptr[0]);
+    simulator_t&       sim     = *static_cast<simulator_t*>(cy_future_context(future).ptr[1]);
+    node_t&            node    = *sim.nodes.at(self.node);
     const cy_arrival_t arrival = cy_arrival_move(future);
-    if (arrival.message.content != nullptr) { // Otherwise, it is an error.
+    if (arrival.message.content == nullptr) {
+        if ((cy_future_error(future) != CY_ERR_MEMORY) || !node.scarce) {
+            sim.fail("false error");
+        }
+    } else {
         const std::size_t id = payload_id(arrival.message.content);
         cy_message_refcount_dec(arrival.message.content);
-        auto&        self = *static_cast<subscriber_t*>(cy_future_context(future).ptr[0]);
-        simulator_t& sim  = *static_cast<simulator_t*>(cy_future_context(future).ptr[1]);
-        record_t&    rec  = sim.records.at(id);
+        record_t& rec = sim.records.at(id);
         // If there are several subscribers on the node, only one of them can respond.
         if (rec.delivered.insert(self.node).second && rec.request && sim.respond) {
             stream_t stream   = sim.respond();
             stream.breadcrumb = arrival.breadcrumb;
             stream.request    = id;
             stream.next       = sim.now;
-            sim.nodes.at(self.node)->streams.push_back(stream);
+            node.streams.push_back(stream);
         }
         self.held.erase(id);
         if (!self.received.insert(id).second) {
@@ -369,6 +377,9 @@ extern "C" void on_arrival(cy_future_t* const future)
                 sim.fail("message " + std::to_string(id) + " after " + std::to_string(last - 1U));
             }
             last = id + 1U;
+        }
+        if (sim.react) {
+            sim.react(self);
         }
     }
 }
@@ -728,6 +739,17 @@ void random_subscribe(node_t& self)
     subscribe(self, name, ordered ? static_cast<cy_us_t>(sim.uniform() * static_cast<double>(max_window)) : -1);
 }
 
+void random_change_subscribers(node_t& self)
+{
+    simulator_t&      sim   = *self.sim;
+    const std::size_t count = self.subscribers.size();
+    if ((count > 2U) || ((count > 0U) && sim.chance(0.4))) {
+        unsubscribe(self, static_cast<std::size_t>(sim.rng() % count));
+    } else {
+        random_subscribe(self);
+    }
+}
+
 void random_advertise(node_t& self, const std::string& topic)
 {
     simulator_t& sim = *self.sim;
@@ -766,6 +788,7 @@ void random_case(const std::uint64_t seed, totals_t& totals)
         node_t& node    = add_node(sim, static_cast<cy_us_t>(sim.log_uniform(1.5, 30) * 1e6));
         node.rate       = 1 + ((sim.uniform() - 0.5) * 1e-4);
         node.oom        = (oom && (i > 0U)) ? (sim.uniform() * 0.3) : 0;
+        node.scarce     = node.oom > 0;
         sim.transit_max = std::min(sim.transit_max, (node.transit_max * 9) / 10); // The clocks are not exact.
         for (cy_us_t at = 0; (at < duration) && sim.chance(0.8);) {
             const cy_us_t from = at + static_cast<cy_us_t>(sim.log_uniform(5, 400) * 1e6);
@@ -784,6 +807,20 @@ void random_case(const std::uint64_t seed, totals_t& totals)
     node_t& first = *sim.nodes.front();
     random_subscribe(*sim.nodes.at(1U));
     random_subscribe(*sim.nodes.at(2U));
+
+    sim.react = [&](const subscriber_t& sub) {
+        node_t& node = *sim.nodes.at(sub.node);
+        if (sim.chance(0.003)) {
+            unsubscribe(node,
+                        static_cast<std::size_t>(std::ranges::find(node.subscribers, &sub) - node.subscribers.begin()));
+        }
+        if (sim.chance(0.003)) {
+            random_subscribe(node);
+        }
+        if (sim.chance(0.003)) {
+            random_publish(node, sim.chance(0.5), max_timeout);
+        }
+    };
 
     constexpr cy_us_t step = 50'000;
     for (cy_us_t next = 0; sim.now < duration;) {
@@ -815,12 +852,7 @@ void random_case(const std::uint64_t seed, totals_t& totals)
             retire_future(first, first.pending.begin()->first);
         }
         if (sim.chance(0.0003)) {
-            node_t& node = *sim.nodes.at(sim.chance(0.5) ? 1U : 2U);
-            if ((node.subscribers.size() > 1U) || (!node.subscribers.empty() && sim.chance(0.3))) {
-                unsubscribe(node, static_cast<std::size_t>(sim.rng() % node.subscribers.size()));
-            } else {
-                random_subscribe(node);
-            }
+            random_change_subscribers(*sim.nodes.at(sim.chance(0.5) ? 1U : 2U));
         }
         if (sim.chance(0.0002)) {
             restart(first);
@@ -830,6 +862,7 @@ void random_case(const std::uint64_t seed, totals_t& totals)
     for (const auto& node : sim.nodes) {
         node->streams.clear();
     }
+    sim.react = {};
     while (!sim.network.empty() || std::ranges::any_of(sim.nodes, is_busy)) {
         spin(sim, step);
     }
@@ -863,7 +896,9 @@ void test_api_delivery_sim_random()
     std::cout << "published " << totals.published << ", reliable " << totals.reliable << ", delivered "
               << totals.delivered << ", failed " << totals.failed << ", requests " << totals.requests << ", responses "
               << totals.responses << ", received " << totals.received << ", rejected " << totals.rejected << "\n";
-    TEST_ASSERT_TRUE((totals.delivered > 0U) && (totals.received > 0U) && (totals.rejected > 0U));
+    if (seeds().back() > (seeds().front() + 10U)) { // The individual cases do not cover everything.
+        TEST_ASSERT_TRUE((totals.delivered > 0U) && (totals.received > 0U) && (totals.rejected > 0U));
+    }
 }
 
 // =====================================================================================================================

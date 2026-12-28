@@ -1318,7 +1318,6 @@ void test_api_gossip_rejects_invalid_lage()
 }
 /// When a subscriber is destroyed (disposed) but a second subscriber on the same topic is still alive,
 /// a message arriving should be delivered only to the live subscriber -- the disposed one early-returns.
-/// This covers line 2959 (subscriber_notify when subscriber is disposed).
 void test_api_disposed_subscriber_skipped_on_message()
 {
     test_platform_t platform{};
@@ -1348,7 +1347,7 @@ void test_api_disposed_subscriber_skipped_on_message()
     // Dispose the doomed subscriber but do NOT spin yet -- it is now disposed but not yet destroyed.
     cy_future_destroy(sub_doomed);
 
-    // Now dispatch a message. The disposed subscriber should be skipped (line 2959), the live one should get it.
+    // Now dispatch a message. The disposed subscriber should be skipped, the live one should get it.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(0x7001), UINT64_C(0xDE), 100, 0x77U);
 
     TEST_ASSERT_EQUAL_size_t(1U, capture_live.count);
@@ -1570,6 +1569,56 @@ void test_api_message_nack_conditions()
     }
 }
 
+struct subscribe_in_callback_t
+{
+    test_platform_t* platform = nullptr;
+    cy_future_t*     created  = nullptr;
+};
+
+extern "C" void on_arrival_subscribe_ordered(cy_future_t* const sub)
+{
+    auto* const self = static_cast<subscribe_in_callback_t*>(cy_future_context(sub).ptr[0]);
+    if (self->created == nullptr) {
+        self->created = cy_subscribe_ordered(self->platform->cy, cy_str("rx/callback/*"), 256U, 0);
+        TEST_ASSERT_NOT_NULL(self->created);
+    }
+}
+
+/// An ordered subscriber is created while a message is being delivered. It must not report an error merely because
+/// there is no state for it yet.
+void test_api_ordered_subscriber_created_in_callback()
+{
+    for (const std::uint8_t type : { header_msg_best_effort, header_msg_reliable }) {
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        cy_future_t* const      pattern  = cy_subscribe(platform.cy, cy_str("rx/callback/*"), 256U);
+        cy_future_t* const      verbatim = cy_subscribe(platform.cy, cy_str("rx/callback/a"), 256U);
+        subscribe_in_callback_t context{ .platform = &platform };
+        TEST_ASSERT_NOT_NULL(pattern);
+        TEST_ASSERT_NOT_NULL(verbatim);
+        cy_future_context_set(verbatim, cy_user_context_t{ { &context } });
+        cy_future_callback_set(verbatim, on_arrival_subscribe_ordered);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/callback/a"));
+        dispatch_message_in_session(&platform, topic, type, 0U, { 0U, 0U, 0U });
+        TEST_ASSERT_NOT_NULL(context.created);
+        TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(context.created));
+        TEST_ASSERT_EQUAL_size_t(0U, platform.async_error_count);
+        dispatch_message_in_session(&platform, topic, type, 1U, { 1U, 0U, 0U });
+        platform.now++;
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        TEST_ASSERT_TRUE(cy_arrival_count(context.created) > 0U);
+        TEST_ASSERT_EQUAL_UINT64(2U, cy_arrival_count(pattern));
+        cy_future_destroy(pattern);
+        cy_future_destroy(verbatim);
+        cy_future_destroy(context.created);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
+        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
+    }
+}
+
 /// The numbers that are unreachable in practice are not accepted because the tags could no longer be compared.
 void test_api_invalid_log_seqno()
 {
@@ -1721,8 +1770,7 @@ void test_api_ordered_disposed_subscriber_drops_interned_messages()
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
-/// When a large tag gap exceeds the reordering capacity, the reordering manager resequences (line 3308).
-/// This covers the branch at line 3307 where lin_tag > last_ejected_lin_tag + capacity after clearing interned.
+/// When a large tag gap exceeds the reordering capacity, the subscriber only waits for the most recent messages.
 void test_api_ordered_resequencing_on_large_tag_gap()
 {
     test_platform_t platform{};
@@ -1741,7 +1789,7 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/reseq"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // First message (tag=100) triggers factory -> resequence. baseline=92, last_ejected=0, lin_tag(100)=8. Interned.
+    // The first message is interned because there may be older ones.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(100), UINT64_C(0xF2), 110, 0xB1U);
     TEST_ASSERT_EQUAL_size_t(0U, capture.count); // Interned.
 
@@ -1750,9 +1798,7 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // tag=100 ejected on timeout.
 
-    // Now last_ejected_lin_tag=8, baseline=92. Send tag=1000 which gives lin_tag=1000-92=908.
-    // 908 > 8+16=24 -> enters the while loop but interned_count=0 so loop doesn't execute.
-    // Then 908 > 8+16=24 still -> resequence (line 3307-3308).
+    // Now the last tag is 100, so 1000 is too far ahead.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(1000), UINT64_C(0xF2), 210, 0xB2U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // Interned after resequence, not ejected yet.
 
@@ -1770,7 +1816,7 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
-/// OOM during reordering slot allocation (line 3328).
+/// OOM during reordering slot allocation.
 /// When mem_alloc_zero fails for the reordering_slot_t, the message is dropped and an async error is reported.
 void test_api_ordered_reordering_slot_alloc_oom()
 {
@@ -1791,7 +1837,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/slotoom"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // First message (tag=100) triggers factory -> resequence. baseline=92, last_ejected=0, lin_tag(100)=8. Interned.
+    // The first message is interned because there may be older ones.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(100), UINT64_C(0xF3), 110, 0xC1U);
     TEST_ASSERT_EQUAL_size_t(0U, capture.count); // Interned.
 
@@ -1800,8 +1846,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // tag=100 ejected on timeout.
 
-    // Now fail all subsequent allocations and send tag=102 (lin_tag=10, needs new slot -> OOM at line 3326).
-    // last_ejected_lin_tag=8, so lin_tag=10 != 8+1=9, within capacity -> intern path -> alloc fails.
+    // Now fail all subsequent allocations and send tag=102, which needs a new slot because 101 is missing.
     platform.alloc_counter       = 0U;
     platform.fail_after_n_allocs = 0U;
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(102), UINT64_C(0xF3), 210, 0xC3U);
@@ -1809,7 +1854,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     TEST_ASSERT_TRUE(platform.async_error_count > 0U); // Async error reported.
     platform.fail_after_n_allocs = SIZE_MAX;           // Re-enable allocator.
 
-    // Send tag=101 (lin_tag=9 = last_ejected+1 = immediate eject).
+    // Send tag=101 (immediate eject).
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(101), UINT64_C(0xF3), 220, 0xC2U);
     TEST_ASSERT_EQUAL_size_t(2U, capture.count); // Ejected immediately.
 
@@ -1822,7 +1867,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
-/// Duplicate message in the reordering interned set (line 3342).
+/// Duplicate message in the reordering interned set.
 /// When the same out-of-order tag is delivered twice before ejection, the second is detected as duplicate.
 void test_api_ordered_reordering_duplicate_interned()
 {
@@ -1842,7 +1887,7 @@ void test_api_ordered_reordering_duplicate_interned()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/dupintern"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // First message (tag=100) triggers factory -> resequence. baseline=92, last_ejected=0, lin_tag(100)=8. Interned.
+    // The first message is interned because there may be older ones.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(100), UINT64_C(0xF4), 110, 0xD1U);
     TEST_ASSERT_EQUAL_size_t(0U, capture.count); // Interned.
 
@@ -1851,15 +1896,15 @@ void test_api_ordered_reordering_duplicate_interned()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // tag=100 ejected on timeout.
 
-    // Now last_ejected_lin_tag=8, baseline=92. Send tag=102 (lin_tag=10, not next expected 9). Gets interned.
+    // Send tag=102, which is not the next expected one. Gets interned.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(102), UINT64_C(0xF4), 210, 0xD3U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // Interned.
 
-    // Send tag=102 again (duplicate in interned set, line 3340-3342).
+    // Send tag=102 again (duplicate in interned set).
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(102), UINT64_C(0xF4), 220, 0xD3U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // Duplicate dropped, no new delivery.
 
-    // Send tag=101 (lin_tag=9 = last_ejected+1) to close the gap and eject tag=101 + interned tag=102.
+    // Send tag=101 to close the gap and eject tag=101 + interned tag=102.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(101), UINT64_C(0xF4), 230, 0xD2U);
     TEST_ASSERT_EQUAL_size_t(3U, capture.count); // tag=101 ejected + tag=102 ejected from intern.
 
@@ -1961,6 +2006,7 @@ int main()
     RUN_TEST(test_api_log_expiration);
     RUN_TEST(test_api_log_expiration_without_subscribers);
     RUN_TEST(test_api_message_nack_conditions);
+    RUN_TEST(test_api_ordered_subscriber_created_in_callback);
     RUN_TEST(test_api_invalid_log_seqno);
     RUN_TEST(test_api_remote_states_are_kept_since_the_last_reception);
     RUN_TEST(test_api_ordered_disposed_subscriber_drops_interned_messages);

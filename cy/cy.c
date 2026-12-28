@@ -77,7 +77,7 @@ struct cy_tree_t
 #define GOSSIP_PERIOD_DITHER_RATIO 8
 
 // The longest time that a message may take from its transmission until the receiver processes it, including the time in
-// the queues of the drivers and of the network equipment.
+// the queues of the drivers and of the network equipment. It should have some margin for the drift of the clocks.
 //
 // What a node remembers about the messages and responses that it has accepted is discarded this long after the end of
 // the time that the sender has announced for its retransmissions. If this is too small, a very late copy may be
@@ -857,12 +857,13 @@ typedef struct
 {
     cy_tree_t index; // By the log and the first number.
     rxlog_t*  log;
-    size_t    run;     // How many complete groups right before this one are covered as well.
+    uint32_t  run;     // How many complete groups right before this one are covered as well.
     uint64_t  first;   // Always a multiple of the group size.
     cy_us_t   dead_at; // BIG_BANG if new, i.e., nothing is accepted yet.
     bitmap_t  bitmap[BITMAP_WORDS(RXLOG_BLOCK_BITS)];
 } rxlog_block_t;
 static_assert((sizeof(void*) > 4) || (sizeof(rxlog_block_t) <= (64 - 8)), "o1heap block spill");
+static_assert(BITMAP_WORDS(RXLOG_BLOCK_BITS) == 2, "see rxlog_block_merge()");
 
 // The cleanup visits a few items per call, starting from the cursors, or from the beginning if they are NULL.
 typedef struct
@@ -990,6 +991,14 @@ static void rxlog_accept(const cy_t* const    cy,
         }
     }
     rxlog_block_merge(cy, set, block);
+}
+
+// Best-effort items are not retransmitted, so they are only recorded to complete the block sooner, if there is one.
+static void rxlog_fill(const cy_t* const cy, rxlog_set_t* const set, rxlog_block_t* const block, const uint64_t number)
+{
+    if ((block != NULL) && !rxlog_test(block, number)) {
+        rxlog_accept(cy, set, block, number, BIG_BANG);
+    }
 }
 
 static void rxlog_free_if_discarded(const cy_t* const cy, const rxlog_set_t* const set, rxlog_t* const log)
@@ -2370,7 +2379,7 @@ static void publish_future_release_associations(publish_future_t* const self)
         // Don't register ack loss when canceled prematurely because there may not have been enough time for round trip.
         // Also, don't register any ack loss if at least one publication has failed, that is obvious.
         const uint64_t seqno = self->base.key - topic->pub_tag_baseline;
-        CY_ASSERT(seqno < (1ULL << 48U)); // sanity/math check -- values above 2**48 are unreachable in practice.
+        CY_ASSERT(seqno < (1ULL << LOG_SEQNO_MAX)); // sanity/math check
         if (bitmap_test(self->assoc_knockout, i) && (seqno >= ass->seqno_witness) && (!self->compromised)) {
             ass->slack++;
         }
@@ -2826,8 +2835,8 @@ static bool on_response(cy_topic_t* const       topic,
             return false;
         }
         rxlog_accept(cy, set, block, number, dead_at);
-    } else if ((block != NULL) && !rxlog_test(block, number)) { // Only to complete the block sooner.
-        rxlog_accept(cy, set, block, number, BIG_BANG);
+    } else {
+        rxlog_fill(cy, set, block, number);
     }
     request_on_response(future, seqno, message, lane);
     return true;
@@ -3392,15 +3401,14 @@ static int32_t session_cavl_compare(const void* const user, const cy_tree_t* con
     return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
 }
 
-// Returns false if the first tag of the message is not in the range, meaning that it belongs to another session.
+// Returns false if the ranges of the first tag do not overlap, meaning that the message belongs to another session.
 static bool session_match(session_t* const self, const uint64_t first_min, const uint64_t first_max)
 {
-    const uint64_t min = is_before(self->first_min, first_min) ? first_min : self->first_min;
-    const uint64_t max = is_before(first_max, self->first_max) ? first_max : self->first_max;
-    const bool     out = !is_before(max, min);
+    const uint64_t limit = (first_max - first_min) + (self->first_max - self->first_min);
+    const bool     out   = (first_max - self->first_min) <= limit;
     if (out) {
-        self->first_min = min;
-        self->first_max = max;
+        self->first_min = is_before(self->first_min, first_min) ? first_min : self->first_min;
+        self->first_max = is_before(first_max, self->first_max) ? first_max : self->first_max;
     }
     return out;
 }
@@ -3448,13 +3456,15 @@ static bool on_message(cy_t* const           cy,
     session_clean(topic, now);      // Before the lookup because it may release the state that we need.
 
     const uint32_t   fields      = (uint32_t)header[1] + ((uint32_t)header[2] * 256U);
-    const uint64_t   seqno_min   = (1ULL << (fields & 63U)) - 1U; // The actual seqno is up to two times larger.
     const byte_t     log_timeout = (byte_t)((fields >> 6U) & 15U);
     const byte_t     log_backlog = (byte_t)((fields >> 10U) & 7U);
     const uint64_t   tag         = deserialize_u64(&header[16]);
+    const uint64_t   seqno_min   = (1ULL << (fields & 63U)) - 1U;
+    const uint64_t   first_max   = tag - seqno_min;
+    const uint64_t   first_min   = first_max - seqno_min; // The seqno is up to two times larger.
     session_t* const known       = (session_t*)cavl2_find(topic->sub_log.logs, &lane.id, session_cavl_compare);
-    session_t* self = ((known != NULL) && session_match(known, tag - (2U * seqno_min), tag - seqno_min)) ? known : NULL;
-    rxlog_block_t* block = rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
+    session_t*       self        = ((known != NULL) && session_match(known, first_min, first_max)) ? known : NULL;
+    rxlog_block_t*   block       = rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
 
     // Without subscribers we cannot accept, so we only re-ack the messages accepted earlier in case our acks got lost.
     // The state must not be prolonged, otherwise the remotes could keep unused topics forever.
@@ -3494,8 +3504,8 @@ static bool on_message(cy_t* const           cy,
             self->log.remote_id = lane.id;
             self->log.mark      = mark;
             self->log.dead_at   = dead_at;
-            self->first_min     = tag - (2U * seqno_min);
-            self->first_max     = tag - seqno_min;
+            self->first_min     = first_min;
+            self->first_max     = first_max;
             (void)cavl2_find_or_insert(
               &topic->sub_log.logs, &lane.id, session_cavl_compare, &self->log.index, cavl2_trivial_factory);
         }
@@ -3562,7 +3572,7 @@ static bool on_message(cy_t* const           cy,
                     if (rr->interned_count > 0) { // The state must not expire while messages are held.
                         self->log.dead_at = later(self->log.dead_at, now + sub->params.reordering_window);
                     }
-                } else {
+                } else if (ordered) { // Otherwise, the subscriber has just been created by one of the callbacks.
                     ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
                     subscriber_notify_error(sub, CY_ERR_MEMORY);
                 }
@@ -3582,8 +3592,8 @@ static bool on_message(cy_t* const           cy,
         } else if (block->dead_at == BIG_BANG) {
             rxlog_block_destroy(cy, &topic->sub_log, block);
         }
-    } else if ((block != NULL) && !rxlog_test(block, tag)) { // Only to complete the block sooner.
-        rxlog_accept(cy, &topic->sub_log, block, tag, BIG_BANG);
+    } else {
+        rxlog_fill(cy, &topic->sub_log, block, tag);
     }
     return acknowledge;
 }

@@ -431,6 +431,9 @@ cy_future_t* cy_subscribe(cy_t* const cy, const cy_str_t name, const size_t exte
 /// messages arrive later, they will be dropped since ejecting them would violate the ordering constraint.
 /// This is not a hard limit: a message may be held longer if the ones preceding it also arrive late, or ejected sooner
 /// if a much newer message arrives.
+///
+/// The first message received from a remote, or the first one after a long silence, is usually held for this long as
+/// well because it is not known if it has overtaken any others.
 cy_future_t* cy_subscribe_ordered(cy_t* const    cy,
                                   const cy_str_t name,
                                   const size_t   extent,

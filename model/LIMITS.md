@@ -1,6 +1,6 @@
 # Known limits
 
-This is a catalog of the known scenarios where the delivery guarantees of the session layer do not hold and which are not considered defects. Each entry explains why there is no attempt to rectify it. The mechanisms involved are described in `DESIGN.md`. The numbers are only given in the examples; they depend on the implementation and its configuration.
+This is a catalog of the known scenarios where the delivery guarantees of the session layer do not hold and which are not considered defects. Each entry explains why there is no attempt to rectify it. The mechanisms involved are described in `DESIGN.md`. The numbers are only given in the examples; they depend on the implementation and its configuration. What is said about messages also applies to responses unless noted otherwise.
 
 A scenario does not belong here merely because it is pathological. There must be a reason to accept it:
 
@@ -12,7 +12,7 @@ Anything that is neither listed here nor documented in the API is a defect and s
 
 ## Message loss
 
-Unless noted otherwise, the same applies to responses. The publisher finds out because the message is not acknowledged. If there are several subscribers, it only finds out if none of them has acknowledged the message.
+Unless noted otherwise, the publisher finds out because the message is not acknowledged. If there are several subscribers, it only finds out if none of them has acknowledged the message.
 
 ### ⛔ Lack of memory
 
@@ -28,7 +28,7 @@ If a message has been acknowledged by all subscribers that the publisher knows, 
 
 _Example_: 2000 messages per second are published. One of them is delayed by 200 ms on its way to a subscriber that has just joined, whereas the other subscriber has already acknowledged it.
 
-_Why accepted_: the publisher does not wait for unknown subscribers anyway. If the message had been lost instead of delayed, it would not have been retransmitted.
+_Why accepted_: the publisher does not wait for unknown subscribers anyway. If the message had been lost instead of delayed, it would not have been retransmitted. Responses are not affected.
 
 ### 🪐 Millions of newer messages
 
@@ -36,7 +36,7 @@ A message can only be recovered until a very large number of newer messages have
 
 _Example_: 10000 messages per second are published with a deadline of 10 minutes, and the connection is lost for 8 minutes. The first messages that are published after the loss of the connection are not delivered.
 
-_Why accepted_: the publisher and the subscribers have to remember all pending messages, so this is only relevant if there are gigabytes of memory.
+_Why accepted_: the publisher and the subscribers have to remember all pending messages, so this is only relevant if there are gigabytes of memory. Responses are not affected.
 
 ### ⛔ Change of the CAN node-ID of a client
 
@@ -78,7 +78,7 @@ If a message from before the restart of the publisher arrives after the first me
 
 _Example_: a publisher restarts within a second. One of its last messages is delayed in a redundant network by two seconds.
 
-_Why accepted_: it takes an unusual delay in addition to a very fast restart. The subscribers could remember the previous session as well, but this would add complexity to the reception of every message.
+_Why accepted_: it takes an unusual delay in addition to a very fast restart. The subscribers could remember the previous session as well, but this would add complexity to the reception of every message. Responses are not affected.
 
 ### ⛔ Change of the CAN node-ID
 
