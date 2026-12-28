@@ -80,8 +80,8 @@ struct cy_tree_t
 // the queues of the drivers and of the network equipment. It should have some margin for the drift of the clocks.
 //
 // What a node remembers about the messages and responses that it has accepted is discarded this long after the end of
-// the time that the sender has announced for its retransmissions. If this is too small, a very late copy may be
-// accepted again. Larger values take more memory.
+// the time that the sender has announced. If this is too small, a very late copy may be accepted again. Larger values
+// take more memory.
 #ifndef CY_CONFIG_TRANSIT_MAX_us
 #define CY_CONFIG_TRANSIT_MAX_us (60 * MEGA)
 #endif
@@ -1145,7 +1145,7 @@ struct cy_topic_t
     // and inherit the displaced topic's existing writer; otherwise the new writer is created on the next publication.
     uint64_t   pub_tag_baseline; // Randomly chosen once when topic created.
     uint64_t   pub_seqno;        // Grows from zero, added to the tag baseline to obtain the tag.
-    cy_us_t    pub_deadline_max; // The latest deadline of all reliable messages so far, incl. the completed ones.
+    cy_us_t    pub_deadline_max; // The latest deadline of all messages so far, incl. the completed ones.
     size_t     pub_count;        // Number of active advertisements; counted for garbage collection.
     writer_t*  pub_writer;       // Refcounted, from cy->writers. NULL until first publish (lazy).
     cy_tree_t* pub_futures_by_tag;
@@ -2329,6 +2329,7 @@ static cy_err_t do_publish(cy_publisher_t* const pub,
     if (out_tag != NULL) {
         *out_tag = tag;
     }
+    topic->pub_deadline_max = later(topic->pub_deadline_max, deadline);
     return do_publish_impl(pub, deadline, message, header_type, tag, NULL);
 }
 

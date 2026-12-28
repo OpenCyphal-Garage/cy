@@ -545,8 +545,7 @@ cy_publisher_t* advertise(node_t& self, const std::string& topic)
     return publisher;
 }
 
-/// Best-effort if there is no timeout.
-std::size_t publish(node_t& self, const std::string& topic, const cy_us_t timeout = 0)
+std::size_t publish(node_t& self, const std::string& topic, const bool reliable, const cy_us_t timeout)
 {
     cy_publisher_t* const publisher = advertise(self, topic);
     const no_oom_t        guard(enter(self));
@@ -555,20 +554,26 @@ std::size_t publish(node_t& self, const std::string& topic, const cy_us_t timeou
     rec.node     = self.index;
     rec.session  = self.session;
     rec.topic    = topic;
-    rec.reliable = timeout > 0;
+    rec.reliable = reliable;
     self.sim->records.push_back(rec);
     const std::uint64_t payload = id;
     const cy_bytes_t    message = { .size = sizeof(payload), .data = &payload, .next = nullptr };
-    if (timeout > 0) {
+    if (reliable) {
         cy_future_t* const future = cy_publish_reliable(publisher, cy_now(self.cy) + timeout, message);
         TEST_ASSERT_NOT_NULL(future);
         self.pending[future] = id;
         cy_future_context_set(future, cy_user_context_t{ { &self } });
         cy_future_callback_set(future, on_published);
     } else {
-        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_publish(publisher, cy_now(self.cy) + second, message));
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_publish(publisher, cy_now(self.cy) + timeout, message));
     }
     return id;
+}
+
+/// Best-effort if there is no timeout.
+std::size_t publish(node_t& self, const std::string& topic, const cy_us_t timeout = 0)
+{
+    return publish(self, topic, timeout > 0, (timeout > 0) ? timeout : second);
 }
 
 /// The responses are accepted until close_request().
@@ -767,7 +772,7 @@ void random_publish(node_t& self, const bool reliable, const double max_timeout)
     simulator_t&      sim   = *self.sim;
     const std::string topic = sim.chance(0.7) ? "/t/a" : "/t/b";
     random_advertise(self, topic);
-    publish(self, topic, reliable ? static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6) : 0);
+    publish(self, topic, reliable, static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6));
 }
 
 void random_case(const std::uint64_t seed, totals_t& totals)
@@ -1144,6 +1149,39 @@ void test_api_delivery_sim_longest_announced_time_applies()
     finalize(sim);
 }
 
+/// A best-effort message has to wait in the transmission queue, so others overtake it. It is still not delivered out of
+/// order if it is transmitted before its deadline.
+void test_api_delivery_sim_best_effort_overtaken_in_queue()
+{
+    for (const bool reliable : { false, true }) {
+        simulator_t sim{};
+        sim.rng.seed(8U);
+        node_t&             publisher = add_node(sim, second);
+        node_t&             node      = add_node(sim, second);
+        const subscriber_t& ordered   = subscribe(node, "/t/a", second / 10);
+        const subscriber_t& unordered = subscribe(node, "/t/a", -1);
+        spin_for(sim, second);
+        std::vector<frame_t> held{};
+        sim.drop = [&](const frame_t& frame) {
+            const bool hold = (frame.data.at(0) == header_msg_be) && (frame.destination == node.index) && held.empty();
+            if (hold) {
+                held.push_back(frame);
+            }
+            return hold;
+        };
+        const std::size_t late = publish(publisher, "/t/a", false, 100 * second);
+        const std::size_t next = publish(publisher, "/t/a", reliable, second);
+        spin_for(sim, 95 * second);
+        TEST_ASSERT_TRUE(ordered.received.contains(next));
+        held.front().at = sim.now;
+        sim.network.push(held.front());
+        spin_for(sim, second);
+        TEST_ASSERT_FALSE(ordered.received.contains(late));
+        TEST_ASSERT_TRUE(unordered.received.contains(late));
+        finalize(sim);
+    }
+}
+
 /// The first message after a restart must be delivered at once, after those of the previous session that are held.
 /// Best-effort messages do not get lost if many newer ones overtake them.
 void test_api_delivery_sim_restart_and_overtaking()
@@ -1339,6 +1377,7 @@ int main(const int argc, const char* const argv[])
         RUN_TEST(test_api_delivery_sim_very_long_deadline);
         RUN_TEST(test_api_delivery_sim_ordered_best_effort_only);
         RUN_TEST(test_api_delivery_sim_longest_announced_time_applies);
+        RUN_TEST(test_api_delivery_sim_best_effort_overtaken_in_queue);
         RUN_TEST(test_api_delivery_sim_restart_and_overtaking);
         RUN_TEST(test_api_delivery_sim_retirement);
         RUN_TEST(test_api_delivery_sim_response_after_client_left);

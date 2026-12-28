@@ -2036,8 +2036,8 @@ void test_message_header_log_timeout_values()
     }
 }
 
-// The latest deadline of all reliable messages on the topic counts, even if they are no longer pending.
-void test_message_header_log_timeout_covers_all_reliable_messages()
+// The latest deadline of all messages on the topic counts, even if they are no longer pending.
+void test_message_header_log_timeout_covers_all_messages()
 {
     constexpr std::uint32_t baseline = 1000U;
     test_platform_t         platform{};
@@ -2065,9 +2065,13 @@ void test_message_header_log_timeout_covers_all_reliable_messages()
         }
     };
 
-    // Best-effort messages are not retransmitted.
-    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub_a, platform.now + 1'000'000'000, msg));
+    // Best-effort messages are not retransmitted, but they may have to wait before they are transmitted.
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub_a, platform.now, msg));
     check(0U);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub_a, platform.now + 2'000'000, msg));
+    check(1U);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub_b, platform.now, msg));
+    check(1U);
 
     // The request has the latest deadline, so the other messages do not matter regardless of the order.
     cy_future_t* const early = cy_publish_reliable(pub_b, platform.now + 4'000'000, msg);
@@ -2086,7 +2090,9 @@ void test_message_header_log_timeout_covers_all_reliable_messages()
 
     // The topics are independent.
     TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(other, platform.now + 1'000'000'000, msg));
-    check(0U);
+    check(9U);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_publish(pub_b, platform.now, msg));
+    check(6U);
 
     // The value decreases in the retransmissions. The first message is retransmitted as well despite its own deadline.
     const auto expected = [&]() {
@@ -2299,7 +2305,7 @@ int main()
     RUN_TEST(test_response_ack_unicast_failure);
     RUN_TEST(test_message_header_layout);
     RUN_TEST(test_message_header_log_timeout_values);
-    RUN_TEST(test_message_header_log_timeout_covers_all_reliable_messages);
+    RUN_TEST(test_message_header_log_timeout_covers_all_messages);
     RUN_TEST(test_message_header_log_backlog);
     return UNITY_END();
 }
