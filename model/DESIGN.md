@@ -153,7 +153,7 @@ The counter is created together with the topic on the publishing node and is sha
 
 `log_timeout` tells for how long the publisher may still retransmit, so that the subscribers know for how long they have to remember what they have accepted. It is computed anew for every transmission, and it covers all reliable messages that the node has published on the topic so far, regardless of their outcome, instead of only the one that carries it, because the subscribers also have to know when no older reliable message can arrive anymore. The remaining time is less than $2^{\text{log\textunderscore{}timeout}+1}$ seconds, unless the value is saturated.
 
-`log_backlog` tells the distance to the oldest pending reliable message on the topic, so that the subscribers can forget everything before it early; anything older that arrives nonetheless is refused. The distance is the difference between the tags of this message and that one, or zero if there is none. It is less than $2^{2 \times \text{log\textunderscore{}backlog}+8}$, unless it is capped; the scale is coarse because the subscribers are expected to release memory in blocks.
+`log_backlog` tells the distance to the oldest pending reliable message on the topic, so that the subscribers can forget everything before it early; any older reliable message that arrives nonetheless is refused. The distance is the difference between the tags of this message and that one, or zero if there is none. It is less than $2^{2 \times \text{log\textunderscore{}backlog}+8}$, unless it is capped; the scale is coarse because the subscribers are expected to release memory in blocks.
 
 ```bash
 uint8  type
@@ -176,7 +176,7 @@ Acknowledgements are sent in response to successfully receiving a reliable messa
 
 A negative acknowledgement is sent if a reliable message is unicast to a node that knows the topic but has no subscribers on it, i.e., after they are destroyed. This informs the publisher that the node is no longer interested, such that it can cease the delivery attempts early instead of waiting for the deadline.
 
-There is no reply if the topic is not known, because it might be about to be discovered by a pattern subscriber, or if a subscriber exists but does not accept the message for any reason, such as lack of memory or an ordering violation. In either case, the next attempt may be successful.
+There is no reply if the topic is not known, because it might be about to be discovered by a pattern subscriber, so the next attempt may be successful. There is no reply either if a subscriber exists but does not accept the message for any reason, such as lack of memory or an ordering violation, because a negative acknowledgement would tell the publisher that the node is no longer interested in the topic.
 
 Multicast messages do not use negative acknowledgements because once a subscriber is destroyed, subject membership is ceased, so further messages from that topic will be unlikely to arrive.
 

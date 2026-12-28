@@ -859,6 +859,11 @@ void random_case(const std::uint64_t seed, totals_t& totals)
         if (sim.chance(0.0002)) {
             restart(first);
         }
+        if (sim.chance(0.0002)) {
+            node_t& node = *sim.nodes.at(sim.chance(0.5) ? 1U : 2U);
+            restart(node);
+            random_subscribe(node);
+        }
     }
     const auto is_busy = [](const std::unique_ptr<node_t>& x) { return !x->pending.empty() || !x->responses.empty(); };
     for (const auto& node : sim.nodes) {
