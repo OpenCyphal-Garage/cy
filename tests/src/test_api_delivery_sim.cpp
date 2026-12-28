@@ -735,9 +735,9 @@ struct totals_t
 
 void random_subscribe(node_t& self)
 {
-    simulator_t& sim     = *self.sim;
-    const bool   ordered = sim.chance(0.4);
-    const char*  name    = sim.chance(0.3) ? "/t/>" : (sim.chance(0.5) ? "/t/a" : "/t/b");
+    simulator_t&      sim     = *self.sim;
+    const bool        ordered = sim.chance(0.4);
+    const char* const name    = sim.chance(0.3) ? "/t/>" : (sim.chance(0.5) ? "/t/a" : "/t/b");
     subscribe(self, name, ordered ? static_cast<cy_us_t>(sim.uniform() * static_cast<double>(max_window)) : -1);
 }
 
