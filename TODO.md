@@ -52,7 +52,7 @@ reason. Existing callbacks that ignore pending futures will keep working.
 ### C2. Only ordered subscribers report `CY_ERR_MEMORY` through the future
 
 If a message is dropped because the reordering state or slot cannot be allocated, the error is reported both via the
-diagnostics and via the future. If the deduplication state cannot be allocated, or if this happens to a response, only
+diagnostics and via the future. If the message cannot be recorded in the log, or if this happens to a response, only
 the diagnostics are used.
 
 - If the application uses `cy_arrival_borrow()`, the previous message is still stored in the future, so an application

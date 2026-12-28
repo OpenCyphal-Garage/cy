@@ -1688,32 +1688,43 @@ void test_api_restart_of_publisher_without_memory()
 }
 
 /// If there is only enough memory for a part of the state, then nothing is kept. Otherwise, several publishers could
-/// hold one part each, so that none of them could ever get the other one.
+/// hold one part each, so that none of them could ever get the other ones.
 void test_api_no_state_without_memory()
 {
-    for (const cy_us_t window : { cy_us_t{ -1 }, cy_us_t{ 1000 } }) {
+    struct scenario_t
+    {
+        cy_us_t      window;
+        std::uint8_t type;
+        std::size_t  allocations; ///< The log and its block; the ordering state and the slot for the message.
+    };
+    for (const scenario_t& scenario : { scenario_t{ -1, header_msg_reliable, 2U },
+                                        scenario_t{ 1000, header_msg_reliable, 4U },
+                                        scenario_t{ 1000, header_msg_best_effort, 3U } }) {
         test_platform_t platform{};
         platform_init(&platform);
         cy_test_message_reset_counters();
-        cy_future_t* const sub = (window < 0) ? cy_subscribe(platform.cy, cy_str("rx/oom"), 256U)
-                                              : cy_subscribe_ordered(platform.cy, cy_str("rx/oom"), 256U, window);
+        cy_future_t* const sub = (scenario.window < 0)
+                                   ? cy_subscribe(platform.cy, cy_str("rx/oom"), 256U)
+                                   : cy_subscribe_ordered(platform.cy, cy_str("rx/oom"), 256U, scenario.window);
         TEST_ASSERT_NOT_NULL(sub);
         const cy_topic_t* const topic     = cy_topic_find_by_name(platform.cy, cy_str("rx/oom"));
         const std::size_t       fragments = guarded_heap_allocated_fragments(&platform.core_heap);
+        const std::size_t       acks      = (scenario.type == header_msg_reliable) ? 1U : 0U;
         platform.expect_async_errors      = true;
-        for (std::size_t i = 0U; i < 5U; i++) {
+        for (std::size_t i = 0U; i <= scenario.allocations; i++) {
+            const bool enough            = i == scenario.allocations;
             platform.alloc_counter       = 0U;
-            platform.fail_after_n_allocs = 1U;
-            dispatch_message_in_session(&platform, topic, header_msg_reliable, 1000U, { 0U, 15U, 7U });
-            TEST_ASSERT_EQUAL_size_t(1U, platform.alloc_counter); // The session only.
-            TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
+            platform.fail_after_n_allocs = i;
+            dispatch_message_in_session(&platform, topic, scenario.type, 1000U, { 3U, 15U, 7U }); // Not the first one.
+            TEST_ASSERT_EQUAL_size_t(i, platform.alloc_counter);
+            TEST_ASSERT_EQUAL_size_t(fragments + (enough ? scenario.allocations : 0U),
+                                     guarded_heap_allocated_fragments(&platform.core_heap));
+            TEST_ASSERT_EQUAL_size_t(enough ? acks : 0U, platform.unicast_count);
         }
-        TEST_ASSERT_EQUAL_size_t(0U, platform.unicast_count);
-        TEST_ASSERT_EQUAL_UINT64(0U, cy_arrival_count(sub));
         platform.fail_after_n_allocs = SIZE_MAX;
-        dispatch_message_in_session(&platform, topic, header_msg_reliable, 1000U, { 0U, 15U, 7U });
+        platform.now += 1'000'000;
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
-        TEST_ASSERT_EQUAL_size_t(1U, platform.unicast_count);
 
         cy_future_destroy(sub);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));

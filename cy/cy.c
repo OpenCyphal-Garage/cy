@@ -3174,7 +3174,7 @@ typedef struct
     const session_t* session;
 
     // Metadata needed for asynchronous ejection.
-    // The topic will be kept alive by our subscription, so there is no lifetime issue. Same for the substitutions.
+    // The topic is not retired while the session exists, so there is no lifetime issue. Same for the substitutions.
     subscriber_t*        subscriber;
     cy_topic_t*          topic;
     cy_unicast_context_t unicast_ctx; // Updated with the latest received message.
@@ -3540,7 +3540,7 @@ static bool on_message(cy_t* const           cy,
                 reordering_context_t ctx = {
                     .session    = self,
                     .subscriber = sub,
-                    .topic      = topic, // The topic and coupling references will be kept alive by the subscriber.
+                    .topic      = topic, // The topic and coupling references will be kept alive by the session.
                     .tag        = tag,
                 };
                 // Will either find an existing state or create a new one; NULL if there is no session or on OOM.
@@ -3592,6 +3592,9 @@ static bool on_message(cy_t* const           cy,
         }
     } else {
         rxlog_fill(cy, &topic->sub_log, block, tag);
+    }
+    if (!acknowledge && (self != known)) { // See above.
+        session_discard(topic, self);
     }
     return acknowledge;
 }

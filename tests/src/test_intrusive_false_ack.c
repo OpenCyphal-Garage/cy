@@ -44,8 +44,8 @@ static void test_reliable_delivered_after_slot_oom(void)
     fixture_teardown(&fix);
 }
 
-// Vector 1, reordering-state OOM (rr==NULL): the session is created (its alloc precedes the state) but the tag must
-// not be recorded, so the retransmit is delivered rather than phantom-acked.
+// Vector 1, reordering-state OOM (rr==NULL): the session is created first, but the tag must not be recorded, so the
+// retransmit is delivered rather than phantom-acked.
 static void test_reliable_state_oom_then_delivered(void)
 {
     msg_fixture_t fix;
@@ -64,12 +64,11 @@ static void test_reliable_state_oom_then_delivered(void)
     inject_message_from(&fix, topic, remote, true, 1000U, 10U);
     fix.fail_after = SIZE_MAX;
 
-    // Pin the failure to the reordering-state alloc: the session exists but the log is empty, no reordering state, no
-    // ack.
+    // Pin the failure to the reordering-state alloc: no ack, and nothing is kept.
     TEST_ASSERT_EQUAL_size_t(0U, fix.ack_count);
-    TEST_ASSERT_NOT_NULL(find_session(topic, remote));
-    TEST_ASSERT_NULL(topic->sub_log.blocks);
-    TEST_ASSERT_NULL(find_reordering_state(sub, topic, remote));
+    TEST_ASSERT_EQUAL_size_t(2U, fix.alloc_count);
+    TEST_ASSERT_TRUE(rxlog_is_empty(&topic->sub_log));
+    TEST_ASSERT_NULL(sub->index_reordering_by_session);
 
     // Retransmit with memory available: accepted, acked, delivered.
     inject_message_from(&fix, topic, remote, true, 1000U, 10U);
@@ -262,9 +261,8 @@ static void test_reliable_restart_self_disposal_no_false_ack(void)
     fixture_teardown(&fix); // sub already destroyed by the callback
 }
 
-// A session created on a failed-acceptance receive has an empty log but must still be reaped, not leaked until topic
-// teardown.
-static void test_reliable_empty_session_reaped(void)
+// A session that has only received best-effort messages has an empty log but must still be reaped.
+static void test_empty_session_reaped(void)
 {
     msg_fixture_t fix;
     fixture_init(&fix);
@@ -275,19 +273,18 @@ static void test_reliable_empty_session_reaped(void)
     TEST_ASSERT_NOT_NULL(topic);
     subscriber_t* const subr = topic_only_subscriber(topic);
 
-    // Reordering-state OOM: the session is created but the tag is not recorded, and no state.
     const uint64_t remote = UINT64_C(0xBEEF);
-    fix.fail_after        = 2U;
-    fix.alloc_count       = 0U;
-    inject_message_from(&fix, topic, remote, true, 1000U, 10U);
-    fix.fail_after = SIZE_MAX;
+    inject_message_from(&fix, topic, remote, false, 1000U, 10U);
     TEST_ASSERT_NOT_NULL(find_session(topic, remote));
-    TEST_ASSERT_NULL(find_reordering_state(subr, topic, remote));
+    TEST_ASSERT_NOT_NULL(find_reordering_state(subr, topic, remote));
+    TEST_ASSERT_NULL(topic->sub_log.blocks);
 
     // Let it expire, then any later receive drives the cleanup.
     fix.now += session_lifetime(15U) + 1;
     inject_message_from(&fix, topic, UINT64_C(0xF00D), true, 2000U, 20U);
     TEST_ASSERT_NULL(find_session(topic, remote));
+    TEST_ASSERT_NOT_NULL(subr->index_reordering_by_session); // Only that of the other remote.
+    TEST_ASSERT_NULL(cavl2_next_greater(cavl2_min(subr->index_reordering_by_session)));
 
     cy_future_destroy(sub);
     fixture_teardown(&fix);
@@ -345,7 +342,7 @@ int main(void)
     RUN_TEST(test_reliable_reordering_self_disposal_no_false_ack);
     RUN_TEST(test_reliable_reordering_push_eject_self_disposal_no_false_ack);
     RUN_TEST(test_reliable_restart_self_disposal_no_false_ack);
-    RUN_TEST(test_reliable_empty_session_reaped);
+    RUN_TEST(test_empty_session_reaped);
     RUN_TEST(test_reliable_late_retransmit_never_resurrected);
     return UNITY_END();
 }
