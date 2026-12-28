@@ -734,7 +734,7 @@ void random_advertise(node_t& self, const std::string& topic)
     if (!self.publishers.contains(topic) && sim.chance(0.5)) {
         cy_ack_timeout_set(advertise(self, topic),
                            static_cast<cy_us_t>(sim.log_uniform(0.05, 2) * 1e6),
-                           static_cast<cy_us_t>(sim.log_uniform(0.5, 60) * 1e6));
+                           static_cast<cy_us_t>(sim.log_uniform(0.5, 1000) * 1e6));
     }
 }
 

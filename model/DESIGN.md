@@ -282,7 +282,7 @@ A message that is still in transit while its publisher restarts may arrive after
 
 If there are no subscribers anymore, the log is only used to acknowledge the retransmissions of the messages that were accepted earlier. The messages that arrive then do not affect its expiration, because the topic cannot be removed until then.
 
-The publisher does not give up on a message until the deadline, unless it is about to reach this threshold (with a margin because newer messages may overtake a retransmission), because it does not know which messages are still remembered by which subscriber. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes even more losses.
+The publisher does not give up on a message until the deadline because it does not know if it can still be delivered. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes losses.
 
 #### Responses
 

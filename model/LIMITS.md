@@ -38,14 +38,6 @@ _Example_: 10000 messages per second are published with a deadline of 10 minutes
 
 _Why accepted_: the publisher and the subscribers have to remember all pending messages, so this is only relevant if there are gigabytes of memory.
 
-### 🪐 Too many newer messages
-
-The publisher gives up on a message before its deadline if too many newer ones have been published on the topic, including best-effort ones.
-
-_Example_: a reliable message with a deadline of 10 minutes is published on a topic that also carries 2000 best-effort messages per second, and the subscriber is not reachable for the first 5 minutes.
-
-_Why accepted_: subscribers could mistake even later retries for a restart of the publisher and deliver the message again every time.
-
 ### ⛔ Change of the CAN node-ID of a client
 
 If a client changes its node-ID, the responses are still sent to the old one. The new owner of the old node-ID replies with a NACK because it does not know the request, so the server stops although the client is still listening.

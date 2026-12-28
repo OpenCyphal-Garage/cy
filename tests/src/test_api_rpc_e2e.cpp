@@ -928,7 +928,8 @@ void check_response_retransmission_interval_limit(const cy_us_t baseline,
         e2e::set_now(net, now);
         cy_future_t* const fut = cy_respond_reliable(&server.breadcrumb, start + deadline, msg);
         TEST_ASSERT_NOT_NULL(fut);
-        cy_ack_timeout_default_set(e2e::sim_net_cy(net, e2e::sim_node_b), 1, INT64_MAX); // No effect on pending ones.
+        cy_ack_timeout_default_set(
+          e2e::sim_net_cy(net, e2e::sim_node_b), 1, 1'000'000'000'000); // No effect on pending ones.
         const auto advance_to = [&](const cy_us_t t) {
             now = t;
             TEST_ASSERT_EQUAL_INT(CY_OK, e2e::drive_round(net, now, now));

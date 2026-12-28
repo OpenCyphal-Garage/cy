@@ -225,7 +225,7 @@ cy_err_t cy_publish(cy_publisher_t* const pub, const cy_us_t deadline, const cy_
 /// Platform errors encountered on send are forwarded as-is. Other possible errors include:
 /// CY_OK: Message delivered successfully.
 /// CY_ERR_DELIVERY: Message not delivered: connectivity issue, remote is down, or it was unable to accept the message
-///                  (e.g., lack of memory, or there were too many newer messages on this topic in the meantime).
+///                  (e.g., lack of memory).
 /// CY_ERR_LAG: Strong scheduler lag prevented full ack timeout utilization; reachability information incomplete.
 ///
 /// TODO API for querying the tracked associations and per-remote delivery success may be added in the future since it
@@ -311,7 +311,6 @@ void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority);
 /// Non-positive values select the defaults, see cy_ack_timeout_default_set().
 ///
 /// An attempt is aborted when the next one is due, which limits the message size on slow links.
-/// The maximum is capped because subscribers cannot remember a seen message forever.
 cy_us_t cy_ack_timeout(const cy_publisher_t* const pub);
 cy_us_t cy_ack_timeout_max(const cy_publisher_t* const pub);
 void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const cy_us_t timeout_max);
