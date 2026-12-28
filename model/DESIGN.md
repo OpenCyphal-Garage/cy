@@ -43,7 +43,7 @@ Subject-ID values from 0 to 8191 inclusive are reserved for pinned topics.
 
 The maximum subject-ID value is reserved for broadcast subject that is used for low-rate broadcast gossip propagation and scouts. For Cyphal/CAN, this is subject 65535=0xffff, for Cyphal/UDP this is 8388607=0x7fffff.
 
-Values from 8192 (inclusive) up to (8191+modulus) (inclusive) are used for automatic subject-ID allocation for topics. The top subject-ID is reserved for the broadcast subject. The subject-IDs below it and above the automatic allocation range are reserved for sharded per-topic gossips. The shard count must be in [1, modulus). The modulus is the largest prime number not greater than $(2^N-1)-8192-\text{gossip_shards}$, where $N$ is the subject-ID bit width, such that $\text{modulus} \mod 4 = 3$ holds. This yields the required constants 57203, 8378431, and 4294954663 for 16-, 23-, and 32-bit subject-ID spaces respectively. Independent implementations must use these values to interoperate. The modulo-4 condition enables very efficient constant-time reconstruction of the eviction counter from the subject-ID; while this capability is currently not used in the protocol design (an attempt to use it to optimize gossip propagation was made but rejected due to ambiguities that arise once the eviction counter exceeds half the modulus), it might come useful in the future, especially for diagnostic tools. For posterity, a simple solver that reconstructs the eviction counter from the subject-ID is provided below.
+Values from 8192 (inclusive) up to (8191+modulus) (inclusive) are used for automatic subject-ID allocation for topics. The top subject-ID is reserved for the broadcast subject. The subject-IDs below it and above the automatic allocation range are reserved for sharded per-topic gossips. The shard count must be in [1, modulus). The modulus is the largest prime number not greater than $(2^N-1)-8192-\text{gossip\textunderscore{}shards}$, where $N$ is the subject-ID bit width, such that $\text{modulus} \mod 4 = 3$ holds. This yields the required constants 57203, 8378431, and 4294954663 for 16-, 23-, and 32-bit subject-ID spaces respectively. Independent implementations must use these values to interoperate. The modulo-4 condition enables very efficient constant-time reconstruction of the eviction counter from the subject-ID; while this capability is currently not used in the protocol design (an attempt to use it to optimize gossip propagation was made but rejected due to ambiguities that arise once the eviction counter exceeds half the modulus), it might come useful in the future, especially for diagnostic tools. For posterity, a simple solver that reconstructs the eviction counter from the subject-ID is provided below.
 
 The subject-ID is derived from the topic hash and eviction counter using quadratic probing. This probing strategy guarantees unique placement until the eviction counter exceeds half the modulus, at which point the sequence will restart. Such restarting behavior is expected and may occur during normal operation of the network.
 
@@ -145,15 +145,15 @@ Potential future extensions:
 
 #### Types 0 (best-effort message publication), 1 (reliable message publication)
 
-Each message carries its own _inline_ CRDT gossip state, which allows instant consensus update without waiting for the next normal gossip (broadcast/epidemic). Handling such inline gossips is not essential for protocol correctness (CRDT convergence), but it does improve its performance, so it is recommended that all nodes do that.
+Each message carries its own _inline_ CRDT gossip state, which allows instant consensus update without waiting for the next normal gossip. Such inline gossips are not essential for protocol correctness (CRDT convergence), but it does improve its performance.
 
-The message tags must be unique across reboots to avoid misattribution; for that, they are randomly initialized and incremented with every published message to enable ordering reconstruction and loss detection. Message tags can be initialized using PRNG with a good seed; the API docs provide examples how this could be achieved (easily) on an embedded system without a hardware TRNG. It follows that tags can (and do) wrap around.
+The message tags must be unique across reboots to avoid misattribution; for that, they are randomly initialized and incremented with every published message to enable ordering reconstruction and loss detection. Message tags can be initialized using PRNG with a good seed; the API docs provide examples how this could be achieved (easily) on an embedded system without a hardware TRNG. It follows that tags wrap around.
 
 The counter is created together with the topic on the publishing node and is shared by all publishers of this node on the topic. The _seqno_ of a message is the number of messages that the node has published on the topic before it, i.e., the difference between the tag of the message and the initial tag. The remotes do not know the initial tag, so each message carries the logarithm of its seqno, which tells them approximately how many messages precede it; it is zero only in the very first message. The value is the same in all retransmissions of the message.
 
-`log_timeout` tells for how long the publisher may still retransmit, so that the subscribers know for how long they have to remember what they have accepted. It is computed anew for every transmission, and it covers all reliable messages that the node has published on the topic so far, regardless of their outcome, instead of only the one that carries it, because the subscribers also have to know when no older reliable message can arrive anymore. The remaining time is less than $2^{\text{log_timeout}+1}$ seconds, unless the value is saturated.
+`log_timeout` tells for how long the publisher may still retransmit, so that the subscribers know for how long they have to remember what they have accepted. It is computed anew for every transmission, and it covers all reliable messages that the node has published on the topic so far, regardless of their outcome, instead of only the one that carries it, because the subscribers also have to know when no older reliable message can arrive anymore. The remaining time is less than $2^{\text{log\textunderscore{}timeout}+1}$ seconds, unless the value is saturated.
 
-`log_backlog` tells the distance to the oldest pending reliable message on the topic, so that the subscribers can forget everything before it early; anything older that arrives nonetheless is refused. The distance is the difference between the tags of this message and that one, or zero if there is none. It is less than $2^{2 \times \text{log_backlog}+8}$, unless it is capped; the scale is coarse because the subscribers are expected to release memory in blocks.
+`log_backlog` tells the distance to the oldest pending reliable message on the topic, so that the subscribers can forget everything before it early; anything older that arrives nonetheless is refused. The distance is the difference between the tags of this message and that one, or zero if there is none. It is less than $2^{2 \times \text{log\textunderscore{}backlog}+8}$, unless it is capped; the scale is coarse because the subscribers are expected to release memory in blocks.
 
 ```bash
 uint8  type
@@ -186,13 +186,24 @@ uint64 topic_hash       # From the acknowledged message.
 uint64 tag              # From the acknowledged message.
 ```
 
-#### Types 4 (best-effort response), 5 (reliable response), 6 (response ack), 7 (response nack)
+#### Types 4 (best-effort response), 5 (reliable response)
 
 Response tags are not used for ordering recovery since there is a seqno available, and there is no risk of reboot misattribution -- they are only needed for acknowledgement correlation and as such they are much narrower and there is no monotonicity requirement, the sender can choose values arbitrarily.
 
-A NACK means that the request no longer exists at the client, so the server can stop streaming. If the request exists but the client does not accept the response for any reason, it does not reply at all; see [Retransmissions](#retransmissions).
+```bash
+uint8  type
+uint8  tag              # Chosen by the responder arbitrarily for ack correlation, if needed.
+uint40 seqno            # Incremented starting from zero for each response to this message; used for streaming.
+uint4  log_timeout      # As in messages, but only for this response; zero if best-effort.
+void4
+uint64 topic_hash       # Topic hash of the published message this response pertains to.
+uint64 message_tag      # The tag of the published message this response pertains to.
+# Payload follows.
+```
 
-The seqno does not wrap around. Once it is exhausted, no more responses to this message can be sent.
+#### Types 6 (response ack), 7 (response nack)
+
+A NACK means that the request no longer exists at the client, so the server must stop streaming. If the request exists but the client does not accept the response for any reason, it does not reply at all; see [Retransmissions](#retransmissions).
 
 The (n)ack priority level must match that of the original response.
 
@@ -200,11 +211,9 @@ The (n)ack priority level must match that of the original response.
 uint8  type
 uint8  tag              # Chosen by the responder arbitrarily for ack correlation, if needed.
 uint40 seqno            # Incremented starting from zero for each response to this message; used for streaming.
-uint4  log_timeout      # As in messages, but only for this response; zero if best-effort. Reserved in types 6, 7.
-void4
+void8
 uint64 topic_hash       # Topic hash of the published message this response pertains to.
 uint64 message_tag      # The tag of the published message this response pertains to.
-# Payload follows, unless ACK.
 ```
 
 #### Type 8 (topic allocation CRDT gossip)

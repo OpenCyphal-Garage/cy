@@ -2175,8 +2175,8 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
     return (res == CY_OK) ? pub : NULL;
 }
 
-// The distance to the oldest message that may still be retransmitted. The search starts from the initial tag because
-// the tags may wrap around.
+// The distance to the oldest message that may still be retransmitted.
+// The search starts from the initial tag because the tags may wrap around.
 static byte_t compute_log_backlog(const cy_topic_t* const topic, const uint64_t tag)
 {
     cy_tree_t* const root   = topic->pub_futures_by_tag;
