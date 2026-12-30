@@ -5,6 +5,9 @@
 // Author: Pavel Kirienko <pavel@opencyphal.org>
 
 // Feature test macros must come before any system headers.
+#ifndef _GNU_SOURCE // NOLINT(*-reserved-identifier,*-dcl37-c,*-dcl51-cpp)
+#define _GNU_SOURCE // NOLINT(*-reserved-identifier,*-dcl37-c,*-dcl51-cpp)
+#endif
 #ifndef _POSIX_C_SOURCE         // NOLINT(*-reserved-identifier,*-dcl37-c,*-dcl51-cpp)
 #define _POSIX_C_SOURCE 200809L // NOLINT(*-reserved-identifier,*-dcl37-c,*-dcl51-cpp)
 #endif
@@ -27,6 +30,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <string.h>
+#include <time.h>
 
 // This is the value recommended by the Cyphal/UDP specification.
 #define OVERRIDE_TTL 16
@@ -301,9 +305,17 @@ int16_t udp_wrapper_wait(const int64_t         timeout_us,
                 fds[idx].revents = 0;
             }
         }
-        const int64_t timeout_ms = timeout_us / 1000;
-        int       poll_result    = poll(fds, (nfds_t)total_count, (int)((timeout_ms > INT_MAX) ? INT_MAX : timeout_ms));
-        const int poll_errno     = (poll_result < 0) ? errno : 0;
+        const int64_t timeout_max_us = INT_MAX * 1000LL;
+        const int64_t timeout        = (timeout_us < timeout_max_us) ? timeout_us : timeout_max_us;
+#ifdef __linux__
+        const struct timespec ts          = { .tv_sec  = (time_t)(timeout / 1000000LL),
+                                              .tv_nsec = (long)(timeout % 1000000LL) * 1000L };
+        int                   poll_result = ppoll(fds, (nfds_t)total_count, &ts, NULL);
+#else
+        // Rounding down would cause a busy loop during the last fraction of a millisecond before the deadline.
+        int poll_result = poll(fds, (nfds_t)total_count, (int)((timeout + 999) / 1000));
+#endif
+        const int poll_errno = (poll_result < 0) ? errno : 0;
         if ((poll_result < 0) && (poll_errno == EINTR)) {
             poll_result = 0;
         }
@@ -359,7 +371,7 @@ int16_t udp_wrapper_get_default_ifaces(const size_t iface_max, uint32_t out_ifac
         (void)close(fd);
         return -ENETUNREACH;
     }
-    struct sockaddr_in src;
+    struct sockaddr_in src = { 0 };
     socklen_t          len = sizeof(src);
     if (getsockname(fd, (struct sockaddr*)&src, &len) != 0) {
         (void)close(fd);
