@@ -947,7 +947,10 @@ void test_api_core_rejects_empty_and_pin_only_topic_names()
     TEST_ASSERT_NOT_NULL(platform.cy);
     TEST_ASSERT_EQUAL_size_t(2U, cy_namespace(platform.cy).len);
 
-    TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("")));
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_last_error(platform.cy));    
+    TEST_ASSERT_EQUAL_UINT8(CY_ERR_ARGUMENT, cy_last_error(nullptr));    
+    TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("")));    
+    TEST_ASSERT_EQUAL_UINT8(CY_ERR_NAME, cy_last_error(platform.cy));
     TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("#0")));
     TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("#1234")));
     TEST_ASSERT_NULL(cy_subscribe(platform.cy, cy_str(""), 128U));
