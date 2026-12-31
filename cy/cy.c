@@ -172,6 +172,8 @@ struct cy_t
     cy_topic_t* topic_iter;
 
     cy_diag_t* diags;
+
+    cy_err_t last_error;
 };
 
 #define ON_ASYNC_ERROR(cy, topic, error) diag_async_error((cy), (topic), (error), __LINE__)
@@ -2222,10 +2224,12 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
     char                name_buf[CY_TOPIC_NAME_MAX];
     const cy_resolved_t resolved = cy_resolve(cy, name, sizeof(name_buf), name_buf);
     if ((resolved.name.len > CY_TOPIC_NAME_MAX) || !resolved.verbatim) {
+            cy->last_error = CY_ERR_NAME;
         return NULL; // publishers require verbatim names only
     }
     cy_publisher_t* const pub = mem_alloc_zero(cy, sizeof(*pub));
     if (pub == NULL) {
+            cy->last_error = CY_ERR_MEMORY;
         return NULL;
     }
     const cy_err_t res = topic_ensure(cy, &pub->topic, resolved);
@@ -2237,6 +2241,7 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
         CY_ASSERT(!pub->topic->implicit);
         unicast_grow_extent(cy, response_extent + HEADER_BYTES);
     } else {
+            cy->last_error = res;
         mem_free(cy, pub);
     }
     CY_TRACE(cy,
@@ -4465,6 +4470,8 @@ void cy_destroy(cy_t* const cy)
 cy_str_t cy_home(const cy_t* const cy) { return (cy != NULL) ? cy->home : str_invalid; }
 cy_str_t cy_namespace(const cy_t* const cy) { return (cy != NULL) ? cy->ns : str_invalid; }
 
+cy_err_t cy_last_error(const cy_t* const cy) { return (cy != NULL) ? cy->last_error : CY_ERR_ARGUMENT; }
+
 // Returns next deadline or INT64_MAX.
 static cy_us_t poll(cy_t* const cy, cy_us_t* const out_now)
 {
@@ -5202,6 +5209,7 @@ cy_resolved_t cy_name_resolve(const wkv_t* const remap,
 
 static void diag_async_error(cy_t* const cy, cy_topic_t* const topic, const cy_err_t error, const uint16_t line_number)
 {
+    cy->last_error = error;
     CY_TRACE(cy,
              "❌💥⚠️ %s error=%jd at cy.c:%ju",
              (topic != NULL) ? topic_repr(topic).str : "<no-topic>",
