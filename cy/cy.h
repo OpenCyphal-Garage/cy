@@ -571,6 +571,10 @@ void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy
 /// The returned strings are NUL-terminated. The lifetime is bound to the Cy instance.
 cy_str_t cy_home(const cy_t* const cy);
 cy_str_t cy_namespace(const cy_t* const cy);
+/// The most recent error recorded on this instance, CY_OK if none. API functions that return a non-cy_err_t
+/// type (e.g., NULL on failure) record the cause here; asynchronous errors are recorded as well.
+/// Returns CY_ERR_ARGUMENT if cy is NULL.
+cy_err_t cy_last_error(const cy_t* const cy);
 
 /// This function must be invoked periodically to ensure liveness.
 /// The returned value indicates the success of the platform spin().
