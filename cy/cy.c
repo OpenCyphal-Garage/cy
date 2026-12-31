@@ -176,6 +176,17 @@ struct cy_t
     cy_err_t last_error;
 };
 
+static void* api_fail(cy_t* const cy, const cy_err_t error)
+{
+    cy->last_error = error;
+    return NULL;
+}
+
+static cy_resolved_t resolve(const cy_t* const cy, const cy_str_t name, const size_t dest_size, char* const dest)
+{
+    return cy_name_resolve(&cy->remap, name, cy->ns, cy->home, dest_size, dest);
+}
+
 #define ON_ASYNC_ERROR(cy, topic, error) diag_async_error((cy), (topic), (error), __LINE__)
 
 // Side-effect-safe helper for ON_ASYNC_ERROR() that guarantees a single evaluation of the error expression.
@@ -654,23 +665,34 @@ bool     cy_future_done(const cy_future_t* const self) { return self->vtable->do
 cy_err_t cy_future_error(const cy_future_t* const self) { return self->vtable->error(self); }
 
 cy_user_context_t cy_future_context(const cy_future_t* const self) { return self->context; }
-void cy_future_context_set(cy_future_t* const self, const cy_user_context_t context) { self->context = context; }
+void              cy_future_context_set(cy_future_t* const self, const cy_user_context_t context)
+{
+    self->context        = context;
+    self->cy->last_error = CY_OK;
+}
 
 cy_future_callback_t cy_future_callback(const cy_future_t* const self) { return self->callback; }
 void                 cy_future_callback_set(cy_future_t* const self, const cy_future_callback_t callback)
 {
-    const bool was_set = (self->callback != NULL);
-    self->callback     = callback;
+    const bool was_set   = (self->callback != NULL);
+    self->callback       = callback;
+    self->cy->last_error = CY_OK; // The callback may destroy the future, or record its own outcome.
     if (!was_set && cy_future_done(self)) {
         future_notify(self);
     }
 }
 
+static void future_dispose(cy_future_t* const self)
+{
+    self->callback = NULL;       // Remember that a future may be destroyed from within its own callback.
+    self->vtable->dispose(self); // Will free the memory now or schedule to do it later.
+}
+
 void cy_future_destroy(cy_future_t* const self)
 {
     if (self != NULL) {
-        self->callback = NULL;       // Remember that a future may be destroyed from within its own callback.
-        self->vtable->dispose(self); // Will free the memory now or schedule to do it later.
+        self->cy->last_error = CY_OK;
+        future_dispose(self);
     }
 }
 
@@ -2222,15 +2244,13 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
         return NULL;
     }
     char                name_buf[CY_TOPIC_NAME_MAX];
-    const cy_resolved_t resolved = cy_resolve(cy, name, sizeof(name_buf), name_buf);
-    if ((resolved.name.len > CY_TOPIC_NAME_MAX) || !resolved.verbatim) {
-            cy->last_error = CY_ERR_NAME;
-        return NULL; // publishers require verbatim names only
+    const cy_resolved_t resolved = resolve(cy, name, sizeof(name_buf), name_buf);
+    if ((resolved.name.str == NULL) || !resolved.verbatim) {
+        return api_fail(cy, CY_ERR_NAME); // publishers require verbatim names only
     }
     cy_publisher_t* const pub = mem_alloc_zero(cy, sizeof(*pub));
     if (pub == NULL) {
-            cy->last_error = CY_ERR_MEMORY;
-        return NULL;
+        return api_fail(cy, CY_ERR_MEMORY);
     }
     const cy_err_t res = topic_ensure(cy, &pub->topic, resolved);
     pub->priority      = cy_prio_nominal;
@@ -2241,7 +2261,6 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
         CY_ASSERT(!pub->topic->implicit);
         unicast_grow_extent(cy, response_extent + HEADER_BYTES);
     } else {
-            cy->last_error = res;
         mem_free(cy, pub);
     }
     CY_TRACE(cy,
@@ -2250,6 +2269,7 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
              cavl_count(cy->topics_by_hash),
              cy->unicast_extent,
              (intmax_t)res);
+    cy->last_error = res;
     return (res == CY_OK) ? pub : NULL;
 }
 
@@ -2564,17 +2584,20 @@ static void publish_future_on_ack(publish_future_t* const self, const uint64_t r
 
 cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadline, const cy_bytes_t message)
 {
-    if ((pub == NULL) || (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
+    if (pub == NULL) {
         return NULL;
     }
     cy_topic_t* const topic = pub->topic;
     cy_t* const       cy    = topic->cy;
+    if ((deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
+        return api_fail(cy, CY_ERR_ARGUMENT);
+    }
 
     // Prepare the future.
     publish_future_t* const fut =
       future_new(cy, &publish_future_vtable, sizeof(publish_future_t) + (topic->assoc_count * sizeof(association_t*)));
     if (fut == NULL) {
-        return NULL;
+        return api_fail(cy, CY_ERR_MEMORY);
     }
     fut->owner           = pub;
     fut->deadline        = deadline;
@@ -2584,7 +2607,7 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
     fut->assoc_knockout  = bitmap_new(cy, fut->assoc_capacity);
     if ((fut->assoc_knockout == NULL) && (fut->assoc_capacity > 0)) {
         mem_free(cy, fut);
-        return NULL;
+        return api_fail(cy, CY_ERR_MEMORY);
     }
 
     // Compute the timings but don't arm the timer yet because transmission may still fail.
@@ -2606,7 +2629,7 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
         if (fut->data == NULL) {
             mem_free(cy, fut->assoc_knockout);
             mem_free(cy, fut);
-            return NULL;
+            return api_fail(cy, CY_ERR_MEMORY);
         }
     } else {
         fut->data = NULL; // Not enough time for retransmissions, no need to copy the data.
@@ -2620,7 +2643,7 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
         bytes_undup(cy, fut->data); // No-op if NULL.
         mem_free(cy, fut->assoc_knockout);
         mem_free(cy, fut);
-        return NULL;
+        return api_fail(cy, res);
     }
 
     // Populate the association pointer array ORDERED from low to high IDs for fast lookups.
@@ -2645,6 +2668,7 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
     CY_ASSERT(insert_ok); // cannot fail by design
     (void)insert_ok;
     future_deadline_arm(&fut->base, tx_deadline);
+    cy->last_error = CY_OK;
     return &fut->base;
 }
 
@@ -2668,7 +2692,7 @@ static void request_publish_callback(cy_future_t* const fut)
     // A response proves that the request is delivered, so the errors are no longer relevant.
     const cy_err_t err = (self->response_count == 0) ? cy_future_error(fut) : CY_OK;
     if (cy_future_done(fut)) { // In case there are intermediate updates. May be uncoverable.
-        cy_future_destroy(fut);
+        future_dispose(fut);
         self->publish = NULL;
         if (err != CY_OK) {
             future_deadline_disarm(&self->base); // Unlikely to succeed, fail early.
@@ -2729,7 +2753,7 @@ static void request_future_dispose(cy_future_t* const base)
     cy_t* const             cy    = base->cy;
     cy_topic_t* const       topic = self->topic;
     if (self->publish != NULL) {
-        cy_future_destroy(self->publish);
+        future_dispose(self->publish);
         self->publish = NULL;
     }
     future_deadline_disarm(base);
@@ -2840,17 +2864,19 @@ cy_future_t* cy_request(cy_publisher_t* const pub,
                         const cy_us_t         response_timeout,
                         const cy_bytes_t      message)
 {
-    if ((pub == NULL) || (delivery_deadline < 0) || (response_timeout < 0) ||
-        ((message.data == NULL) && (message.size > 0))) {
+    if (pub == NULL) {
         return NULL;
     }
     cy_topic_t* const topic = pub->topic;
     cy_t* const       cy    = topic->cy;
+    if ((delivery_deadline < 0) || (response_timeout < 0) || ((message.data == NULL) && (message.size > 0))) {
+        return api_fail(cy, CY_ERR_ARGUMENT);
+    }
 
     // Prepare the future.
     request_future_t* const fut = future_new(cy, &request_future_vtable, sizeof(request_future_t));
     if (fut == NULL) {
-        return NULL;
+        return api_fail(cy, CY_ERR_MEMORY);
     }
     fut->topic                           = topic;
     fut->liveness_timeout                = response_timeout;
@@ -2861,8 +2887,9 @@ cy_future_t* cy_request(cy_publisher_t* const pub,
     // Reliable publication is quite a can of worms but we use it as a black box here.
     fut->publish = cy_publish_reliable(pub, delivery_deadline, message);
     if (fut->publish == NULL) {
+        const cy_err_t error = cy_last_error(cy);
         mem_free(cy, fut);
-        return NULL;
+        return api_fail(cy, error);
     }
 
     // Set up our future; this is infallible. Use the same tag for response correlation.
@@ -2874,6 +2901,7 @@ cy_future_t* cy_request(cy_publisher_t* const pub,
     // Set up the publish future afterward because in theory it may trigger a callback immediately.
     cy_future_context_set(fut->publish, (cy_user_context_t){ { fut } });
     cy_future_callback_set(fut->publish, request_publish_callback);
+    cy->last_error = CY_OK;
     return &fut->base;
 }
 
@@ -2895,7 +2923,11 @@ cy_response_t cy_response_borrow(const cy_future_t* const future)
 cy_response_t cy_response_move(cy_future_t* const future)
 {
     cy_response_t result = { 0 };
-    if (cy_is_request(future)) {
+    const bool    valid  = cy_is_request(future);
+    if (future != NULL) {
+        future->cy->last_error = valid ? CY_OK : CY_ERR_ARGUMENT;
+    }
+    if (valid) {
         request_future_t* const self = (request_future_t*)future;
         result                       = self->last_response; // refcount not updated due to move
         // Erase the moved instance.
@@ -2915,8 +2947,12 @@ uint64_t cy_response_count(const cy_future_t* const future)
 cy_prio_t cy_priority(const cy_publisher_t* const pub) { return (pub != NULL) ? pub->priority : cy_prio_nominal; }
 void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority)
 {
-    if ((pub != NULL) && (((int)priority) >= 0) && (((int)priority) < CY_PRIO_COUNT)) {
-        pub->priority = priority;
+    if (pub != NULL) {
+        const bool valid = (((int)priority) >= 0) && (((int)priority) < CY_PRIO_COUNT);
+        if (valid) {
+            pub->priority = priority;
+        }
+        pub->topic->cy->last_error = valid ? CY_OK : CY_ERR_ARGUMENT;
     }
 }
 
@@ -2946,8 +2982,9 @@ cy_us_t cy_ack_timeout_max(const cy_publisher_t* const pub)
 void cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const cy_us_t timeout_max)
 {
     if (pub != NULL) {
-        pub->ack_timeout     = later(timeout, 0);
-        pub->ack_timeout_max = later(timeout_max, 0);
+        pub->ack_timeout           = later(timeout, 0);
+        pub->ack_timeout_max       = later(timeout_max, 0);
+        pub->topic->cy->last_error = CY_OK;
     }
 }
 
@@ -2956,6 +2993,7 @@ void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy
     if (cy != NULL) {
         cy->ack_baseline_timeout = (baseline > 0) ? baseline : ACK_BASELINE_DEFAULT_TIMEOUT_us;
         cy->ack_timeout_max      = (timeout_max > 0) ? timeout_max : ACK_TIMEOUT_MAX_DEFAULT_us;
+        cy->last_error           = CY_OK;
     }
 }
 
@@ -2977,6 +3015,7 @@ void cy_unadvertise(cy_publisher_t* const pub)
 
     // Bye bye.
     mem_free(topic->cy, pub);
+    topic->cy->last_error = CY_OK;
 }
 
 // =====================================================================================================================
@@ -3031,6 +3070,11 @@ static bool subscriber_done(const cy_future_t* const base)
 static cy_err_t subscriber_error(const cy_future_t* const base) { return ((const subscriber_t*)base)->error; }
 
 static void subscriber_destroy(subscriber_t* const self);
+
+static void subscriber_name(const subscriber_t* const self, char* const dest)
+{
+    wkv_get_key(&self->root->cy->subscribers_by_name, self->root->index_name, dest);
+}
 static void subscriber_notify_error(subscriber_t* const self, const cy_err_t error);
 
 static void subscriber_timeout(cy_future_t* const base, const cy_us_t scheduled, const cy_us_t now)
@@ -3052,7 +3096,7 @@ static void subscriber_dispose(cy_future_t* const base)
     CY_ASSERT(!self->disposed); // use after free
 #if CY_CONFIG_TRACE
     char name[CY_TOPIC_NAME_MAX + 1];
-    cy_subscriber_name(base, name);
+    subscriber_name(self, name);
     CY_TRACE(base->cy, "🗑️ %s", name);
 #endif
     future_deadline_arm(base, 0);
@@ -3679,15 +3723,15 @@ static subscriber_t* subscribe(cy_t* const cy, const cy_str_t name, const subscr
 {
     CY_ASSERT((cy != NULL) && (params.reordering_window >= -1));
     char                name_buf[CY_TOPIC_NAME_MAX + 1U];
-    const cy_resolved_t resolved = cy_resolve(cy, name, sizeof(name_buf), name_buf);
-    if (resolved.name.len > CY_TOPIC_NAME_MAX) {
-        return NULL;
+    const cy_resolved_t resolved = resolve(cy, name, sizeof(name_buf), name_buf);
+    if (resolved.name.str == NULL) {
+        return api_fail(cy, CY_ERR_NAME);
     }
     CY_ASSERT((resolved.pin == UINT16_MAX) || resolved.verbatim); // enforced during name resolution
     name_buf[resolved.name.len] = 0; // this is not needed for the logic but helps with tracing (if enabled)
     subscriber_t* const sub     = future_new(cy, &subscriber_vtable, sizeof(subscriber_t));
     if (sub == NULL) {
-        return NULL;
+        return api_fail(cy, CY_ERR_MEMORY);
     }
     sub->params                       = params;
     sub->last_arrival.message.content = NULL;
@@ -3695,14 +3739,14 @@ static subscriber_t* subscribe(cy_t* const cy, const cy_str_t name, const subscr
     const cy_err_t res                = ensure_subscriber_root(cy, resolved, &sub->root);
     if (res != CY_OK) {
         mem_free(cy, sub);
-        return NULL;
+        return api_fail(cy, res);
     }
     CY_ASSERT(sub->root != NULL);
     sub->next       = sub->root->head;
     sub->root->head = sub;
     if (NULL != wkv_match(&cy->topics_by_name, resolved.name, sub, wkv_cb_couple_new_subscription)) {
         subscriber_destroy(sub);
-        return NULL;
+        return api_fail(cy, CY_ERR_MEMORY);
     }
     unicast_grow_extent(cy, params.extent_pure + HEADER_BYTES);
     sub->verbatim = resolved.verbatim; // Cache once, is useful.
@@ -3712,6 +3756,7 @@ static subscriber_t* subscribe(cy_t* const cy, const cy_str_t name, const subscr
              STRFMT_ARG(resolved.name),
              params.extent_pure,
              (intmax_t)params.reordering_window);
+    cy->last_error = CY_OK;
     return sub;
 }
 
@@ -3729,14 +3774,17 @@ cy_future_t* cy_subscribe_ordered(cy_t* const    cy,
                                   const size_t   extent,
                                   const cy_us_t  reordering_window)
 {
-    if ((cy != NULL) && (reordering_window >= 0)) {
-        const subscriber_params_t params = {
-            .extent_pure       = extent,
-            .reordering_window = reordering_window,
-        };
-        return (cy_future_t*)subscribe(cy, name, params);
+    if (cy == NULL) {
+        return NULL;
     }
-    return NULL;
+    if (reordering_window < 0) {
+        return api_fail(cy, CY_ERR_ARGUMENT);
+    }
+    const subscriber_params_t params = {
+        .extent_pure       = extent,
+        .reordering_window = reordering_window,
+    };
+    return (cy_future_t*)subscribe(cy, name, params);
 }
 
 bool cy_is_subscriber(const cy_future_t* const future)
@@ -3757,7 +3805,11 @@ cy_arrival_t cy_arrival_borrow(const cy_future_t* const future)
 
 cy_arrival_t cy_arrival_move(cy_future_t* const future)
 {
-    if (cy_is_subscriber(future)) {
+    const bool valid = cy_is_subscriber(future);
+    if (future != NULL) {
+        future->cy->last_error = valid ? CY_OK : CY_ERR_ARGUMENT;
+    }
+    if (valid) {
         subscriber_t* const self = (subscriber_t*)future;
         if (self->last_arrival.message.content != NULL) {
             const cy_arrival_t out             = self->last_arrival;
@@ -3780,7 +3832,11 @@ cy_us_t cy_subscriber_timeout(const cy_future_t* const future)
 
 void cy_subscriber_timeout_set(cy_future_t* const future, const cy_us_t timeout)
 {
-    if (cy_is_subscriber(future)) {
+    const bool valid = cy_is_subscriber(future);
+    if (future != NULL) {
+        future->cy->last_error = valid ? CY_OK : CY_ERR_ARGUMENT;
+    }
+    if (valid) {
         subscriber_t* const self = (subscriber_t*)future;
         CY_ASSERT(!self->disposed); // use after free
         self->params.liveness_timeout = sooner(later(0, timeout), KILO * MEGA * MEGA);
@@ -3799,10 +3855,13 @@ void cy_subscriber_timeout_set(cy_future_t* const future, const cy_us_t timeout)
 
 void cy_subscriber_name(const cy_future_t* const future, char* const out_name)
 {
+    const bool valid = cy_is_subscriber(future);
+    if (future != NULL) {
+        future->cy->last_error = (valid && (out_name != NULL)) ? CY_OK : CY_ERR_ARGUMENT;
+    }
     if (out_name != NULL) {
-        if (cy_is_subscriber(future)) {
-            const subscriber_t* const self = (const subscriber_t*)future;
-            wkv_get_key(&self->root->cy->subscribers_by_name, self->root->index_name, out_name);
+        if (valid) {
+            subscriber_name((const subscriber_t*)future, out_name);
         } else {
             *out_name = '\0';
         }
@@ -3868,7 +3927,7 @@ static void subscriber_destroy(subscriber_t* const self)
     future_deadline_disarm(&self->base);
 #if CY_CONFIG_TRACE
     char name[CY_TOPIC_NAME_MAX + 1];
-    cy_subscriber_name(&self->base, name);
+    subscriber_name(self, name);
     CY_TRACE(cy, "🗑️ %s", name);
 #endif
 
@@ -4063,16 +4122,19 @@ static uint64_t respond_key(const uint64_t remote_id,
 
 cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, const cy_bytes_t message)
 {
-    if ((breadcrumb == NULL) || (breadcrumb->cy == NULL) || (CY_PRIO_COUNT <= (size_t)breadcrumb->priority) ||
-        (breadcrumb->seqno > SEQNO40_MASK) || (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
+    if ((breadcrumb == NULL) || (breadcrumb->cy == NULL)) {
         return NULL;
     }
     cy_t* const cy = breadcrumb->cy;
+    if ((CY_PRIO_COUNT <= (size_t)breadcrumb->priority) || (breadcrumb->seqno > SEQNO40_MASK) || (deadline < 0) ||
+        ((message.data == NULL) && (message.size > 0))) {
+        return api_fail(cy, CY_ERR_ARGUMENT);
+    }
 
     // Prepare the future.
     respond_future_t* const fut = future_new(cy, &respond_future_vtable, sizeof(respond_future_t));
     if (fut == NULL) {
-        return NULL;
+        return api_fail(cy, CY_ERR_MEMORY);
     }
     fut->deadline   = deadline;
     fut->breadcrumb = *breadcrumb; // Sample the original breadcrumb with the correct seqno.
@@ -4097,7 +4159,7 @@ cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_
         fut->data = bytes_dup(cy, message);
         if (fut->data == NULL) {
             mem_free(cy, fut);
-            return NULL;
+            return api_fail(cy, CY_ERR_MEMORY);
         }
     } else {
         fut->data = NULL; // Not enough time for retransmissions, no need to copy the data.
@@ -4120,7 +4182,7 @@ cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_
             bytes_undup(cy, fut->data);
             mem_free(cy, fut);
             CY_TRACE(cy, "🙀 Tag variability exhausted, this is impossible");
-            return NULL;
+            return api_fail(cy, CY_ERR_CAPACITY);
         }
         fut->tag++;
     }
@@ -4133,11 +4195,12 @@ cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_
         future_index_remove(&fut->base, &cy->respond_futures_by_tag);
         bytes_undup(cy, fut->data); // No-op if NULL.
         mem_free(cy, fut);
-        return NULL;
+        return api_fail(cy, res);
     }
 
     // Complete the infallible steps.
     future_deadline_arm(&fut->base, tx_deadline);
+    cy->last_error = CY_OK;
     return (cy_future_t*)fut;
 }
 
@@ -4310,8 +4373,13 @@ static cy_err_t remap_parse(cy_t* const cy, cy_str_t remap)
 
 cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t remap)
 {
-    if ((platform == NULL) || (platform->vtable == NULL) || (platform->cy != NULL) ||
-        !is_valid_subject_id_modulus(platform->subject_id_modulus) || (home.len == 0) || (home.str == NULL) ||
+    if ((platform == NULL) || (platform->vtable == NULL)) {
+        return NULL;
+    }
+    if (platform->cy != NULL) {
+        return api_fail(platform->cy, CY_ERR_ARGUMENT);
+    }
+    if (!is_valid_subject_id_modulus(platform->subject_id_modulus) || (home.len == 0) || (home.str == NULL) ||
         !str_valid(remap)) {
         return NULL;
     }
@@ -4407,6 +4475,7 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
              (uintmax_t)cy->platform->subject_id_modulus,
              cy->home.str,
              cy->ns.str);
+    cy->last_error = CY_OK;
     return cy;
 }
 
@@ -4520,7 +4589,11 @@ cy_resolved_t cy_resolve(const cy_t* const cy, const cy_str_t name, const size_t
     if (cy == NULL) {
         return (cy_resolved_t){ .name = str_invalid, .pin = UINT16_MAX };
     }
-    return cy_name_resolve(&cy->remap, name, cy_namespace(cy), cy_home(cy), dest_size, dest);
+    const cy_resolved_t result       = resolve(cy, name, dest_size, dest);
+    const bool          bad_argument = (dest == NULL) || !str_valid(name);
+    // The opaque instance is always allocated mutable by cy_new(). Preserve the logically const query interface.
+    ((cy_t*)cy)->last_error = bad_argument ? CY_ERR_ARGUMENT : ((result.name.str == NULL) ? CY_ERR_NAME : CY_OK);
+    return result;
 }
 
 cy_err_t cy_remap(cy_t* const cy, const cy_str_t from, const cy_str_t to)
@@ -5233,7 +5306,11 @@ static void diag_gossip_processed(cy_t* const cy, cy_topic_t* const topic, const
 
 void cy_diag_add(cy_t* const cy, cy_diag_t* const diag)
 {
-    if ((cy == NULL) || (diag == NULL)) {
+    if (cy == NULL) {
+        return;
+    }
+    cy->last_error = (diag != NULL) ? CY_OK : CY_ERR_ARGUMENT;
+    if (diag == NULL) {
         return;
     }
     for (const cy_diag_t* p = cy->diags; p != NULL; p = p->next) {
@@ -5247,7 +5324,11 @@ void cy_diag_add(cy_t* const cy, cy_diag_t* const diag)
 
 void cy_diag_remove(cy_t* const cy, cy_diag_t* const diag)
 {
-    if ((cy == NULL) || (diag == NULL)) {
+    if (cy == NULL) {
+        return;
+    }
+    cy->last_error = (diag != NULL) ? CY_OK : CY_ERR_ARGUMENT;
+    if (diag == NULL) {
         return;
     }
     cy_diag_t** p = &cy->diags;
