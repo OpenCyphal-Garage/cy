@@ -36,7 +36,9 @@ If a subscriber misses several messages in a row, the publisher stops waiting fo
 
 _Example_: one of two subscribers is not reachable for a minute, and the messages have a deadline of 10 seconds. Those that are published a few seconds before the connection is restored are not delivered to this subscriber, although there is enough time left.
 
-_Why accepted_: the publisher cannot tell this from a subscriber that is gone for good. If it waited for those, every message would remain pending until its deadline. Responses are not affected.
+_Why accepted_: this is intended. The publisher cannot tell this from a subscriber that is gone for good. If it waited for those, every message would remain pending until its deadline. Responses are not affected.
+
+_Possible solution_: let the application adjust how many messages a subscriber may miss before the publisher stops waiting for it; see `assoc_slack_limit` in `cy.c`. To be effective, this has to be more than the number of messages whose deadlines pass while the subscriber is not reachable, so it depends on the message rate. This is left as future work until it is needed.
 
 ### 🪐 Millions of newer messages
 
