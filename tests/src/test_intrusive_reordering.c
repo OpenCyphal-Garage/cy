@@ -32,6 +32,7 @@ typedef struct
     wkv_node_t        root_name_node; // topic_couple() traces the root name under CY_CONFIG_TRACE
     subscriber_t      sub;
     cy_topic_t        topic;
+    session_t         session;
     reordering_t      rr;
     arrival_capture_t capture;
 } reorder_env_t;
@@ -110,32 +111,31 @@ static void reorder_env_init(reorder_env_t* const self)
     self->root.cy         = &self->fixture.cy;
     self->root.index_name = &self->root_name_node;
 
-    self->sub.base.index                    = TREE_NULL;
-    self->sub.base.key                      = 0;
-    self->sub.base.timeout                  = OLGA_EVENT_INIT;
-    self->sub.base.cy                       = &self->fixture.cy;
-    self->sub.base.context                  = CY_USER_CONTEXT_EMPTY;
-    self->sub.base.context.ptr[0]           = &self->capture;
-    self->sub.base.callback                 = on_arrival;
-    self->sub.base.vtable                   = &subscriber_vtable;
-    self->sub.verbatim                      = true;
-    self->sub.root                          = &self->root;
-    self->sub.next                          = NULL;
-    self->sub.message_count                 = 0;
-    self->sub.last_arrival                  = (cy_arrival_t){ 0 };
-    self->sub.error                         = CY_OK;
-    self->sub.disposed                      = false;
-    self->sub.params.extent_pure            = 0;
-    self->sub.params.reordering_window      = 20;
-    self->sub.params.liveness_timeout       = 0;
-    self->sub.index_reordering_by_remote_id = NULL;
-    self->sub.list_reordering_by_recency    = LIST_EMPTY;
+    self->sub.base.index                  = TREE_NULL;
+    self->sub.base.key                    = 0;
+    self->sub.base.timeout                = OLGA_EVENT_INIT;
+    self->sub.base.cy                     = &self->fixture.cy;
+    self->sub.base.context                = CY_USER_CONTEXT_EMPTY;
+    self->sub.base.context.ptr[0]         = &self->capture;
+    self->sub.base.callback               = on_arrival;
+    self->sub.base.vtable                 = &subscriber_vtable;
+    self->sub.verbatim                    = true;
+    self->sub.root                        = &self->root;
+    self->sub.next                        = NULL;
+    self->sub.message_count               = 0;
+    self->sub.last_arrival                = (cy_arrival_t){ 0 };
+    self->sub.error                       = CY_OK;
+    self->sub.disposed                    = false;
+    self->sub.params.extent_pure          = 0;
+    self->sub.params.reordering_window    = 20;
+    self->sub.params.liveness_timeout     = 0;
+    self->sub.index_reordering_by_session = NULL;
 
     self->topic.cy   = &self->fixture.cy;
     self->topic.hash = 0xABCDEFULL;
 
     self->rr.timeout         = OLGA_EVENT_INIT;
-    self->rr.remote_id       = 42U;
+    self->rr.session         = &self->session;
     self->rr.subscriber      = &self->sub;
     self->rr.topic           = &self->topic;
     self->rr.interned_by_tag = NULL;
@@ -144,7 +144,9 @@ static void reorder_env_init(reorder_env_t* const self)
 
 static void reorder_env_cleanup(reorder_env_t* const self)
 {
-    reordering_eject_all(&self->rr, false);
+    while (self->rr.interned_by_tag != NULL) {
+        reordering_scan(&self->rr, true);
+    }
     olga_cancel(&self->fixture.cy.olga, &self->rr.timeout);
     cy_message_refcount_dec(self->sub.last_arrival.message.content);
     self->sub.last_arrival.message.content = NULL;
@@ -152,45 +154,17 @@ static void reorder_env_cleanup(reorder_env_t* const self)
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&self->fixture.heap));
 }
 
-static bool push_message_rr(reorder_env_t* const self,
-                            reordering_t* const  rr,
-                            const uint64_t       tag,
-                            const cy_us_t        ts,
-                            unsigned char        payload);
-
 static bool push_message(reorder_env_t* const self, const uint64_t tag, const cy_us_t ts, const unsigned char payload)
-{
-    return push_message_rr(self, &self->rr, tag, ts, payload);
-}
-
-static bool push_message_rr(reorder_env_t* const self,
-                            reordering_t* const  rr,
-                            const uint64_t       tag,
-                            const cy_us_t        ts,
-                            const unsigned char  payload)
 {
     cy_message_t* const msg = cy_test_message_make(&self->fixture.heap, &payload, 1);
     TEST_ASSERT_NOT_NULL(msg);
-    self->fixture.now         = later(self->fixture.now, ts);
-    const cy_message_ts_t mts = { .timestamp = ts, .content = msg };
-    const bool            out = reordering_push(rr, tag, cy_prio_nominal, mts);
+    self->fixture.now          = later(self->fixture.now, ts);
+    const cy_message_ts_t mts  = { .timestamp = ts, .content = msg };
+    const cy_lane_t       lane = { .ctx = { { payload } }, .prio = cy_prio_nominal };
+    const bool            out  = reordering_push(&self->rr, tag, lane, mts);
     cy_message_refcount_dec(msg); // Simulate the caller dropping ownership after reordering_push().
+    TEST_ASSERT_EQUAL_MEMORY(&lane.ctx, &self->rr.unicast_ctx, sizeof(lane.ctx)); // The latest one is used for all.
     return out;
-}
-
-static reordering_t* make_dynamic_reordering(reorder_env_t* const self, const uint64_t remote_id, const uint64_t tag)
-{
-    reordering_context_t ctx = {
-        .lane       = { .id = remote_id, .ctx = { { 0 } }, .prio = cy_prio_nominal },
-        .subscriber = &self->sub,
-        .topic      = &self->topic,
-        .tag        = tag,
-    };
-    return CAVL2_TO_OWNER(
-      cavl2_find_or_insert(
-        &self->sub.index_reordering_by_remote_id, &ctx, reordering_cavl_compare, &ctx, reordering_cavl_factory),
-      reordering_t,
-      index);
 }
 
 static void spin_to(reorder_env_t* const self, const cy_us_t now)
@@ -430,58 +404,31 @@ static void test_reordering_backward_underflow_is_late_drop(void)
     reorder_env_cleanup(&env);
 }
 
-static void test_reordering_backward_underflow_current_session_lag_is_late_drop(void)
+/// The tags may wrap around, and the late ones may be arbitrarily old.
+static void test_reordering_wraparound(void)
 {
     reorder_env_t env;
     reorder_env_init(&env);
-    const uint64_t last_tag = 1000U + SESSION_COUNTER_MAX_BACKWARD_LAG;
-    env.rr.last_tag         = last_tag;
-    env.rr.last_active_at   = 1234;
+    env.rr.last_tag = UINT64_MAX - 2U;
 
-    TEST_ASSERT_FALSE(push_message(&env, 1000U, 2000, 0xB0U));
-    TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(last_tag, env.rr.last_tag);
-    // A late drop must still refresh the recency, else the state is reaped while the remote retransmits the
-    // dropped tag, and the retransmit is then resequenced as a fresh session (out-of-order delivery, false ack).
-    TEST_ASSERT_EQUAL_INT64(2000, env.rr.last_active_at);
-    TEST_ASSERT_EQUAL_PTR(&env.rr.list_recency, env.sub.list_reordering_by_recency.head);
-    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
+    TEST_ASSERT_TRUE(push_message(&env, 1U, 10, 0x11U));
+    TEST_ASSERT_TRUE(push_message(&env, UINT64_MAX, 11, 0x22U));
+    TEST_ASSERT_TRUE(push_message(&env, 0U, 12, 0x33U));
+    TEST_ASSERT_EQUAL_size_t(3, cavl_count(env.rr.interned_by_tag));
+    TEST_ASSERT_TRUE(push_message(&env, UINT64_MAX - 1U, 13, 0x44U));
+    TEST_ASSERT_EQUAL_size_t(4, env.capture.count);
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX - 1U, env.capture.tags[0]);
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, env.capture.tags[1]);
+    TEST_ASSERT_EQUAL_UINT64(0U, env.capture.tags[2]);
+    TEST_ASSERT_EQUAL_UINT64(1U, env.capture.tags[3]);
 
-    reorder_env_cleanup(&env);
-}
-
-static void test_reordering_far_backward_restart_resequences(void)
-{
-    reorder_env_t env;
-    reorder_env_init(&env);
-    const uint64_t old_epoch_tag = UINT64_C(1) << 40U;
-    const uint64_t restart_tag   = 100U;
-    const uint64_t half          = (uint64_t)(REORDERING_CAPACITY / 2U);
-
-    env.rr.last_tag = old_epoch_tag;
-    TEST_ASSERT_TRUE(push_message(&env, old_epoch_tag + 1U, 10, 0x11U));
-    TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(old_epoch_tag + 1U, env.capture.tags[0]);
-    TEST_ASSERT_EQUAL_UINT64(old_epoch_tag + 1U, env.rr.last_tag);
-
-    TEST_ASSERT_TRUE(push_message(&env, old_epoch_tag + 3U, 11, 0x33U));
-    TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
-
-    TEST_ASSERT_TRUE(push_message(&env, restart_tag, 100, 0xAAU));
-    TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(old_epoch_tag + 3U, env.capture.tags[1]);
-    TEST_ASSERT_EQUAL_UINT64(restart_tag - half, env.rr.last_tag);
-    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
-    TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
-
-    spin_to(&env, 119);
-    TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
-
-    spin_to(&env, 121);
-    TEST_ASSERT_EQUAL_size_t(3, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(restart_tag, env.capture.tags[2]);
-    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
+    for (uint_fast8_t i = 0U; i < 63U; i++) {
+        TEST_ASSERT_FALSE(push_message(&env, 2U - (UINT64_C(1) << i), 20, 0x55U));
+    }
+    TEST_ASSERT_EQUAL_size_t(4, env.capture.count);
+    TEST_ASSERT_EQUAL_UINT64(1U, env.rr.last_tag);
+    TEST_ASSERT_TRUE(push_message(&env, 2U, 21, 0x66U));
+    TEST_ASSERT_EQUAL_size_t(5, env.capture.count);
 
     reorder_env_cleanup(&env);
 }
@@ -775,51 +722,7 @@ static void test_reordering_continuous_in_order_after_gap(void)
     reorder_env_cleanup(&env);
 }
 
-static void test_reordering_cavl_compare(void)
-{
-    reorder_env_t env;
-    reorder_env_init(&env);
-
-    cy_topic_t topic_low  = env.topic;
-    cy_topic_t topic_high = env.topic;
-    topic_low.hash        = env.topic.hash - 1U;
-    topic_high.hash       = env.topic.hash + 1U;
-
-    reordering_t inner;
-    memset(&inner, 0, sizeof(inner));
-    inner.index        = TREE_NULL;
-    inner.list_recency = LIST_MEMBER_NULL;
-    inner.timeout      = OLGA_EVENT_INIT;
-    inner.remote_id    = 42U;
-    inner.subscriber   = &env.sub;
-    inner.topic        = &env.topic;
-
-    reordering_context_t ctx = {
-        .lane       = { .id = 42U, .ctx = { { 0 } }, .prio = cy_prio_nominal },
-        .subscriber = &env.sub,
-        .topic      = &env.topic,
-        .tag        = 0,
-    };
-
-    TEST_ASSERT_EQUAL_INT(0, reordering_cavl_compare(&ctx, &inner.index));
-
-    ctx.topic = &topic_high;
-    TEST_ASSERT_EQUAL_INT(+1, reordering_cavl_compare(&ctx, &inner.index));
-
-    ctx.topic = &topic_low;
-    TEST_ASSERT_EQUAL_INT(-1, reordering_cavl_compare(&ctx, &inner.index));
-
-    ctx.topic   = &env.topic;
-    ctx.lane.id = 43U;
-    TEST_ASSERT_EQUAL_INT(+1, reordering_cavl_compare(&ctx, &inner.index));
-
-    ctx.lane.id = 41U;
-    TEST_ASSERT_EQUAL_INT(-1, reordering_cavl_compare(&ctx, &inner.index));
-
-    reorder_env_cleanup(&env);
-}
-
-static void test_reordering_factory_out_of_memory(void)
+static void test_reordering_state_out_of_memory(void)
 {
     reorder_env_t env;
     reorder_env_init(&env);
@@ -827,17 +730,8 @@ static void test_reordering_factory_out_of_memory(void)
     env.fixture.fail_alloc_size  = sizeof(reordering_t);
     env.fixture.fail_alloc_count = 1;
 
-    reordering_context_t ctx = {
-        .lane       = { .id = 42U, .ctx = { { 0 } }, .prio = cy_prio_nominal },
-        .subscriber = &env.sub,
-        .topic      = &env.topic,
-        .tag        = 8U,
-    };
-
-    const cy_tree_t* const node = cavl2_find_or_insert(
-      &env.sub.index_reordering_by_remote_id, &ctx, reordering_cavl_compare, &ctx, reordering_cavl_factory);
-    TEST_ASSERT_NULL(node);
-    TEST_ASSERT_NULL(env.sub.index_reordering_by_remote_id);
+    TEST_ASSERT_NULL(reordering_ensure(&env.sub, &env.topic, &env.session, 8U));
+    TEST_ASSERT_NULL(env.sub.index_reordering_by_session);
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
 
     reorder_env_cleanup(&env);
@@ -873,82 +767,6 @@ static void test_reordering_push_oom_notifies_subscriber_error(void)
     reorder_env_cleanup(&env);
 }
 
-static void test_reordering_drop_stale_keeps_recent(void)
-{
-    reorder_env_t env;
-    reorder_env_init(&env);
-
-    reordering_t* const rr = make_dynamic_reordering(&env, 42U, 8U);
-    TEST_ASSERT_NOT_NULL(rr);
-    TEST_ASSERT_TRUE(push_message_rr(&env, rr, 8U, 100, 0x80U));
-    TEST_ASSERT_EQUAL_size_t(1, cavl_count(rr->interned_by_tag));
-
-    reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME_us);
-    TEST_ASSERT_NOT_NULL(env.sub.index_reordering_by_remote_id);
-    TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &rr->timeout));
-    TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-
-    reordering_destroy(rr, false);
-    TEST_ASSERT_NULL(env.sub.index_reordering_by_remote_id);
-    TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(8U, env.capture.tags[0]);
-
-    reorder_env_cleanup(&env);
-}
-
-static void test_reordering_drop_stale_removes_old(void)
-{
-    reorder_env_t env;
-    reorder_env_init(&env);
-
-    reordering_t* const rr = make_dynamic_reordering(&env, 42U, 8U);
-    TEST_ASSERT_NOT_NULL(rr);
-    TEST_ASSERT_TRUE(push_message_rr(&env, rr, 8U, 100, 0x80U));
-    TEST_ASSERT_EQUAL_size_t(1, cavl_count(rr->interned_by_tag));
-    TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-
-    reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME_us + 1);
-    TEST_ASSERT_NULL(env.sub.index_reordering_by_remote_id);
-    TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(8U, env.capture.tags[0]);
-
-    reorder_env_cleanup(&env);
-}
-
-static void test_topic_decouple_subscriber_root_drops_interned_messages(void)
-{
-    reorder_env_t env;
-    reorder_env_init(&env);
-
-    env.root.head = &env.sub;
-    TEST_ASSERT_EQUAL_UINT8(CY_OK, topic_couple(&env.topic, &env.root, 0U, NULL));
-    TEST_ASSERT_NOT_NULL(env.topic.couplings);
-    TEST_ASSERT_FALSE(env.topic.implicit);
-
-    reordering_t* const rr = make_dynamic_reordering(&env, 42U, 8U);
-    TEST_ASSERT_NOT_NULL(rr);
-    TEST_ASSERT_TRUE(push_message_rr(&env, rr, 8U, 100, 0x80U));
-    TEST_ASSERT_EQUAL_size_t(1U, cavl_count(rr->interned_by_tag));
-    TEST_ASSERT_EQUAL_size_t(0U, env.capture.count);
-    assert_message_counters(0U, 1U);
-
-    topic_decouple_subscriber_root(&env.topic, &env.root);
-    TEST_ASSERT_NULL(env.topic.couplings);
-    TEST_ASSERT_TRUE(topic_validate_is_implicit(&env.topic));
-    TEST_ASSERT_TRUE(env.topic.implicit);
-    TEST_ASSERT_NULL(env.sub.index_reordering_by_remote_id);
-    TEST_ASSERT_NULL(env.sub.list_reordering_by_recency.head);
-    TEST_ASSERT_NULL(env.sub.list_reordering_by_recency.tail);
-    TEST_ASSERT_NULL(env.sub.last_arrival.message.content);
-    TEST_ASSERT_EQUAL_size_t(0U, env.capture.count);
-    assert_message_counters(1U, 0U);
-
-    reorder_env_cleanup(&env);
-    assert_message_counters(1U, 0U);
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&env.fixture.heap));
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&env.fixture.heap));
-}
-
 void setUp(void)
 {
     TEST_ASSERT_EQUAL_size_t(0, cy_test_message_live_count());
@@ -969,8 +787,7 @@ int main(void)
     RUN_TEST(test_reordering_head_of_line_change_rearms_timeout);
     RUN_TEST(test_reordering_late_after_timeout);
     RUN_TEST(test_reordering_backward_underflow_is_late_drop);
-    RUN_TEST(test_reordering_backward_underflow_current_session_lag_is_late_drop);
-    RUN_TEST(test_reordering_far_backward_restart_resequences);
+    RUN_TEST(test_reordering_wraparound);
     RUN_TEST(test_reordering_capacity_overflow_resequence);
     RUN_TEST(test_reordering_capacity_overflow_can_fast_path_after_eject_all);
     RUN_TEST(test_reordering_overflow_sparse_stepwise_shift_without_resequence);
@@ -979,11 +796,7 @@ int main(void)
     RUN_TEST(test_reordering_resequence_duplicate_is_deduped);
     RUN_TEST(test_reordering_resequence_oldest_older_sibling_accepted);
     RUN_TEST(test_reordering_continuous_in_order_after_gap);
-    RUN_TEST(test_reordering_cavl_compare);
-    RUN_TEST(test_reordering_factory_out_of_memory);
+    RUN_TEST(test_reordering_state_out_of_memory);
     RUN_TEST(test_reordering_push_oom_notifies_subscriber_error);
-    RUN_TEST(test_reordering_drop_stale_keeps_recent);
-    RUN_TEST(test_reordering_drop_stale_removes_old);
-    RUN_TEST(test_topic_decouple_subscriber_root_drops_interned_messages);
     return UNITY_END();
 }

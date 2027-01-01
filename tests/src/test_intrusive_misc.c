@@ -284,64 +284,6 @@ static void test_bytes_dup_oom_before_first_chunk(void)
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
 }
 
-static bool bitmap_ref_test(const bitmap_t* const bitmap, const size_t bit)
-{
-    return (bitmap[bit / 64U] & (UINT64_C(1) << (bit % 64U))) != 0U;
-}
-
-static void bitmap_ref_set(bitmap_t* const bitmap, const size_t bit)
-{
-    bitmap[bit / 64U] |= UINT64_C(1) << (bit % 64U);
-}
-
-static void bitmap_ref_shift(bitmap_t* const       out,
-                             const bitmap_t* const in,
-                             const size_t          bit_count,
-                             const uint64_t        shift_amount)
-{
-    const size_t words = BITMAP_WORDS(bit_count);
-    memset(out, 0, words * sizeof(out[0]));
-    for (size_t dst = 0U; dst < bit_count; dst++) {
-        if ((dst >= shift_amount) && bitmap_ref_test(in, dst - (size_t)shift_amount)) {
-            bitmap_ref_set(out, dst);
-        }
-    }
-}
-
-static void assert_bitmap_words_equal(const bitmap_t* const expected,
-                                      const bitmap_t* const actual,
-                                      const size_t          bit_count)
-{
-    const size_t words = BITMAP_WORDS(bit_count);
-    for (size_t i = 0U; i < words; i++) {
-        TEST_ASSERT_EQUAL_UINT64(expected[i], actual[i]);
-    }
-}
-
-static void assert_bitmap_shift_case(const size_t   bit_count,
-                                     const uint64_t shift_amount,
-                                     const bitmap_t word0,
-                                     const bitmap_t word1,
-                                     const bitmap_t word2)
-{
-    bitmap_t source[3]   = { word0, word1, word2 };
-    bitmap_t actual[3]   = { word0, word1, word2 };
-    bitmap_t expected[3] = { 0, 0, 0 };
-    bitmap_ref_shift(expected, source, bit_count, shift_amount);
-    bitmap_shift(actual, bit_count, shift_amount);
-    assert_bitmap_words_equal(expected, actual, bit_count);
-}
-
-static void test_bitmap_footprint_rounding(void)
-{
-    TEST_ASSERT_EQUAL_size_t(0U, bitmap_footprint(0U));
-    TEST_ASSERT_EQUAL_size_t(sizeof(bitmap_t), bitmap_footprint(1U));
-    TEST_ASSERT_EQUAL_size_t(sizeof(bitmap_t), bitmap_footprint(63U));
-    TEST_ASSERT_EQUAL_size_t(sizeof(bitmap_t), bitmap_footprint(64U));
-    TEST_ASSERT_EQUAL_size_t(2U * sizeof(bitmap_t), bitmap_footprint(65U));
-    TEST_ASSERT_EQUAL_size_t(3U * sizeof(bitmap_t), bitmap_footprint(130U));
-}
-
 static void test_bitmap_new_zero_init_and_oom(void)
 {
     fixture_t fixture;
@@ -351,7 +293,7 @@ static void test_bitmap_new_zero_init_and_oom(void)
     bitmap_t* const bm = bitmap_new(&fixture.cy, 130U);
     TEST_ASSERT_NOT_NULL(bm);
     TEST_ASSERT_EQUAL_size_t(1U, guarded_heap_allocated_fragments(&fixture.heap));
-    TEST_ASSERT_EQUAL_size_t(bitmap_footprint(130U), guarded_heap_allocated_bytes(&fixture.heap));
+    TEST_ASSERT_EQUAL_size_t(3U * sizeof(bitmap_t), guarded_heap_allocated_bytes(&fixture.heap));
     for (size_t i = 0U; i < BITMAP_WORDS(130U); i++) {
         TEST_ASSERT_EQUAL_UINT64(0U, bm[i]);
     }
@@ -429,40 +371,6 @@ static void test_bitmap_clz_branch_matrix(void)
     TEST_ASSERT_EQUAL_size_t(69U, bitmap_clz(bm128, 128U));
 }
 
-static void test_bitmap_shift_empty_is_noop(void)
-{
-    bitmap_t bm[1] = { UINT64_C(0xAAAAAAAAAAAAAAAA) };
-    bitmap_shift(bm, 0U, 0U);
-    bitmap_shift(bm, 0U, 1U);
-    TEST_ASSERT_EQUAL_UINT64(UINT64_C(0xAAAAAAAAAAAAAAAA), bm[0]);
-}
-
-static void test_bitmap_shift_large_shift_clears_bitmap(void)
-{
-    static const uint64_t amounts[] = { 192U, 193U, UINT64_C(1) << 32U, (UINT64_C(1) << 32U) + 1U, UINT64_MAX };
-    for (size_t i = 0U; i < (sizeof(amounts) / sizeof(amounts[0])); i++) {
-        bitmap_t bm[3] = { UINT64_C(0xAAAAAAAAAAAAAAAA), UINT64_C(0x0123456789ABCDEF), UINT64_C(0xFFFFFFFFFFFFFFFF) };
-        bitmap_shift(bm, 192U, amounts[i]);
-        TEST_ASSERT_EQUAL_UINT64(0U, bm[0]);
-        TEST_ASSERT_EQUAL_UINT64(0U, bm[1]);
-        TEST_ASSERT_EQUAL_UINT64(0U, bm[2]);
-    }
-}
-
-static void test_bitmap_shift_exhaustive(void)
-{
-    static const size_t bit_counts[] = { 64U, 128U, 192U };
-    for (size_t i = 0U; i < (sizeof(bit_counts) / sizeof(bit_counts[0])); i++) {
-        for (uint64_t amount = 0U; amount <= 200U; amount++) {
-            assert_bitmap_shift_case(bit_counts[i],
-                                     amount,
-                                     UINT64_C(0x8123456789ABCDEF),
-                                     UINT64_C(0x8FEDCBA987654321),
-                                     UINT64_C(0xFFFFFFFFFFFFFFFF));
-        }
-    }
-}
-
 static void test_internal_helpers_branch_matrix(void)
 {
     fixture_t fixture;
@@ -479,11 +387,6 @@ static void test_internal_helpers_branch_matrix(void)
     TEST_ASSERT_EQUAL_INT64(42, random_int(&fixture.cy, 42, 42));
     const int64_t rnd = random_int(&fixture.cy, -5, 5);
     TEST_ASSERT_TRUE((rnd >= -5) && (rnd < 5));
-
-    bitmap_t bm[1] = { UINT64_C(0xFFFFFFFFFFFFFFFF) };
-    bitmap_reset(NULL, 1U);
-    bitmap_reset(bm, 1U);
-    TEST_ASSERT_EQUAL_UINT64(0U, bm[0]);
 
     TEST_ASSERT_FALSE(is_prime_u32(1U));
     TEST_ASSERT_TRUE(is_prime_u32(2U));
@@ -566,13 +469,9 @@ int main(void)
     RUN_TEST(test_bytes_undup_null_is_noop);
     RUN_TEST(test_bytes_dup_all_empty_fragments_returns_sentinel);
     RUN_TEST(test_bytes_dup_oom_before_first_chunk);
-    RUN_TEST(test_bitmap_footprint_rounding);
     RUN_TEST(test_bitmap_new_zero_init_and_oom);
     RUN_TEST(test_bitmap_set_clear_test_cross_word);
     RUN_TEST(test_bitmap_clz_branch_matrix);
-    RUN_TEST(test_bitmap_shift_empty_is_noop);
-    RUN_TEST(test_bitmap_shift_large_shift_clears_bitmap);
-    RUN_TEST(test_bitmap_shift_exhaustive);
     RUN_TEST(test_internal_helpers_branch_matrix);
     RUN_TEST(test_reader_grow_extent_with_larger_extent);
     return UNITY_END();

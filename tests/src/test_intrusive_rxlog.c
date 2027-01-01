@@ -46,15 +46,14 @@ static void fixture_deinit(const fixture_t* const self)
 
 static rxlog_t* log_new(fixture_t* const self, rxlog_set_t* const set, const uint64_t remote_id, const uint64_t mark)
 {
-    const uint32_t oom           = self->oom_one_in;
-    self->oom_one_in             = 0U;
-    response_log_t* const s      = (response_log_t*)mem_alloc_zero(&self->cy, sizeof(response_log_t));
-    self->oom_one_in             = oom;
-    s->log.remote_id             = remote_id;
-    s->log.mark                  = mark;
-    const response_log_key_t key = { .remote_id = remote_id };
-    const cy_tree_t* const   ins =
-      cavl2_find_or_insert(&set->logs, &key, response_log_cavl_compare, &s->log.index, cavl2_trivial_factory);
+    const uint32_t oom = self->oom_one_in;
+    self->oom_one_in   = 0U;
+    session_t* const s = (session_t*)mem_alloc_zero(&self->cy, sizeof(session_t));
+    self->oom_one_in   = oom;
+    s->log.remote_id   = remote_id;
+    s->log.mark        = mark;
+    const cy_tree_t* const ins =
+      cavl2_find_or_insert(&set->logs, &remote_id, session_cavl_compare, &s->log.index, cavl2_trivial_factory);
     TEST_ASSERT_EQUAL_PTR(s, ins);
     return &s->log;
 }
@@ -359,6 +358,55 @@ static void test_rxlog_model(void)
 
 // --------------------------------------------------------------------------------------------------------------------
 
+/// All messages of a session must match no matter in which order they arrive, and the range must always contain its
+/// first tag. Another session does not match.
+static void test_session_match(void)
+{
+    fixture_t fix;
+    fixture_init(&fix, 4U);
+    for (size_t i = 0U; i < 20000U; i++) {
+        const uint64_t first = ((i % 2U) == 0U) ? (0U - rnd(&fix, 100000U)) : rnd(&fix, UINT64_MAX);
+        const uint64_t limit = UINT64_C(1) << rnd(&fix, LOG_SEQNO_MAX);
+        session_t      self  = { .first_min = first - (UINT64_C(1) << 62U), .first_max = first + (UINT64_C(1) << 62U) };
+        for (size_t k = 0U; k < 20U; k++) {
+            const uint64_t seqno = rnd(&fix, limit);
+            uint64_t       least = 1U;
+            while ((least * 2U) <= (seqno + 1U)) {
+                least *= 2U;
+            }
+            least--;
+            const uint64_t tag = first + seqno;
+            TEST_ASSERT_TRUE(session_match(&self, tag - (2U * least), tag - least));
+            TEST_ASSERT_FALSE(is_before(first, self.first_min));
+            TEST_ASSERT_FALSE(is_before(self.first_max, first));
+            TEST_ASSERT_TRUE((self.first_max - self.first_min) <= least);
+        }
+        const session_t old   = self;
+        const uint64_t  other = first + (UINT64_C(1) << 60U) + rnd(&fix, UINT64_C(7) << 61U);
+        TEST_ASSERT_FALSE(session_match(&self, other - rnd(&fix, limit), other));
+        TEST_ASSERT_EQUAL_UINT64(old.first_min, self.first_min);
+        TEST_ASSERT_EQUAL_UINT64(old.first_max, self.first_max);
+        // The comparison is ambiguous halfway around the circle.
+        for (uint64_t k = 0U; k < 7U; k++) {
+            const uint64_t opposite = first + (UINT64_C(1) << 63U) + k - 3U;
+            TEST_ASSERT_FALSE(session_match(&self, opposite - rnd(&fix, limit), opposite));
+            TEST_ASSERT_FALSE(session_match(&self, opposite, opposite));
+            TEST_ASSERT_FALSE(session_match(&self, opposite, opposite + rnd(&fix, limit)));
+        }
+        // The bounds are exact at the ends of the range of each logarithm.
+        const uint64_t span = (UINT64_C(1) << rnd(&fix, LOG_SEQNO_MAX)) - 1U;
+        TEST_ASSERT_TRUE(session_match(&self, (first + span) - (2U * span), first));
+        TEST_ASSERT_EQUAL_UINT64(first, self.first_max);
+        TEST_ASSERT_TRUE(session_match(&self, first, (first + (2U * span)) - span));
+        TEST_ASSERT_EQUAL_UINT64(first, self.first_min);
+        // Even the adjacent tag does not match now.
+        TEST_ASSERT_FALSE(session_match(&self, first + 1U, first + 1U));
+        TEST_ASSERT_FALSE(session_match(&self, first - 1U, first - 1U));
+        TEST_ASSERT_TRUE(session_match(&self, first, first));
+    }
+    fixture_deinit(&fix);
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -370,5 +418,6 @@ int main(void)
     RUN_TEST(test_rxlog_merged_block_keeps_latest_expiration);
     RUN_TEST(test_rxlog_cleanup_is_iterative);
     RUN_TEST(test_rxlog_model);
+    RUN_TEST(test_session_match);
     return UNITY_END();
 }

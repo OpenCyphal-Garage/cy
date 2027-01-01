@@ -62,7 +62,7 @@ static void test_intrusive_can_phony_header(void)
     for (size_t i = 0U; i < sizeof(log_seqno); i++) {
         check_reception(&tx, &rx, pub, sub, baseline + i, log_seqno[i]);
     }
-    for (uint8_t i = 5U; i < 64U; i++) {
+    for (uint8_t i = 5U; i <= 48U; i++) { // The session layer does not support larger ones.
         const uint64_t seqno          = (UINT64_C(1) << i) - 2U;
         find_reader(&rx)->phony_seqno = seqno;
         check_reception(&tx, &rx, pub, sub, baseline + seqno, (uint8_t)(i - 1U));
