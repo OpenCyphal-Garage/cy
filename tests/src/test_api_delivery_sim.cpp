@@ -4,6 +4,7 @@
 // - No subscriber receives the same message twice. Ordered subscribers receive them in the order of publication.
 // - A message that arrives while its publisher is still waiting for the outcome is delivered.
 // - If the publisher is told that the message is delivered, it is delivered.
+// - A node that has accepted a message does not reject it while its publisher is still waiting for the outcome.
 // - The lack of memory is only reported if there is any.
 // - The same applies to responses. In addition, the server is only told to stop if the client is gone, and never for a
 //   response that the client has accepted.
@@ -84,6 +85,7 @@ struct record_t
     bool                  open    = false; ///< The client is waiting for the responses.
     std::set<std::size_t> required{};      ///< The nodes that must deliver the message.
     std::set<std::size_t> delivered{};     ///< The nodes that have done so.
+    std::set<std::uint64_t> accepted{};    ///< Likewise, but their sessions, because they forget everything on restart.
 };
 
 /// The index of the response in the record is its payload.
@@ -160,6 +162,7 @@ struct simulator_t
     std::vector<std::unique_ptr<node_t>> nodes{};
     std::priority_queue<frame_t>         network{};
     std::deque<record_t>                 records{};
+    std::map<std::string, std::size_t>   tags{}; ///< The reliable messages by the topic hash and the tag.
     std::deque<response_t>               responses{};
     std::function<stream_t()>            respond{}; ///< If set, invoked for every request to choose the parameters.
     std::function<void(subscriber_t&)>   react{};   ///< If set, invoked at the end of the callback of the subscriber.
@@ -199,8 +202,25 @@ bool is_connected(const node_t& self)
 
 // =====================================================================================================================
 
+void check_nack(const node_t& self, const frame_t& frame)
+{
+    const auto type = frame.data.at(0);
+    if ((type == header_msg_rel) || (type == header_msg_nack)) {
+        const std::string tag(frame.data.begin() + 8, frame.data.begin() + header_bytes);
+        if (type == header_msg_rel) {
+            std::uint64_t payload = 0U;
+            std::memcpy(&payload, &frame.data.at(header_bytes), sizeof(payload));
+            self.sim->tags[tag] = static_cast<std::size_t>(payload);
+        } else if (const record_t& rec = self.sim->records.at(self.sim->tags.at(tag));
+                   rec.waiting && rec.accepted.contains(self.session)) {
+            self.sim->fail("accepted message " + std::to_string(self.sim->tags.at(tag)) + " rejected");
+        }
+    }
+}
+
 void transmit(node_t& self, const std::size_t destination, frame_t frame, const cy_us_t deadline)
 {
+    check_nack(self, frame);
     simulator_t& sim  = *self.sim;
     frame.source      = self.index;
     frame.destination = destination;
@@ -373,6 +393,7 @@ extern "C" void on_arrival(cy_future_t* const future)
         const std::size_t id = payload_id(arrival.message.content);
         cy_message_refcount_dec(arrival.message.content);
         record_t& rec = sim.records.at(id);
+        rec.accepted.insert(node.session);
         // If there are several subscribers on the node, only one of them can respond.
         if (rec.delivered.insert(self.node).second && rec.request && sim.respond) {
             stream_t stream   = sim.respond();
