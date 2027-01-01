@@ -134,13 +134,12 @@ static void reorder_env_init(reorder_env_t* const self)
     self->topic.cy   = &self->fixture.cy;
     self->topic.hash = 0xABCDEFULL;
 
-    self->rr.timeout             = OLGA_EVENT_INIT;
-    self->rr.remote_id           = 42U;
-    self->rr.subscriber          = &self->sub;
-    self->rr.topic               = &self->topic;
-    self->rr.interned_count      = 0;
-    self->rr.interned_by_lin_tag = NULL;
-    reordering_resequence(&self->rr, 4U + (uint64_t)(REORDERING_CAPACITY / 2U));
+    self->rr.timeout         = OLGA_EVENT_INIT;
+    self->rr.remote_id       = 42U;
+    self->rr.subscriber      = &self->sub;
+    self->rr.topic           = &self->topic;
+    self->rr.interned_by_tag = NULL;
+    self->rr.last_tag        = 4U;
 }
 
 static void reorder_env_cleanup(reorder_env_t* const self)
@@ -207,17 +206,19 @@ static void test_reordering_refcount_duplicate_and_eject_accounting(void)
     assert_message_counters(0U, 0U);
 
     TEST_ASSERT_TRUE(push_message(&env, 8U, 100, 0x11U)); // interned, retained by reordering state
-    TEST_ASSERT_EQUAL_size_t(1U, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1U, cavl_count(env.rr.interned_by_tag));
+    TEST_ASSERT_EQUAL_size_t(0U, env.capture.count);
     assert_message_counters(0U, 1U);
 
     TEST_ASSERT_TRUE(push_message(&env, 8U, 101, 0x22U)); // duplicate tag, dropped idempotently
-    TEST_ASSERT_EQUAL_size_t(1U, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1U, cavl_count(env.rr.interned_by_tag));
+    TEST_ASSERT_EQUAL_size_t(0U, env.capture.count);
     assert_message_counters(1U, 1U); // duplicate payload must already be destroyed
 
     spin_to(&env, 1000U); // force ejection of the retained interned message
     TEST_ASSERT_EQUAL_size_t(1U, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(8U, env.capture.tags[0]);
-    TEST_ASSERT_EQUAL_size_t(0U, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0U, cavl_count(env.rr.interned_by_tag));
     assert_message_counters(2U, 0U);
 
     reorder_env_cleanup(&env);
@@ -252,63 +253,63 @@ static void test_reordering_timeout_forces_ejection(void)
     TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(8U, env.capture.tags[0]);
     TEST_ASSERT_EQUAL_UINT64(9U, env.capture.tags[1]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
 
-/// Sequential in-order arrival (tags 5, 6, 7 with baseline 4): immediate ejection path, no interning needed.
+/// Sequential in-order arrival (tags 5, 6, 7 after 4): immediate ejection path, no interning needed.
 static void test_reordering_in_order_1_2_3(void)
 {
     reorder_env_t env;
     reorder_env_init(&env);
 
-    // tag=5, lin_tag=1 => matches last_ejected_lin_tag+1 => immediate eject
+    // tag=5 is next after the last one => immediate eject
     TEST_ASSERT_TRUE(push_message(&env, 5U, 10, 0xAAU));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
-    // tag=6, lin_tag=2 => immediate eject
+    // tag=6 => immediate eject
     TEST_ASSERT_TRUE(push_message(&env, 6U, 11, 0xBBU));
     TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(6U, env.capture.tags[1]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
-    // tag=7, lin_tag=3 => immediate eject
+    // tag=7 => immediate eject
     TEST_ASSERT_TRUE(push_message(&env, 7U, 12, 0xCCU));
     TEST_ASSERT_EQUAL_size_t(3, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[2]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
 
-/// Reverse arrival (tags 7, 6, 5 with baseline 4): messages 7 and 6 are interned awaiting the gap filler 5.
+/// Reverse arrival (tags 7, 6, 5 after 4): messages 7 and 6 are interned awaiting the gap filler 5.
 /// When 5 arrives it triggers immediate ejection of the chain 5->6->7.
 static void test_reordering_reverse_3_2_1(void)
 {
     reorder_env_t env;
     reorder_env_init(&env);
 
-    // tag=7, lin_tag=3 => gap (expected lin=1), interned
+    // tag=7 => gap (expected 5), interned
     TEST_ASSERT_TRUE(push_message(&env, 7U, 10, 0xCCU));
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
-    // tag=6, lin_tag=2 => gap (expected lin=1), interned
+    // tag=6 => gap (expected 5), interned
     TEST_ASSERT_TRUE(push_message(&env, 6U, 11, 0xBBU));
-    TEST_ASSERT_EQUAL_size_t(2, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(2, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
 
-    // tag=5, lin_tag=1 => matches expected, ejects 5, then scan flushes 6 and 7
+    // tag=5 => matches expected, ejects 5, then scan flushes 6 and 7
     TEST_ASSERT_TRUE(push_message(&env, 5U, 12, 0xAAU));
     TEST_ASSERT_EQUAL_size_t(3, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
     TEST_ASSERT_EQUAL_UINT64(6U, env.capture.tags[1]);
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[2]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -320,10 +321,10 @@ static void test_reordering_first_arrival_timeout_without_older(void)
     reorder_env_t env;
     reorder_env_init(&env);
 
-    // Receive tag=7 first (lin_tag=3), but tags 5 and 6 never arrive.
+    // Receive tag=7 first, but tags 5 and 6 never arrive.
     TEST_ASSERT_TRUE(push_message(&env, 7U, 100, 0x70U));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
 
     // Before the window expires, no delivery.
     spin_to(&env, 110);
@@ -333,7 +334,7 @@ static void test_reordering_first_arrival_timeout_without_older(void)
     spin_to(&env, 121);
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[0]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -347,20 +348,20 @@ static void test_reordering_head_of_line_change_rearms_timeout(void)
     // First out-of-order arrival starts the timer at 100 + 20 = 120.
     TEST_ASSERT_TRUE(push_message(&env, 7U, 100, 0x70U));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
     // A lower-tag message arrives much later and becomes the new head-of-line.
     // Timeout must move from 120 to 119 + 20 = 139.
     TEST_ASSERT_TRUE(push_message(&env, 6U, 119, 0x60U));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(2, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(2, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
     // Before the re-armed deadline, nothing should be force-ejected.
     spin_to(&env, 120);
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(2, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(2, cavl_count(env.rr.interned_by_tag));
 
     // Gap filler arrives before the new deadline; all should flush in order.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 130, 0x50U));
@@ -368,7 +369,7 @@ static void test_reordering_head_of_line_change_rearms_timeout(void)
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
     TEST_ASSERT_EQUAL_UINT64(6U, env.capture.tags[1]);
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[2]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -387,7 +388,7 @@ static void test_reordering_late_after_timeout(void)
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[0]);
 
-    // The late tag=5 should be rejected (lin_tag=1, but last_ejected is now 3).
+    // The late tag=5 should be rejected.
     TEST_ASSERT_FALSE(push_message(&env, 5U, 200, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
 
@@ -395,7 +396,7 @@ static void test_reordering_late_after_timeout(void)
     TEST_ASSERT_FALSE(push_message(&env, 6U, 201, 0x60U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
 
-    // The next in-order tag=8 (lin_tag=4) should be accepted.
+    // The next in-order tag=8 should be accepted.
     TEST_ASSERT_TRUE(push_message(&env, 8U, 202, 0x80U));
     TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(8U, env.capture.tags[1]);
@@ -403,8 +404,7 @@ static void test_reordering_late_after_timeout(void)
     reorder_env_cleanup(&env);
 }
 
-/// Regression: a delayed older tag may linearize to a wrapped high value. It must be dropped as late, not treated
-/// as a huge forward jump that triggers resequencing.
+/// A delayed older tag must be dropped as late, not treated as a huge forward jump that triggers resequencing.
 static void test_reordering_backward_underflow_is_late_drop(void)
 {
     reorder_env_t env;
@@ -414,23 +414,18 @@ static void test_reordering_backward_underflow_is_late_drop(void)
         TEST_ASSERT_TRUE(push_message(&env, tag, (cy_us_t)tag, 0xA0U));
     }
     TEST_ASSERT_EQUAL_size_t(11, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(4U, env.rr.tag_baseline);
-    TEST_ASSERT_EQUAL_UINT64(11U, env.rr.last_ejected_lin_tag);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
-
-    const uint64_t baseline_before = env.rr.tag_baseline;
-    const uint64_t last_before     = env.rr.last_ejected_lin_tag;
+    TEST_ASSERT_EQUAL_UINT64(15U, env.rr.last_tag);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     TEST_ASSERT_FALSE(push_message(&env, 3U, 200, 0xB0U));
     TEST_ASSERT_EQUAL_size_t(11, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(baseline_before, env.rr.tag_baseline);
-    TEST_ASSERT_EQUAL_UINT64(last_before, env.rr.last_ejected_lin_tag);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_UINT64(15U, env.rr.last_tag);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     TEST_ASSERT_TRUE(push_message(&env, 16U, 201, 0xC0U));
     TEST_ASSERT_EQUAL_size_t(12, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(16U, env.capture.tags[11]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -439,21 +434,18 @@ static void test_reordering_backward_underflow_current_session_lag_is_late_drop(
 {
     reorder_env_t env;
     reorder_env_init(&env);
-    const uint64_t baseline = 1000U;
+    const uint64_t last_tag = 1000U + SESSION_COUNTER_MAX_BACKWARD_LAG;
+    env.rr.last_tag         = last_tag;
+    env.rr.last_active_at   = 1234;
 
-    reordering_resequence(&env.rr, baseline + (REORDERING_CAPACITY / 2U));
-    env.rr.last_ejected_lin_tag = SESSION_COUNTER_MAX_BACKWARD_LAG - 10U;
-    env.rr.last_active_at       = 1234;
-
-    TEST_ASSERT_FALSE(push_message(&env, baseline - 10U, 2000, 0xB0U));
+    TEST_ASSERT_FALSE(push_message(&env, 1000U, 2000, 0xB0U));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-    TEST_ASSERT_EQUAL_UINT64(baseline, env.rr.tag_baseline);
-    TEST_ASSERT_EQUAL_UINT64(SESSION_COUNTER_MAX_BACKWARD_LAG - 10U, env.rr.last_ejected_lin_tag);
+    TEST_ASSERT_EQUAL_UINT64(last_tag, env.rr.last_tag);
     // A late drop must still refresh the recency, else the state is reaped while the remote retransmits the
     // dropped tag, and the retransmit is then resequenced as a fresh session (out-of-order delivery, false ack).
     TEST_ASSERT_EQUAL_INT64(2000, env.rr.last_active_at);
     TEST_ASSERT_EQUAL_PTR(&env.rr.list_recency, env.sub.list_reordering_by_recency.head);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -466,24 +458,21 @@ static void test_reordering_far_backward_restart_resequences(void)
     const uint64_t restart_tag   = 100U;
     const uint64_t half          = (uint64_t)(REORDERING_CAPACITY / 2U);
 
-    reordering_resequence(&env.rr, old_epoch_tag + half);
-    TEST_ASSERT_EQUAL_UINT64(old_epoch_tag, env.rr.tag_baseline);
-
+    env.rr.last_tag = old_epoch_tag;
     TEST_ASSERT_TRUE(push_message(&env, old_epoch_tag + 1U, 10, 0x11U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(old_epoch_tag + 1U, env.capture.tags[0]);
-    TEST_ASSERT_EQUAL_UINT64(1U, env.rr.last_ejected_lin_tag);
+    TEST_ASSERT_EQUAL_UINT64(old_epoch_tag + 1U, env.rr.last_tag);
 
     TEST_ASSERT_TRUE(push_message(&env, old_epoch_tag + 3U, 11, 0x33U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
 
     TEST_ASSERT_TRUE(push_message(&env, restart_tag, 100, 0xAAU));
     TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(old_epoch_tag + 3U, env.capture.tags[1]);
-    TEST_ASSERT_EQUAL_UINT64(restart_tag - half, env.rr.tag_baseline);
-    TEST_ASSERT_EQUAL_UINT64(0U, env.rr.last_ejected_lin_tag);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_UINT64(restart_tag - half, env.rr.last_tag);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
     spin_to(&env, 119);
@@ -492,17 +481,17 @@ static void test_reordering_far_backward_restart_resequences(void)
     spin_to(&env, 121);
     TEST_ASSERT_EQUAL_size_t(3, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(restart_tag, env.capture.tags[2]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
 
 /// Capacity overflow triggers resequencing: if a message is too far ahead, all interned messages are ejected
 /// and the state is reset. The resequenced message must NOT be ejected immediately because we don't know
-/// whether older siblings are about to arrive (see the comment in reordering_resequence).
+/// whether older siblings are about to arrive.
 /// Here we verify the full scenario in capacity-parametric form:
-/// baseline 4, establish state via tag=5, then jump to a large tag and backfill all missing older siblings down to
-/// the first expected linearized tag. The gap filler must trigger ordered flush of the full backfilled chain.
+/// Establish state via tag=5, then jump to a large tag and backfill all missing older siblings down to
+/// the first expected tag. The gap filler must trigger ordered flush of the full backfilled chain.
 static void test_reordering_capacity_overflow_resequence(void)
 {
     reorder_env_t env;
@@ -511,26 +500,26 @@ static void test_reordering_capacity_overflow_resequence(void)
     const uint64_t half      = (uint64_t)(REORDERING_CAPACITY / 2U);
     TEST_ASSERT_TRUE(half >= 2U);
 
-    // Establish initial state: tag=5 (lin_tag=1) is immediately ejected.
+    // Establish initial state: tag=5 is immediately ejected.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 10, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
-    // Jump far ahead: this triggers resequence and interns the message at lin_tag=capacity/2.
+    // Jump far ahead: this triggers resequence and interns the message.
     TEST_ASSERT_TRUE(push_message(&env, reseq_tag, 100, 0xAAU));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count); // Still only the initial tag=5 was delivered.
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
-    // Backfill older siblings from lin_tag=capacity/2-1 down to lin_tag=1.
+    // Backfill older siblings down to the first expected one.
     // The final push closes the gap and flushes the entire chain in order.
     for (uint64_t offset = 1U; offset < half; offset++) {
         TEST_ASSERT_TRUE(push_message(
           &env, reseq_tag - offset, (cy_us_t)(100U + offset), (unsigned char)(0xA0U + (unsigned char)offset)));
         if (offset < (half - 1U)) {
             TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-            TEST_ASSERT_EQUAL_size_t((size_t)(1U + offset), env.rr.interned_count);
+            TEST_ASSERT_EQUAL_size_t((size_t)(1U + offset), cavl_count(env.rr.interned_by_tag));
         }
     }
 
@@ -539,7 +528,7 @@ static void test_reordering_capacity_overflow_resequence(void)
     for (uint64_t i = 0U; i < half; i++) {
         TEST_ASSERT_EQUAL_UINT64(reseq_tag - (half - 1U) + i, env.capture.tags[(size_t)(1U + i)]);
     }
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -552,7 +541,7 @@ static void test_reordering_capacity_overflow_can_fast_path_after_eject_all(void
     reorder_env_init(&env);
     const uint64_t capacity = (uint64_t)REORDERING_CAPACITY;
 
-    // Establish baseline progress first: tag=5 => lin_tag=1 ejected.
+    // Establish progress first: tag=5 ejected.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 10, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
@@ -562,7 +551,7 @@ static void test_reordering_capacity_overflow_can_fast_path_after_eject_all(void
         TEST_ASSERT_TRUE(push_message(&env, tag, (cy_us_t)(tag + 4U), (unsigned char)(tag & 0xFFU)));
     }
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t((size_t)(capacity - 1U), env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t((size_t)(capacity - 1U), cavl_count(env.rr.interned_by_tag));
 
     // The next tag is just beyond capacity. Forced ejection flushes all interned tags,
     // then the current message becomes exactly next and is ejected immediately.
@@ -571,7 +560,7 @@ static void test_reordering_capacity_overflow_can_fast_path_after_eject_all(void
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[1]);
     TEST_ASSERT_EQUAL_UINT64(capacity + 5U, env.capture.tags[(size_t)(capacity - 1U)]);
     TEST_ASSERT_EQUAL_UINT64(capacity + 6U, env.capture.tags[(size_t)capacity]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_FALSE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
     reorder_env_cleanup(&env);
@@ -583,23 +572,22 @@ static void test_reordering_overflow_sparse_stepwise_shift_without_resequence(vo
     reorder_env_t env;
     reorder_env_init(&env);
 
-    // Establish progress: baseline=4, last_ejected_lin_tag=1 after tag=5.
+    // Establish progress: the last tag is 5.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 10, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
-    TEST_ASSERT_EQUAL_UINT64(4U, env.rr.tag_baseline);
-    TEST_ASSERT_EQUAL_UINT64(1U, env.rr.last_ejected_lin_tag);
+    TEST_ASSERT_EQUAL_UINT64(5U, env.rr.last_tag);
 
-    // Sparse interned set within current window: lin_tags {3,5,9} => tags {7,9,13}.
+    // Sparse interned set within current window: tags {7,9,13}.
     TEST_ASSERT_TRUE(push_message(&env, 7U, 11, 0x70U));
     TEST_ASSERT_TRUE(push_message(&env, 9U, 12, 0x90U));
     TEST_ASSERT_TRUE(push_message(&env, 13U, 13, 0xD0U));
-    TEST_ASSERT_EQUAL_size_t(3, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(3, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
 
-    // Incoming tag=(capacity+10) => lin_tag=(capacity+6) is out of window for last=1.
+    // Incoming tag=(capacity+10) is out of window for last=5.
     // The overflow loop should force-eject sparse buffered tags in multiple iterations:
-    // 7, then 9, then 13; this shifts last_ejected to 9, making lin_tag in-window.
+    // 7, then 9, then 13; this shifts the last tag to 13, making the incoming one in-window.
     // The current message should then be interned (not resequenced, not immediately ejected).
     TEST_ASSERT_TRUE(push_message(&env, (uint64_t)REORDERING_CAPACITY + 10U, 14, 0x20U));
     TEST_ASSERT_EQUAL_size_t(4, env.capture.count);
@@ -607,9 +595,8 @@ static void test_reordering_overflow_sparse_stepwise_shift_without_resequence(vo
     TEST_ASSERT_EQUAL_UINT64(9U, env.capture.tags[2]);
     TEST_ASSERT_EQUAL_UINT64(13U, env.capture.tags[3]);
 
-    TEST_ASSERT_EQUAL_UINT64(4U, env.rr.tag_baseline); // no resequence
-    TEST_ASSERT_EQUAL_UINT64(9U, env.rr.last_ejected_lin_tag);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_UINT64(13U, env.rr.last_tag); // no resequence
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
     reorder_env_cleanup(&env);
@@ -624,35 +611,33 @@ static void test_reordering_overflow_sparse_stepwise_then_resequence(void)
     const uint64_t half         = (uint64_t)(REORDERING_CAPACITY / 2U);
     TEST_ASSERT_TRUE(half >= 2U);
 
-    // Establish progress: baseline=4, last_ejected_lin_tag=1 after tag=5.
+    // Establish progress: the last tag is 5.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 10, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
 
-    // Same sparse buffered set: lin_tags {3,5,9} => tags {7,9,13}.
+    // Same sparse buffered set: tags {7,9,13}.
     TEST_ASSERT_TRUE(push_message(&env, 7U, 11, 0x70U));
     TEST_ASSERT_TRUE(push_message(&env, 9U, 12, 0x90U));
     TEST_ASSERT_TRUE(push_message(&env, 13U, 13, 0xD0U));
-    TEST_ASSERT_EQUAL_size_t(3, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(3, cavl_count(env.rr.interned_by_tag));
 
     // Incoming tag=(capacity+24) is too far ahead.
-    // Stepwise ejection consumes all sparse buffered slots but still cannot fit lin_tag into the window,
-    // so the logic should resequence and intern the current message at lin_tag=capacity/2.
+    // Stepwise ejection consumes all sparse buffered slots but still cannot fit the tag into the window,
+    // so the logic should resequence and intern the current message.
     TEST_ASSERT_TRUE(push_message(&env, incoming_tag, 14, 0x34U));
     TEST_ASSERT_EQUAL_size_t(4, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[1]);
     TEST_ASSERT_EQUAL_UINT64(9U, env.capture.tags[2]);
     TEST_ASSERT_EQUAL_UINT64(13U, env.capture.tags[3]);
 
-    TEST_ASSERT_EQUAL_UINT64(incoming_tag - half, env.rr.tag_baseline);
-    TEST_ASSERT_EQUAL_UINT64(0U, env.rr.last_ejected_lin_tag);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_UINT64(incoming_tag - half, env.rr.last_tag);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_TRUE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
-    reordering_slot_t* const slot =
-      CAVL2_TO_OWNER(cavl2_min(env.rr.interned_by_lin_tag), reordering_slot_t, index_lin_tag);
+    const reordering_slot_t* const slot = (reordering_slot_t*)cavl2_min(env.rr.interned_by_tag);
     TEST_ASSERT_NOT_NULL(slot);
-    TEST_ASSERT_EQUAL_UINT64(half, slot->lin_tag);
+    TEST_ASSERT_EQUAL_UINT64(incoming_tag, slot->tag);
 
     reorder_env_cleanup(&env);
 }
@@ -663,32 +648,32 @@ static void test_reordering_partial_gap_closure(void)
     reorder_env_t env;
     reorder_env_init(&env);
 
-    // Intern tags 7 and 8 (lin_tags 3 and 4). Tags 5 and 6 (lin_tags 1, 2) are missing.
+    // Intern tags 7 and 8. Tags 5 and 6 are missing.
     TEST_ASSERT_TRUE(push_message(&env, 7U, 10, 0x70U));
     TEST_ASSERT_TRUE(push_message(&env, 8U, 11, 0x80U));
-    TEST_ASSERT_EQUAL_size_t(2, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(2, cavl_count(env.rr.interned_by_tag));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
 
-    // Now tag=5 (lin_tag=1) arrives. It ejects 5 immediately but 6 is still missing, so 7 and 8 stay interned.
+    // Now tag=5 arrives. It ejects 5 immediately but 6 is still missing, so 7 and 8 stay interned.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 12, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
-    // 7 and 8 are still interned (gap at lin_tag=2 which is tag=6).
-    TEST_ASSERT_EQUAL_size_t(2, env.rr.interned_count);
+    // 7 and 8 are still interned (gap at tag=6).
+    TEST_ASSERT_EQUAL_size_t(2, cavl_count(env.rr.interned_by_tag));
 
-    // Now tag=6 (lin_tag=2) arrives, closing the gap. Chain 6->7->8 flushes.
+    // Now tag=6 arrives, closing the gap. Chain 6->7->8 flushes.
     TEST_ASSERT_TRUE(push_message(&env, 6U, 13, 0x60U));
     TEST_ASSERT_EQUAL_size_t(4, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(6U, env.capture.tags[1]);
     TEST_ASSERT_EQUAL_UINT64(7U, env.capture.tags[2]);
     TEST_ASSERT_EQUAL_UINT64(8U, env.capture.tags[3]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
 
 /// Regression: duplicate of a resequenced message must be caught by interned-slot dedup, not by fast-path ejection.
-/// With the fixed constant capacity, resequenced messages land at lin_tag=REORDERING_CAPACITY/2 (>1), so duplicates
+/// Resequenced messages land in the middle of the window, so duplicates
 /// should miss fast path and be dropped idempotently by the AVL-tree lookup in the interning path.
 static void test_reordering_resequence_duplicate_is_deduped(void)
 {
@@ -697,31 +682,31 @@ static void test_reordering_resequence_duplicate_is_deduped(void)
     const uint64_t half = (uint64_t)(REORDERING_CAPACITY / 2U);
     TEST_ASSERT_TRUE(half >= 2U);
 
-    // Establish state: tag=5 (lin_tag=1) immediately ejected via fast path.
+    // Establish state: tag=5 immediately ejected via fast path.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 10, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
 
-    // Jump far ahead: tag=50000 triggers resequence and is interned at lin_tag=capacity/2.
+    // Jump far ahead: tag=50000 triggers resequence and is interned.
     TEST_ASSERT_TRUE(push_message(&env, 50000U, 100, 0xAAU));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count); // Only tag=5 delivered so far.
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
 
     // Duplicate reliable retransmission should be idempotently dropped by slot dedup.
     TEST_ASSERT_TRUE(push_message(&env, 50000U, 101, 0xFFU));
-    TEST_ASSERT_EQUAL_size_t(1, env.capture.count);     // No new delivery.
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count); // Still just one interned slot, not two.
+    TEST_ASSERT_EQUAL_size_t(1, env.capture.count);                  // No new delivery.
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag)); // Still just one interned slot, not two.
 
     // Let the timeout force-eject the single interned message. Verify exactly one delivery of tag=50000.
     spin_to(&env, 1000);
     TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(50000U, env.capture.tags[1]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
 
-/// Regression: after resequencing, the oldest admissible older sibling (lin_tag=1) must be accepted, not late-dropped.
+/// Regression: after resequencing, the oldest admissible older sibling must be accepted, not late-dropped.
 /// This validates that the resequence delay still leaves room for older messages to arrive before the frontier.
 static void test_reordering_resequence_oldest_older_sibling_accepted(void)
 {
@@ -732,7 +717,7 @@ static void test_reordering_resequence_oldest_older_sibling_accepted(void)
     const uint64_t oldest_acceptable = reseq_tag - (half - 1U);
     TEST_ASSERT_TRUE(half >= 2U);
 
-    // Establish state: tag=5 (lin_tag=1) immediately ejected via fast path.
+    // Establish state: tag=5 immediately ejected via fast path.
     TEST_ASSERT_TRUE(push_message(&env, 5U, 10, 0x50U));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(5U, env.capture.tags[0]);
@@ -740,15 +725,15 @@ static void test_reordering_resequence_oldest_older_sibling_accepted(void)
     // Jump far ahead: resequenced message is interned waiting for possible older siblings.
     TEST_ASSERT_TRUE(push_message(&env, reseq_tag, 100, 0xAAU));
     TEST_ASSERT_EQUAL_size_t(1, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
 
     // The oldest admissible older sibling should be accepted and ejected immediately.
     TEST_ASSERT_TRUE(push_message(&env, oldest_acceptable, 101, 0xBBU));
     TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(oldest_acceptable, env.capture.tags[1]);
-    TEST_ASSERT_EQUAL_size_t(1, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(env.rr.interned_by_tag));
 
-    // One step older than that must be dropped as late (lin_tag=0).
+    // One step older than that must be dropped as late.
     TEST_ASSERT_FALSE(push_message(&env, oldest_acceptable - 1U, 102, 0xCCU));
     TEST_ASSERT_EQUAL_size_t(2, env.capture.count);
 
@@ -756,7 +741,7 @@ static void test_reordering_resequence_oldest_older_sibling_accepted(void)
     spin_to(&env, 1000);
     TEST_ASSERT_EQUAL_size_t(3, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(reseq_tag, env.capture.tags[2]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -785,7 +770,7 @@ static void test_reordering_continuous_in_order_after_gap(void)
     TEST_ASSERT_TRUE(push_message(&env, 10U, 15, 0xA0U));
     TEST_ASSERT_EQUAL_size_t(6, env.capture.count);
     TEST_ASSERT_EQUAL_UINT64(10U, env.capture.tags[5]);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
 
     reorder_env_cleanup(&env);
 }
@@ -802,16 +787,12 @@ static void test_reordering_cavl_compare(void)
 
     reordering_t inner;
     memset(&inner, 0, sizeof(inner));
-    inner.index                = TREE_NULL;
-    inner.list_recency         = LIST_MEMBER_NULL;
-    inner.timeout              = OLGA_EVENT_INIT;
-    inner.remote_id            = 42U;
-    inner.subscriber           = &env.sub;
-    inner.topic                = &env.topic;
-    inner.tag_baseline         = 0;
-    inner.last_ejected_lin_tag = 0;
-    inner.interned_count       = 0;
-    inner.interned_by_lin_tag  = NULL;
+    inner.index        = TREE_NULL;
+    inner.list_recency = LIST_MEMBER_NULL;
+    inner.timeout      = OLGA_EVENT_INIT;
+    inner.remote_id    = 42U;
+    inner.subscriber   = &env.sub;
+    inner.topic        = &env.topic;
 
     reordering_context_t ctx = {
         .lane       = { .id = 42U, .ctx = { { 0 } }, .prio = cy_prio_nominal },
@@ -872,15 +853,16 @@ static void test_reordering_push_oom_notifies_subscriber_error(void)
     env.fixture.fail_alloc_size  = sizeof(reordering_slot_t);
     env.fixture.fail_alloc_count = 1;
 
-    // tag=7 with baseline=4 means lin_tag=3 (interning path, needs slot allocation).
+    // tag=7 after 4 needs a slot (interning path).
     TEST_ASSERT_FALSE(push_message(&env, 7U, 100, 0x70U));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
-    TEST_ASSERT_EQUAL_size_t(0, env.rr.interned_count);
+    TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
     // Async error must have been reported.
     TEST_ASSERT_EQUAL_size_t(1, env.fixture.async_error_count);
     TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, env.fixture.last_async_error);
     // Subscriber error must also have been reported.
     TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, env.sub.error);
+    TEST_ASSERT_FALSE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
     // Recovery: subsequent in-order message should still work.
     env.fixture.fail_alloc_count = 0;
@@ -899,7 +881,7 @@ static void test_reordering_drop_stale_keeps_recent(void)
     reordering_t* const rr = make_dynamic_reordering(&env, 42U, 8U);
     TEST_ASSERT_NOT_NULL(rr);
     TEST_ASSERT_TRUE(push_message_rr(&env, rr, 8U, 100, 0x80U));
-    TEST_ASSERT_EQUAL_size_t(1, rr->interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(rr->interned_by_tag));
 
     reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME_us);
     TEST_ASSERT_NOT_NULL(env.sub.index_reordering_by_remote_id);
@@ -922,7 +904,7 @@ static void test_reordering_drop_stale_removes_old(void)
     reordering_t* const rr = make_dynamic_reordering(&env, 42U, 8U);
     TEST_ASSERT_NOT_NULL(rr);
     TEST_ASSERT_TRUE(push_message_rr(&env, rr, 8U, 100, 0x80U));
-    TEST_ASSERT_EQUAL_size_t(1, rr->interned_count);
+    TEST_ASSERT_EQUAL_size_t(1, cavl_count(rr->interned_by_tag));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
 
     reordering_drop_stale(&env.sub, 100 + SESSION_LIFETIME_us + 1);
@@ -946,7 +928,7 @@ static void test_topic_decouple_subscriber_root_drops_interned_messages(void)
     reordering_t* const rr = make_dynamic_reordering(&env, 42U, 8U);
     TEST_ASSERT_NOT_NULL(rr);
     TEST_ASSERT_TRUE(push_message_rr(&env, rr, 8U, 100, 0x80U));
-    TEST_ASSERT_EQUAL_size_t(1U, rr->interned_count);
+    TEST_ASSERT_EQUAL_size_t(1U, cavl_count(rr->interned_by_tag));
     TEST_ASSERT_EQUAL_size_t(0U, env.capture.count);
     assert_message_counters(0U, 1U);
 

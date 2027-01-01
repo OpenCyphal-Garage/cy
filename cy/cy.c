@@ -965,6 +965,8 @@ static void unicast_grow_extent(cy_t* const cy, const size_t new_extent)
     }
 }
 
+static bool is_before(const uint64_t a, const uint64_t b) { return (a - b) > INT64_MAX; }
+
 // =====================================================================================================================
 //                                                      TOPICS
 // =====================================================================================================================
@@ -3315,16 +3317,16 @@ static cy_tree_t* dedup_factory(void* const user)
 // --------------------------------------------------------------------------------------------------------------------
 // MESSAGE ORDERING RECOVERY TO MITIGATE TRANSPORT REORDERING AND RELIABLE RETRANSMISSIONS
 
-// Maximum number of interned messages to keep. If more messages need to be stored, the ones with the lowest linearized
-// tag will be forcibly evicted, advancing the frontier tag.
+// Maximum number of interned messages to keep. If more messages need to be stored, the oldest ones will be forcibly
+// evicted, advancing the frontier tag.
 #define REORDERING_CAPACITY 16U
 
 static void reordering_on_window_expiration(olga_t* const sched, olga_event_t* const event, const cy_us_t now);
 
 typedef struct
 {
-    cy_tree_t       index_lin_tag;
-    uint64_t        lin_tag; // UINT64_MAX if empty.
+    cy_tree_t       index_tag;
+    uint64_t        tag;
     cy_prio_t       priority;
     cy_message_ts_t message;
 } reordering_slot_t;
@@ -3333,8 +3335,8 @@ static_assert((sizeof(void*) > 4) || (sizeof(reordering_slot_t) <= (64 - 8)), "s
 static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tree_t* const node)
 {
     const uint64_t outer = *(const uint64_t*)user;
-    const uint64_t inner = ((const reordering_slot_t*)node)->lin_tag;
-    return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
+    const uint64_t inner = ((const reordering_slot_t*)node)->tag;
+    return (outer == inner) ? 0 : (is_before(inner, outer) ? +1 : -1);
 }
 
 // Subscribers operating in the ordered mode use this instance, one per (remote node & topic) per subscription,
@@ -3350,7 +3352,7 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
 // remote may publish on multiple topics matching our subscriber.
 //
 // TODO: Consider a simpler design where instead of a tree, interned messages are stored in a fixed array of
-//       8~16 elements, ordered by linearized tag with a fixed (tag-index) offset. New arrivals shift the array.
+//       8~16 elements, ordered by tag with a fixed (tag-index) offset. New arrivals shift the array.
 typedef struct
 {
     cy_tree_t        index;        // For lookup when new messages received by (remote-ID, topic hash).
@@ -3366,10 +3368,8 @@ typedef struct
     cy_topic_t*          topic;
     cy_unicast_context_t unicast_ctx; // Updated with the latest received message.
 
-    uint64_t   tag_baseline;         // First seen tag in this state; subtract from incoming tags for linearization.
-    uint64_t   last_ejected_lin_tag; // Linearized tag seen by the application; lesser tags are not allowed.
-    size_t     interned_count;       // Number of currently allocated slots. Usually zero or one.
-    cy_tree_t* interned_by_lin_tag;  // reordering_slot_t indexed by linearized tag.
+    uint64_t   last_tag;        // Either ejected to the application or no longer waited for; older ones are late.
+    cy_tree_t* interned_by_tag; // reordering_slot_t indexed by tag. Usually empty or a single one.
 } reordering_t;
 
 typedef struct
@@ -3388,17 +3388,13 @@ static void reordering_eject(reordering_t* const self, reordering_slot_t* const 
     const cy_t* const cy = self->topic->cy;
 
     // Remove the slot from the index.
-    CY_ASSERT(cavl2_is_inserted(self->interned_by_lin_tag, &slot->index_lin_tag));
-    cavl2_remove(&self->interned_by_lin_tag, &slot->index_lin_tag);
-    CY_ASSERT(self->interned_count > 0);
-    self->interned_count--;
-    CY_ASSERT((self->interned_by_lin_tag == NULL) == (self->interned_count == 0));
+    CY_ASSERT(cavl2_is_inserted(self->interned_by_tag, &slot->index_tag));
+    cavl2_remove(&self->interned_by_tag, &slot->index_tag);
 
     // Update the state with the removed slot.
-    CY_ASSERT(slot->lin_tag < (1ULL << 48U)); // ensure linearized by comparing against some unreachable value
     CY_ASSERT(self->subscriber->params.reordering_window >= 0); // we should only end up here if ordered mode is used
-    CY_ASSERT(slot->lin_tag > self->last_ejected_lin_tag);      // ensure ordered sequence seen by the application
-    self->last_ejected_lin_tag = slot->lin_tag;
+    CY_ASSERT(is_before(self->last_tag, slot->tag));            // ensure ordered sequence seen by the application
+    self->last_tag = slot->tag;
 
     // Construct the arrival instance. It copies the relevant states from the slot so that it can be destroyed.
     CY_ASSERT(slot->message.timestamp >= 0);
@@ -3406,7 +3402,7 @@ static void reordering_eject(reordering_t* const self, reordering_slot_t* const 
     const cy_arrival_t arrival =
       make_arrival(self->topic,
                    (cy_lane_t){ .id = self->remote_id, .ctx = self->unicast_ctx, .prio = slot->priority },
-                   slot->lin_tag + self->tag_baseline,
+                   slot->tag,
                    slot->message);
     mem_free(cy, slot); // Free the slot before the callback to give the application more memory to work with.
 
@@ -3418,13 +3414,12 @@ static void reordering_eject(reordering_t* const self, reordering_slot_t* const 
 static void reordering_scan(reordering_t* const self, bool force_first)
 {
     while (true) {
-        reordering_slot_t* const slot =
-          CAVL2_TO_OWNER(cavl2_min(self->interned_by_lin_tag), reordering_slot_t, index_lin_tag);
+        reordering_slot_t* const slot = (reordering_slot_t*)cavl2_min(self->interned_by_tag);
         if (slot == NULL) {
             olga_cancel(&self->topic->cy->olga, &self->timeout);
             break;
         }
-        if (force_first || ((self->last_ejected_lin_tag + 1U) == slot->lin_tag)) {
+        if (force_first || ((self->last_tag + 1U) == slot->tag)) {
             force_first = false;
             reordering_eject(self, slot);
         } else { // We have pending slots but there is a gap, need to wait for missing messages to arrive first.
@@ -3446,21 +3441,16 @@ static void reordering_on_window_expiration(olga_t* const sched, olga_event_t* c
 // Silent drop is to be used during teardown when we don't want to invoke the callback to avoid reentrancy issues.
 static void reordering_eject_all(reordering_t* const self, const bool silenced)
 {
-    while (self->interned_count > 0) {
-        reordering_slot_t* const slot =
-          CAVL2_TO_OWNER(cavl2_min(self->interned_by_lin_tag), reordering_slot_t, index_lin_tag);
-        CY_ASSERT((slot != NULL) && cavl2_is_inserted(self->interned_by_lin_tag, &slot->index_lin_tag));
+    while (self->interned_by_tag != NULL) {
+        reordering_slot_t* const slot = (reordering_slot_t*)cavl2_min(self->interned_by_tag);
         if (!silenced) {
             reordering_eject(self, slot);
         } else {
-            cavl2_remove(&self->interned_by_lin_tag, &slot->index_lin_tag);
-            self->interned_count--;
+            cavl2_remove(&self->interned_by_tag, &slot->index_tag);
             cy_message_refcount_dec(slot->message.content);
             mem_free(self->topic->cy, slot);
         }
     }
-    CY_ASSERT(self->interned_count == 0);
-    CY_ASSERT(self->interned_by_lin_tag == NULL);
     olga_cancel(&self->topic->cy->olga, &self->timeout);
 }
 
@@ -3469,10 +3459,8 @@ static void reordering_resequence(reordering_t* const self, const uint64_t tag)
     // We do NOT accept the message immediately because we don't know if it's in order or not, as we don't have state.
     // For example, if we receive tag 3, we don't know if it's in a sequence of (3 2 1) or (3 4 5); to properly
     // handle the former case without message loss we start with the reordering delay.
-    CY_ASSERT(self->interned_count == 0);
-    CY_ASSERT(self->interned_by_lin_tag == NULL);
-    self->tag_baseline         = tag - (REORDERING_CAPACITY / 2U);
-    self->last_ejected_lin_tag = 0;
+    CY_ASSERT(self->interned_by_tag == NULL);
+    self->last_tag = tag - (REORDERING_CAPACITY / 2U);
 }
 
 // When a new message is received, let the reordering manager decide if it can be ejected or it needs to be interned.
@@ -3488,10 +3476,6 @@ static bool reordering_push(reordering_t* const   self,
     CY_ASSERT(self->topic->cy == self->subscriber->root->cy);
     cy_t* const cy = self->topic->cy;
 
-    // Dispatch the message according to its tag ordering.
-    uint64_t     lin_tag  = tag - self->tag_baseline;
-    const size_t capacity = REORDERING_CAPACITY;
-
     // Late drops must refresh recency too: while the remote keeps retransmitting a window-dropped tag, the state must
     // survive, or its reaping would let the retransmit be resequenced as a fresh session -- delivered out of order and
     // falsely acked.
@@ -3500,42 +3484,25 @@ static bool reordering_push(reordering_t* const   self,
 
     // Late arrival or duplicate, the gap is already closed and the application has moved on, cannot accept.
     // Note that this check does not detect possible duplicates that are currently interned; this is checked below.
-    if (lin_tag <= self->last_ejected_lin_tag) {
+    if (!is_before(self->last_tag, tag)) {
+        const bool late = (self->last_tag - tag) <= SESSION_COUNTER_MAX_BACKWARD_LAG; // Otherwise, a restart.
         CY_TRACE(cy,
-                 "🔢 LATE/DUP: N%016jx tag=%016jx lin_tag=%016jx last_ejected_lin_tag=%016jx",
+                 "🔢 %s: N%016jx tag=%016jx last_tag=%016jx",
+                 late ? "LATE/DUP" : "RESEQUENCING/BACKWARD",
                  (uintmax_t)self->remote_id,
                  (uintmax_t)tag,
-                 (uintmax_t)lin_tag,
-                 (uintmax_t)self->last_ejected_lin_tag);
-        return false;
-    }
-
-    if (lin_tag > INT64_MAX) {
-        const uint64_t backward_distance = self->last_ejected_lin_tag - lin_tag; // Wrapping arithmetic.
-        if (backward_distance <= SESSION_COUNTER_MAX_BACKWARD_LAG) {
-            CY_TRACE(cy,
-                     "🔢 LATE/BACKWARD: N%016jx tag=%016jx lin_tag=%016jx last_ejected_lin_tag=%016jx",
-                     (uintmax_t)self->remote_id,
-                     (uintmax_t)tag,
-                     (uintmax_t)lin_tag,
-                     (uintmax_t)self->last_ejected_lin_tag);
+                 (uintmax_t)self->last_tag);
+        if (late) {
             return false;
         }
-        CY_TRACE(cy,
-                 "🔢 RESEQUENCING/BACKWARD: N%016jx tag=%016jx lin_tag=%016jx last_ejected_lin_tag=%016jx",
-                 (uintmax_t)self->remote_id,
-                 (uintmax_t)tag,
-                 (uintmax_t)lin_tag,
-                 (uintmax_t)self->last_ejected_lin_tag);
         reordering_eject_all(self, false);
         reordering_resequence(self, tag);
-        lin_tag = tag - self->tag_baseline;
     }
 
     // If the message is too far ahead, either the remote has restarted or we are just holding too many old messages.
     // Either way we will need to move the window a little to the right, which we do now.
     // We move it only by the bare minimum amount to minimize losses to forced ejections.
-    while ((self->interned_count > 0) && (lin_tag > (self->last_ejected_lin_tag + capacity))) {
+    while ((self->interned_by_tag != NULL) && ((tag - self->last_tag) > REORDERING_CAPACITY)) {
         reordering_scan(self, true);
     }
     // Any callback that ran before this point (the stale sweep in on_message, the forced ejects above) may have
@@ -3548,71 +3515,42 @@ static bool reordering_push(reordering_t* const   self,
     const cy_lane_t lane = { .id = self->remote_id, .ctx = self->unicast_ctx, .prio = priority };
 
     // The next expected message can be ejected immediately. No need to allocate state, happy fast path, most common.
-    if (lin_tag == self->last_ejected_lin_tag + 1U) {
-        self->last_ejected_lin_tag = lin_tag;
-        const bool delivered       = subscriber_notify(self->subscriber, make_arrival(self->topic, lane, tag, message));
+    if (tag == (self->last_tag + 1U)) {
+        self->last_tag       = tag;
+        const bool delivered = subscriber_notify(self->subscriber, make_arrival(self->topic, lane, tag, message));
         reordering_scan(self, false); // The just-ejected message may have closed an earlier gap.
         return delivered;
     }
 
     // If we are still too far ahead, the remote has probably restarted or the gap is too large to swallow.
-    if (lin_tag > (self->last_ejected_lin_tag + capacity)) {
-        CY_TRACE(cy,
-                 "🔢 RESEQUENCING: N%016jx tag=%016jx lin_tag=%016jx last_ejected_lin_tag=%016jx",
-                 (uintmax_t)self->remote_id,
-                 (uintmax_t)tag,
-                 (uintmax_t)lin_tag,
-                 (uintmax_t)self->last_ejected_lin_tag);
-        CY_ASSERT(self->interned_count == 0); // The above logic will have emptied the interned messages in this case.
+    if ((tag - self->last_tag) > REORDERING_CAPACITY) {
         reordering_resequence(self, tag);
-        lin_tag = tag - self->tag_baseline;
     }
 
     // The most difficult case -- the message is ahead of the next expected but within the reordering window,
     // we need to intern it and hope for the missing messages to arrive before the reordering window expiration.
     // It may still be a duplicate if somehow it made it past the topic-wise duplicate filter, so we check for that too.
-    // For the assertion to hold, we must ensure that the reordering capacity is at least 4, otherwise the resequencing
-    // logic would set the baseline too low for the assertion to hold.
-    CY_ASSERT(lin_tag > (self->last_ejected_lin_tag + 1U));
-    CY_ASSERT(lin_tag <= (self->last_ejected_lin_tag + capacity));
     reordering_slot_t* const slot = mem_alloc_zero(cy, sizeof(reordering_slot_t));
     if (slot == NULL) {
-        CY_TRACE(cy,
-                 "🔢 OUT OF MEMORY: N%016jx tag=%016jx lin_tag=%016jx last_ejected_lin_tag=%016jx",
-                 (uintmax_t)self->remote_id,
-                 (uintmax_t)tag,
-                 (uintmax_t)lin_tag,
-                 (uintmax_t)self->last_ejected_lin_tag);
+        CY_TRACE(cy, "🔢 OUT OF MEMORY: N%016jx tag=%016jx", (uintmax_t)self->remote_id, (uintmax_t)tag);
         ON_ASYNC_ERROR(cy, self->topic, CY_ERR_MEMORY);
         subscriber_notify_error(self->subscriber, CY_ERR_MEMORY);
         return false;
     }
     const cy_tree_t* const slot_tree = cavl2_find_or_insert(
-      &self->interned_by_lin_tag, &lin_tag, reordering_slot_cavl_compare, &slot->index_lin_tag, cavl2_trivial_factory);
-    if (slot_tree != &slot->index_lin_tag) {
+      &self->interned_by_tag, &tag, reordering_slot_cavl_compare, &slot->index_tag, cavl2_trivial_factory);
+    if (slot_tree != &slot->index_tag) {
         // There is already an interned message with the same tag, drop the duplicate.
-        CY_TRACE(cy,
-                 "🔢 DUP: N%016jx tag=%016jx lin_tag=%016jx last_ejected_lin_tag=%016jx",
-                 (uintmax_t)self->remote_id,
-                 (uintmax_t)tag,
-                 (uintmax_t)lin_tag,
-                 (uintmax_t)self->last_ejected_lin_tag);
+        CY_TRACE(cy, "🔢 DUP: N%016jx tag=%016jx", (uintmax_t)self->remote_id, (uintmax_t)tag);
         mem_free(cy, slot);
         return true; // Duplicate accepted for reliability semantics; idempotent drop for the application.
     }
     cy_message_refcount_inc(message.content); // stayin' alive
-    slot->lin_tag  = lin_tag;
+    slot->tag      = tag;
     slot->priority = priority;
     slot->message  = message;
-    self->interned_count++;
-    CY_ASSERT((self->interned_count == 1) || olga_is_pending(&cy->olga, &self->timeout));
-    // Re-arm against the current head-of-line slot. A newly inserted lower lin_tag may need a later deadline.
-    reordering_slot_t* const first_slot =
-      CAVL2_TO_OWNER(cavl2_min(self->interned_by_lin_tag), reordering_slot_t, index_lin_tag);
-    CY_ASSERT(first_slot != NULL);
-    const cy_us_t deadline = first_slot->message.timestamp + self->subscriber->params.reordering_window;
-    olga_defer(&cy->olga, deadline, self, reordering_on_window_expiration, &self->timeout);
-    return true; // Interned messages will eventually be ejected and seen by the application.
+    reordering_scan(self, false); // Update the timeout because the first slot may have changed.
+    return true;                  // Interned messages will eventually be ejected and seen by the application.
 }
 
 static void reordering_destroy(reordering_t* const self, const bool silenced)
@@ -3651,12 +3589,10 @@ static cy_tree_t* reordering_cavl_factory(void* const user)
     const reordering_context_t* const outer = (const reordering_context_t*)user;
     reordering_t* const               self  = mem_alloc_zero(outer->subscriber->root->cy, sizeof(reordering_t));
     if (self != NULL) {
-        self->timeout             = OLGA_EVENT_INIT;
-        self->remote_id           = outer->lane.id;
-        self->subscriber          = outer->subscriber;
-        self->topic               = outer->topic;
-        self->interned_count      = 0;
-        self->interned_by_lin_tag = NULL;
+        self->timeout    = OLGA_EVENT_INIT;
+        self->remote_id  = outer->lane.id;
+        self->subscriber = outer->subscriber;
+        self->topic      = outer->topic;
         reordering_resequence(self, outer->tag);
     }
     CY_TRACE(outer->topic->cy,

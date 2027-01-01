@@ -1488,8 +1488,7 @@ void test_api_ordered_disposed_subscriber_drops_interned_messages()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/disposed"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // The first message from a new remote triggers resequencing: tag_baseline = tag - CAPACITY/2.
-    // With tag=100, baseline=92, lin_tag=8. This gets interned (not ejected) because lin_tag != last_ejected+1.
+    // The first message from a new remote is held because we don't know if there are older ones.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(100), UINT64_C(0xF1), 110, 0xA1U);
     TEST_ASSERT_EQUAL_size_t(0U, capture.count); // Interned (first message triggers resequence).
     assert_message_counters(0U, 1U);
@@ -1506,8 +1505,7 @@ void test_api_ordered_disposed_subscriber_drops_interned_messages()
     platform_deinit(&platform);
 }
 
-/// When a large tag gap exceeds the reordering capacity, the reordering manager resequences (line 3308).
-/// This covers the branch at line 3307 where lin_tag > last_ejected_lin_tag + capacity after clearing interned.
+/// When a large tag gap exceeds the reordering capacity, the subscriber only waits for the most recent messages.
 void test_api_ordered_resequencing_on_large_tag_gap()
 {
     test_platform_t platform{};
@@ -1526,7 +1524,7 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/reseq"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // First message (tag=100) triggers factory -> resequence. baseline=92, last_ejected=0, lin_tag(100)=8. Interned.
+    // The first message is interned because there may be older ones.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(100), UINT64_C(0xF2), 110, 0xB1U);
     TEST_ASSERT_EQUAL_size_t(0U, capture.count); // Interned.
 
@@ -1535,9 +1533,7 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // tag=100 ejected on timeout.
 
-    // Now last_ejected_lin_tag=8, baseline=92. Send tag=1000 which gives lin_tag=1000-92=908.
-    // 908 > 8+16=24 -> enters the while loop but interned_count=0 so loop doesn't execute.
-    // Then 908 > 8+16=24 still -> resequence (line 3307-3308).
+    // Now the last tag is 100, so 1000 is too far ahead.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(1000), UINT64_C(0xF2), 210, 0xB2U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // Interned after resequence, not ejected yet.
 
@@ -1553,7 +1549,7 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     platform_deinit(&platform);
 }
 
-/// OOM during reordering slot allocation (line 3328).
+/// OOM during reordering slot allocation.
 /// When mem_alloc_zero fails for the reordering_slot_t, the message is dropped and an async error is reported.
 void test_api_ordered_reordering_slot_alloc_oom()
 {
@@ -1574,7 +1570,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/slotoom"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // First message (tag=100) triggers factory -> resequence. baseline=92, last_ejected=0, lin_tag(100)=8. Interned.
+    // The first message is interned because there may be older ones.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(100), UINT64_C(0xF3), 110, 0xC1U);
     TEST_ASSERT_EQUAL_size_t(0U, capture.count); // Interned.
 
@@ -1583,8 +1579,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // tag=100 ejected on timeout.
 
-    // Now fail all subsequent allocations and send tag=102 (lin_tag=10, needs new slot -> OOM at line 3326).
-    // last_ejected_lin_tag=8, so lin_tag=10 != 8+1=9, within capacity -> intern path -> alloc fails.
+    // Now fail all subsequent allocations and send tag=102, which needs a new slot because 101 is missing.
     platform.alloc_counter       = 0U;
     platform.fail_after_n_allocs = 0U;
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(102), UINT64_C(0xF3), 210, 0xC3U);
@@ -1592,7 +1587,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     TEST_ASSERT_TRUE(platform.async_error_count > 0U); // Async error reported.
     platform.fail_after_n_allocs = SIZE_MAX;           // Re-enable allocator.
 
-    // Send tag=101 (lin_tag=9 = last_ejected+1 = immediate eject).
+    // Send tag=101 (immediate eject).
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(101), UINT64_C(0xF3), 220, 0xC2U);
     TEST_ASSERT_EQUAL_size_t(2U, capture.count); // Ejected immediately.
 
@@ -1603,7 +1598,7 @@ void test_api_ordered_reordering_slot_alloc_oom()
     platform_deinit(&platform);
 }
 
-/// Duplicate message in the reordering interned set (line 3342).
+/// Duplicate message in the reordering interned set.
 /// When the same out-of-order tag is delivered twice before ejection, the second is detected as duplicate.
 void test_api_ordered_reordering_duplicate_interned()
 {
@@ -1623,7 +1618,7 @@ void test_api_ordered_reordering_duplicate_interned()
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/dupintern"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // First message (tag=100) triggers factory -> resequence. baseline=92, last_ejected=0, lin_tag(100)=8. Interned.
+    // The first message is interned because there may be older ones.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(100), UINT64_C(0xF4), 110, 0xD1U);
     TEST_ASSERT_EQUAL_size_t(0U, capture.count); // Interned.
 
@@ -1632,15 +1627,15 @@ void test_api_ordered_reordering_duplicate_interned()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // tag=100 ejected on timeout.
 
-    // Now last_ejected_lin_tag=8, baseline=92. Send tag=102 (lin_tag=10, not next expected 9). Gets interned.
+    // Send tag=102, which is not the next expected one. Gets interned.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(102), UINT64_C(0xF4), 210, 0xD3U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // Interned.
 
-    // Send tag=102 again (duplicate in interned set, line 3340-3342).
+    // Send tag=102 again (duplicate in interned set).
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(102), UINT64_C(0xF4), 220, 0xD3U);
     TEST_ASSERT_EQUAL_size_t(1U, capture.count); // Duplicate dropped, no new delivery.
 
-    // Send tag=101 (lin_tag=9 = last_ejected+1) to close the gap and eject tag=101 + interned tag=102.
+    // Send tag=101 to close the gap and eject tag=101 + interned tag=102.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(101), UINT64_C(0xF4), 230, 0xD2U);
     TEST_ASSERT_EQUAL_size_t(3U, capture.count); // tag=101 ejected + tag=102 ejected from intern.
 

@@ -215,13 +215,13 @@ static void test_reliable_reordering_push_eject_self_disposal_no_false_ack(void)
     cy_topic_t* const topic = cy_topic_find_by_name(fix.cy, cy_str("m8/y"));
     TEST_ASSERT_NOT_NULL(topic);
 
-    // First contact (best-effort) interns tag 1000 (lin_tag 8); no delivery yet.
+    // First contact (best-effort) interns tag 1000; no delivery yet.
     const uint64_t remote = UINT64_C(0xBEEF);
     inject_message_from(&fix, topic, remote, false, 1000U, 10U);
 
     cy_future_callback_set(sub, cy_future_destroy); // auto-dispose on first delivery
 
-    // Far-ahead reliable tag forces ejection of the interned slot (lin_tag > last_ejected + REORDERING_CAPACITY);
+    // Far-ahead reliable tag forces ejection of the interned slot;
     // that eject delivers tag 1000 -> callback disposes sub -> the current far tag is handled on a disposed sub.
     const uint64_t tag_far = 1000U + 100U;
     inject_message_from(&fix, topic, remote, true, tag_far, 20U);
