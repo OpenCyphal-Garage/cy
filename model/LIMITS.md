@@ -120,6 +120,29 @@ _Example_: an application subscribes, waits for a single message, and destroys t
 
 _Why accepted_: the node would have to keep receiving messages that nobody needs for a while after each unsubscription. Applications can avoid this by keeping the subscriber for a little longer. Responses are not affected.
 
+_Possible solution_: keep listening until the announced time of the accepted messages is over. This is not complete because the topic may move to another subject in the meantime. The changes in `cy.c`:
+
+```diff
+ // cy_topic_t
++    cy_us_t sub_awaited_until; // The publishers may still wait for the acks of what is in the log.
+
+ // topic_sync_subject_reader()
+-    if ((topic->couplings == NULL) && (topic->sub_reader != NULL)) {
++    if ((topic->couplings == NULL) && (topic->sub_reader != NULL) && (topic->sub_awaited_until < cy_now(cy))) {
+
+ // topic_allocate(): the topic may have a subject reader without couplings
+-            CY_ASSERT(topic->couplings != NULL);
+
+ // on_message(), when a reliable message is accepted
++            topic->sub_awaited_until =
++              later(topic->sub_awaited_until, rxlog_expiration(now, log_timeout) - CY_CONFIG_TRANSIT_MAX_us);
+
+ // poll()
++        if (topic->couplings == NULL) {
++            topic_sync_subject_reader(topic);
++        }
+```
+
 ### ⚖️ Backlog of acknowledgments
 
 If a node receives messages but cannot send anything for a while, the outgoing acknowledgments are accumulated, one per retry. When it can send again, the new ones have to wait until the old ones are sent.
