@@ -779,8 +779,8 @@ void test_api_core_priority_ack_and_topic_metadata()
     TEST_ASSERT_EQUAL_INT64(70'000'000, cy_ack_timeout(pub));
     TEST_ASSERT_EQUAL_INT64(70'000'000, cy_ack_timeout_max(pub));
     cy_ack_timeout_set(pub, INT64_MAX, INT64_MAX);
-    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout(pub));
-    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout_max(pub));
+    TEST_ASSERT_EQUAL_INT64(INT64_MAX, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(INT64_MAX, cy_ack_timeout_max(pub));
     cy_ack_timeout_set(pub, INT64_MIN, 1);
     TEST_ASSERT_EQUAL_INT64(1, cy_ack_timeout(pub));
     TEST_ASSERT_EQUAL_INT64(1, cy_ack_timeout_max(pub));
@@ -798,9 +798,9 @@ void test_api_core_priority_ack_and_topic_metadata()
     TEST_ASSERT_EQUAL_INT64(54321, cy_ack_timeout(pub));
     TEST_ASSERT_EQUAL_INT64(100'000, cy_ack_timeout_max(pub));
     cy_ack_timeout_set(pub, 0, 0);
-    cy_ack_timeout_default_set(platform.cy, INT64_MAX, INT64_MAX);
-    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout(pub));
-    TEST_ASSERT_EQUAL_INT64(300'000'000, cy_ack_timeout_max(pub));
+    cy_ack_timeout_default_set(platform.cy, 1'000'000'000, 1'000'000'000'000);
+    TEST_ASSERT_EQUAL_INT64(128'000'000'000, cy_ack_timeout(pub));
+    TEST_ASSERT_EQUAL_INT64(1'000'000'000'000, cy_ack_timeout_max(pub));
     cy_ack_timeout_default_set(platform.cy, 0, INT64_MIN);
     TEST_ASSERT_EQUAL_INT64(16'000 * 128, cy_ack_timeout(pub));
     TEST_ASSERT_EQUAL_INT64(30'000'000, cy_ack_timeout_max(pub));

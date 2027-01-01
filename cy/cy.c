@@ -76,11 +76,6 @@ struct cy_tree_t
 
 #define GOSSIP_PERIOD_DITHER_RATIO 8
 
-// Limits the intervals between the retransmissions.
-#ifndef SESSION_LIFETIME_us
-#define SESSION_LIFETIME_us (600 * MEGA)
-#endif
-
 // The longest time that a message may take from its transmission until the receiver processes it, including the time in
 // the queues of the drivers and of the network equipment. It should have some margin for the drift of the clocks.
 //
@@ -110,9 +105,6 @@ struct cy_tree_t
 //      30          12209             0             15
 //      10          23270             0              5
 #define ACK_TIMEOUT_MAX_DEFAULT_us (30 * MEGA)
-
-// Publishers give up well before there are so many newer messages.
-#define SESSION_COUNTER_MAX_BACKWARD_LAG 1000000ULL
 
 #define TREE_NULL ((cy_tree_t){ NULL, { NULL, NULL }, 0 })
 
@@ -2405,7 +2397,11 @@ static void publish_future_materialize(publish_future_t* const self, const cy_er
     future_notify(&self->base); // Invalidates the future. Expect finalization call.
 }
 
-static cy_us_t ack_timeout_next(const cy_us_t current, const cy_us_t max) { return sooner(current * 2, max); }
+static cy_us_t ack_timeout_next(const cy_us_t current, const cy_us_t max)
+{
+    CY_ASSERT(current <= (INT64_MAX / 2)); // The application has chosen an unreasonable timeout.
+    return sooner(current * 2, max);
+}
 
 // Decides whether there enough room for the next full backoff window.
 //
@@ -2455,14 +2451,9 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     self->compromised = self->compromised || sched_lag_error;
     self->error       = sched_lag_error ? CY_ERR_LAG : self->error; // Weak error, may be overwritten below.
 
-    // Beyond the maximum lag, every retry would be mistaken for our restart and delivered again, while we would ignore
-    // the acks; see on_message_ack(). Stop well before that because newer messages may overtake the retry.
-    const uint64_t lag     = topic->pub_seqno - (self->base.key - topic->pub_tag_baseline);
-    const bool     too_old = lag > (SESSION_COUNTER_MAX_BACKWARD_LAG / 2U);
-
     // Check completion.
     CY_ASSERT(!self->done);
-    if ((self->data == NULL) || (now >= self->deadline) || too_old) { // This is the final poll.
+    if ((self->data == NULL) || (now >= self->deadline)) { // This is the final poll.
         publish_future_materialize(self, self->acknowledged ? CY_OK : CY_ERR_DELIVERY);
         return;
     }
@@ -2946,17 +2937,15 @@ void cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const 
 {
     if (pub != NULL) {
         pub->ack_timeout     = later(timeout, 0);
-        pub->ack_timeout_max = sooner(later(timeout_max, 0), SESSION_LIFETIME_us / 2);
+        pub->ack_timeout_max = later(timeout_max, 0);
     }
 }
 
 void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy_us_t timeout_max)
 {
     if (cy != NULL) {
-        cy->ack_baseline_timeout =
-          sooner((baseline > 0) ? baseline : ACK_BASELINE_DEFAULT_TIMEOUT_us, SESSION_LIFETIME_us / 2);
-        cy->ack_timeout_max =
-          sooner((timeout_max > 0) ? timeout_max : ACK_TIMEOUT_MAX_DEFAULT_us, SESSION_LIFETIME_us / 2);
+        cy->ack_baseline_timeout = (baseline > 0) ? baseline : ACK_BASELINE_DEFAULT_TIMEOUT_us;
+        cy->ack_timeout_max      = (timeout_max > 0) ? timeout_max : ACK_TIMEOUT_MAX_DEFAULT_us;
     }
 }
 
@@ -4632,9 +4621,8 @@ static void on_message_ack(cy_t* const       cy,
     CY_ASSERT(topic != NULL);
 
     // Protect against acks that are clearly invalid, so that we don't blow up the association set unnecessarily.
-    // The max lag limits the oldest ack we can accept; it is chosen to be large enough to fit any valid use case.
     const uint64_t seqno = tag - topic->pub_tag_baseline;
-    if ((seqno >= topic->pub_seqno) || ((topic->pub_seqno - seqno) > SESSION_COUNTER_MAX_BACKWARD_LAG)) {
+    if (seqno >= topic->pub_seqno) {
         return; // We haven't published this seqno -- probably misdelivered ACK or wrong tag (e.g., from prior run).
     }
 
