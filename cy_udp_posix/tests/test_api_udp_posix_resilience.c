@@ -238,6 +238,31 @@ static void test_api_udp_posix_spin_retries_after_signal_eintr(void)
     udp_test_node_deinit(&node);
 }
 
+static cy_us_t process_cpu_time(void)
+{
+    struct timespec ts;
+    TEST_ASSERT_EQUAL_INT(0, clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts));
+    return (ts.tv_sec * (cy_us_t)1000000) + (ts.tv_nsec / 1000);
+}
+
+static void test_api_udp_posix_resilience_idle_spin_does_not_busy_wait(void)
+{
+    udp_test_node_t node;
+    udp_test_node_init_manual(&node, UINT64_C(0xA000000000000031), "udp_idle", 64U);
+    udp_test_spin(&node, spin_slice_us);
+
+    const cy_us_t cpu_started = process_cpu_time();
+    const cy_us_t started     = cy_now(node.cy);
+    cy_us_t       elapsed     = 0;
+    while (elapsed < 200000) {
+        udp_test_spin(&node, 500); // Shorter than the resolution of poll().
+        elapsed = cy_now(node.cy) - started;
+    }
+    TEST_ASSERT_TRUE((process_cpu_time() - cpu_started) < (elapsed / 2));
+
+    udp_test_node_deinit(&node);
+}
+
 void setUp(void) {}
 
 void tearDown(void) {}
@@ -248,5 +273,6 @@ int main(void)
     RUN_TEST(test_api_udp_posix_rx_drops_malformed_datagrams_without_leak);
     RUN_TEST(test_api_udp_posix_manual_restart_uses_fresh_transfer_id_seed);
     RUN_TEST(test_api_udp_posix_spin_retries_after_signal_eintr);
+    RUN_TEST(test_api_udp_posix_resilience_idle_spin_does_not_busy_wait);
     return UNITY_END();
 }
