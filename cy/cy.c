@@ -4876,17 +4876,12 @@ static cy_err_t send_ack(cy_t* const cy, const cy_lane_t lane, const byte_t head
       cy->platform, &lane, deadline, (cy_bytes_t){ .size = HEADER_BYTES, .data = header });
 }
 
-static void send_message_ack(cy_t* const       cy,
-                             cy_topic_t* const topic, // May be NULL.
-                             const cy_lane_t   lane,
-                             const uint64_t    tag,
-                             const uint64_t    topic_hash,
-                             const bool        positive)
+static void send_message_ack(cy_topic_t* const topic, const cy_lane_t lane, const uint64_t tag, const bool positive)
 {
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_msg_ack : header_msg_nack) };
-    (void)serialize_u64(&header[8], topic_hash);
+    (void)serialize_u64(&header[8], topic->hash);
     (void)serialize_u64(&header[16], tag);
-    ON_ASYNC_ERROR_IF(cy, topic, send_ack(cy, lane, header));
+    ON_ASYNC_ERROR_IF(topic->cy, topic, send_ack(topic->cy, lane, header));
 }
 
 static void send_response_ack(cy_t* const       cy,
@@ -4946,7 +4941,6 @@ void cy_on_message(cy_platform_t* const  platform,
             }
             const uint64_t tag = deserialize_u64(&header[16]);
             // Process the message if the topic is known.
-            bool accepted = false;
             if (topic != NULL) {
                 CY_ASSERT((topic->sub_reader == NULL) ||
                           (topic_subject_id(topic) == topic->sub_reader->handle->subject_id));
@@ -4960,7 +4954,15 @@ void cy_on_message(cy_platform_t* const  platform,
                 // AcceptGossip(remote, topics) TLA+ operator.
                 // Aside from divergence handling, we also use this opportunity to sync the age.
                 on_gossip_known_topic(cy, message.timestamp, topic, evictions, lage, gossip_inline); // may alter topic
-                accepted = on_message(cy, topic, tag, message, reliable, lane);
+                const bool accepted = on_message(cy, topic, tag, message, reliable, lane);
+                // Must positive-ack if accepted, which can be true for new or retransmitted messages if acks are lost.
+                // Negative ack are used only when we see that the remote is trying to reach us using unicast and we
+                // have no subscribers on this topic (anymore) but the remote believes that we do; a negative ack is
+                // used to inform the remote that it should cease delivery attempts to save work instead of waiting for
+                // timeout. Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
+                if (reliable && (accepted || (unicast && (topic->couplings == NULL)))) {
+                    send_message_ack(topic, lane, tag, accepted);
+                }
             } else {
                 // We are using this subject for a different topic! There is an allocation collision that the
                 // sender doesn't know about. One of us has to move, either our topic or the remote one;
@@ -4968,16 +4970,8 @@ void cy_on_message(cy_platform_t* const  platform,
                 // is implemented in the unknown topic handler so we just invoke it. If we lose arbitration,
                 // our topic will move; if the remote loses, we will schedule urgent consensus repair gossips
                 // to let everyone know that we're occupying this subject-ID and are not moving anywhere.
+                // There is no nack because a pattern subscriber may be about to discover this topic.
                 on_gossip_unknown_topic(cy, message.timestamp, hash, evictions, lage);
-            }
-            // Must positive-ack if accepted, which can be true for new or retransmitted messages if acks are lost.
-            // Negative ack are used only when we see that the remote is trying to reach us using unicast and we have
-            // no subscribers on this topic (anymore) but the remote believes that we do; a negative ack is used to
-            // inform the remote that it should cease delivery attempts to save work instead of waiting for timeout.
-            // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
-            const bool has_subscribers = (topic != NULL) && (topic->couplings != NULL);
-            if ((reliable && accepted) || (reliable && unicast && !has_subscribers)) {
-                send_message_ack(cy, topic, lane, tag, hash, accepted);
             }
             break;
         }

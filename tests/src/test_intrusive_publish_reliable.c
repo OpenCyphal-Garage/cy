@@ -721,7 +721,7 @@ static void test_send_message_ack_error_path(void)
     topic.cy = &fixture.cy;
 
     const cy_lane_t lane = { .id = 45U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, &topic, lane, UINT64_C(1), UINT64_C(2), true);
+    send_message_ack(&topic, lane, UINT64_C(1), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(1U, fixture.async_error_count);
@@ -736,8 +736,9 @@ static void test_send_message_ack_success_path(void)
     fixture_t fixture;
     fixture_init(&fixture);
 
-    const cy_lane_t lane = { .id = 46U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, NULL, lane, UINT64_C(3), UINT64_C(4), true);
+    cy_topic_t      topic = { .cy = &fixture.cy, .hash = UINT64_C(4) };
+    const cy_lane_t lane  = { .id = 46U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    send_message_ack(&topic, lane, UINT64_C(3), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -754,8 +755,9 @@ static void test_send_message_nack_success_path(void)
     fixture_t fixture;
     fixture_init(&fixture);
 
-    const cy_lane_t lane = { .id = 47U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, NULL, lane, UINT64_C(5), UINT64_C(6), false);
+    cy_topic_t      topic = { .cy = &fixture.cy, .hash = UINT64_C(6) };
+    const cy_lane_t lane  = { .id = 47U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    send_message_ack(&topic, lane, UINT64_C(5), false);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);

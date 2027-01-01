@@ -13,6 +13,7 @@ namespace {
 constexpr std::uint8_t header_msg_best_effort = 0U;
 constexpr std::uint8_t header_msg_reliable    = 1U;
 constexpr std::uint8_t header_msg_ack         = 2U;
+constexpr std::uint8_t header_msg_nack        = 3U;
 constexpr std::size_t  header_bytes           = 24U;
 constexpr std::int8_t  lage_max               = 35;
 
@@ -1387,6 +1388,67 @@ void test_api_reliable_too_old_is_refused()
     }
 }
 
+/// A negative acknowledgment tells the publisher to give up, so it is only sent if the node has unsubscribed. An
+/// unknown topic may be about to be discovered. Multicast messages do not mean that the publisher expects a reply from
+/// us.
+void test_api_message_nack_conditions()
+{
+    enum class topic_t : std::uint8_t
+    {
+        unknown,
+        unsubscribed,
+        advertised,
+        subscribed,
+    };
+    for (const topic_t kind : { topic_t::unknown, topic_t::unsubscribed, topic_t::advertised, topic_t::subscribed }) {
+        for (const bool unicast : { false, true }) {
+            for (const std::uint8_t type : { header_msg_best_effort, header_msg_reliable }) {
+                test_platform_t platform{};
+                platform_init(&platform);
+                cy_test_message_reset_counters();
+                static constexpr const char* name  = "rx/nack";
+                const bool                   known = kind != topic_t::unknown;
+                cy_future_t* const           sub   = known ? cy_subscribe(platform.cy, cy_str(name), 256U) : nullptr;
+                cy_publisher_t* const        pub =
+                  (kind == topic_t::advertised) ? cy_advertise(platform.cy, cy_str(name)) : nullptr;
+                const std::uint64_t hash = rapidhash(name, std::strlen(name));
+                TEST_ASSERT_EQUAL(known, cy_topic_find_by_hash(platform.cy, hash) != nullptr);
+                if (known && (kind != topic_t::subscribed)) {
+                    cy_future_destroy(sub);
+                    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+                }
+
+                platform.unicast_count = 0U;
+                std::array<unsigned char, header_bytes> wire{};
+                make_message_header(wire.data(), type, 1234U, hash);
+                const cy_subject_reader_t reader = {
+                    .subject_id = compute_subject_id(hash, 0U, static_cast<std::uint32_t>(CY_SUBJECT_ID_MODULUS_16bit)),
+                    .extent     = 0U,
+                };
+                const cy_lane_t lane = { .id = 1U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+                dispatch_raw(&platform, wire.data(), wire.size(), lane, unicast ? nullptr : &reader, platform.now);
+
+                const bool reliable = type == header_msg_reliable;
+                const bool ack      = reliable && (kind == topic_t::subscribed);
+                const bool nack     = reliable && unicast && known && (kind != topic_t::subscribed);
+                TEST_ASSERT_EQUAL_size_t((ack || nack) ? 1U : 0U, platform.unicast_count);
+                if (ack || nack) {
+                    TEST_ASSERT_EQUAL_UINT8(ack ? header_msg_ack : header_msg_nack, platform.last_unicast.front());
+                }
+
+                if (kind == topic_t::subscribed) {
+                    cy_future_destroy(sub);
+                }
+                if (pub != nullptr) {
+                    cy_unadvertise(pub);
+                }
+                TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+                platform_deinit(&platform);
+            }
+        }
+    }
+}
+
 /// Dedup entries are garbage-collected during cy_spin_once if there are no messages for a long time.
 void test_api_dedup_gc_after_session_lifetime()
 {
@@ -1732,6 +1794,7 @@ int main()
     RUN_TEST(test_api_gossip_rejects_invalid_lage);
     RUN_TEST(test_api_disposed_subscriber_skipped_on_message);
     RUN_TEST(test_api_reliable_too_old_is_refused);
+    RUN_TEST(test_api_message_nack_conditions);
     RUN_TEST(test_api_dedup_gc_after_session_lifetime);
     RUN_TEST(test_api_remote_states_are_kept_since_the_last_reception);
     RUN_TEST(test_api_ordered_disposed_subscriber_drops_interned_messages);
