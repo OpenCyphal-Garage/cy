@@ -450,6 +450,21 @@ a node that subscribes to either will receive messages from both and filter out 
 
 A topic name may not be empty, therefore `#1234` is invalid because the part before `#` is empty.
 
+### ⏱️ Longest transit time
+
+A node remembers which messages it has accepted for as long as another copy of them may arrive.
+The remote nodes announce for how long they may keep transmitting, but not for how long the network may delay a message.
+This depends on the deployment and is set at build time using `CY_CONFIG_TRANSIT_MAX_us`, in microseconds.
+It covers the time from the transmission of a message until the receiver processes it, including the time spent in the
+queues of the drivers and of the network equipment.
+
+The default is chosen conservatively to just work out of the box in any conventional application.
+In unconventional scenarios it may need to be increased if messages may be held up for longer on their way,
+e.g., by a store-and-forward link; otherwise, a message that arrives very late may be delivered twice or out of order.
+Decrease it if memory is scarce and the network is fast, as the memory is released sooner after a remote goes silent.
+
+Nodes don't have to agree on this value to interoperate.
+
 ### 🚌 Compatibility with Cyphal/CAN v1.0
 
 Cyphal v1.1 is wire-compatible with Cyphal/CAN v1.0.

@@ -2794,6 +2794,11 @@ static bool on_response(cy_topic_t* const       topic,
 
     // The transport deduplicates messages, so best-effort responses are always new.
     if (reliable && rxlog_test(block, number)) {
+        CY_TRACE(cy,
+                 "🍒 Dup response N%016jx message_tag=%016jx seqno=%ju",
+                 (uintmax_t)lane.id,
+                 (uintmax_t)message_tag,
+                 (uintmax_t)seqno);
         rxlog_block_prolong(block, dead_at);
         return true;
     }
@@ -3180,6 +3185,11 @@ static void reordering_eject(reordering_t* const self, reordering_slot_t* const 
     // Update the state with the removed slot.
     CY_ASSERT(self->subscriber->params.reordering_window >= 0); // we should only end up here if ordered mode is used
     CY_ASSERT(is_before(self->last_tag, slot->tag));            // ensure ordered sequence seen by the application
+    CY_TRACE(self->topic->cy,
+             "🔢 EJECT: N%016jx tag=%016jx missing=%ju",
+             (uintmax_t)self->session->log.remote_id,
+             (uintmax_t)slot->tag,
+             (uintmax_t)(slot->tag - self->last_tag - 1U));
     self->last_tag = slot->tag;
 
     // Construct the arrival instance. It copies the relevant states from the slot so that it can be destroyed.
@@ -3283,6 +3293,11 @@ static bool reordering_push(reordering_t* const   self,
 
     // If we are still too far ahead, the gap is too large to swallow, so only wait for the most recent messages.
     if ((tag - self->last_tag) > REORDERING_CAPACITY) {
+        CY_TRACE(cy,
+                 "🔢 GAP: N%016jx tag=%016jx last_tag=%016jx",
+                 (uintmax_t)self->session->log.remote_id,
+                 (uintmax_t)tag,
+                 (uintmax_t)self->last_tag);
         self->last_tag = tag - (REORDERING_CAPACITY / 2U);
     }
 
@@ -3447,6 +3462,7 @@ static bool on_message(cy_t* const           cy,
     const cy_us_t  dead_at = rxlog_expiration(now, log_timeout) + later(window, 0);
     const uint64_t mark    = tag - (256ULL << (2U * log_backlog)) + 1U;
     if (restarted) {
+        CY_TRACE(cy, "♻️ Restarted N%016jx tag=%016jx", (uintmax_t)lane.id, (uintmax_t)tag);
         session_discard(topic, self);
         self = NULL;
     }
@@ -3474,6 +3490,7 @@ static bool on_message(cy_t* const           cy,
             self->first_max     = first_max;
             (void)cavl2_find_or_insert(
               &topic->sub_log.logs, &lane.id, session_cavl_compare, &self->log.index, cavl2_trivial_factory);
+            CY_TRACE(cy, "✨ %s N%016jx tag=%016jx", topic_repr(topic).str, (uintmax_t)lane.id, (uintmax_t)tag);
         }
     }
 
@@ -4658,7 +4675,7 @@ static void on_message_ack(cy_t* const       cy,
         ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
     } else {
         CY_TRACE(cy,
-                 "⛓ %s NACK unassociated N%016ju tag=%016ju: unsubscribed, dup, or remote error",
+                 "⛓ %s NACK unassociated N%016jx tag=%016jx: unsubscribed, dup, or remote error",
                  topic_repr(topic).str,
                  (uintmax_t)lane.id,
                  (uintmax_t)tag);
@@ -4683,6 +4700,10 @@ static cy_err_t send_ack(cy_t* const cy, const cy_lane_t lane, const byte_t head
 
 static void send_message_ack(cy_topic_t* const topic, const cy_lane_t lane, const uint64_t tag, const bool positive)
 {
+    if (!positive) {
+        CY_TRACE(
+          topic->cy, "⛓ %s NACK to N%016jx tag=%016jx", topic_repr(topic).str, (uintmax_t)lane.id, (uintmax_t)tag);
+    }
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_msg_ack : header_msg_nack) };
     (void)serialize_u64(&header[8], topic->hash);
     (void)serialize_u64(&header[16], tag);
@@ -4699,6 +4720,14 @@ static void send_response_ack(cy_t* const       cy,
                               const bool        positive)
 {
     CY_ASSERT(seqno <= SEQNO40_MASK);
+    if (!positive) {
+        CY_TRACE(cy,
+                 "⛓ T%016jx NACK response to N%016jx message_tag=%016jx seqno=%ju",
+                 (uintmax_t)hash,
+                 (uintmax_t)lane.id,
+                 (uintmax_t)message_tag,
+                 (uintmax_t)seqno);
+    }
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_rsp_ack : header_rsp_nack), tag };
     (void)serialize_u40(&header[2], seqno);
     (void)serialize_u64(&header[8], hash);
