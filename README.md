@@ -87,7 +87,10 @@ Use `cy_str(const char*)` to create such strings from ordinary C strings.
 
 ```c++
 cy_publisher_t* my_pub = cy_advertise(cy, cy_str("my/topic"));
-if (my_pub == NULL) { ... }  // handle error
+if (my_pub == NULL) {
+    cy_err_t err = cy_last_error(cy); // inspect immediately, before the next operation
+    ... // handle err
+}
 ```
 
 Publish a message asynchronously (non-blocking) using best-effort delivery:

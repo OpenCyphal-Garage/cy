@@ -84,6 +84,7 @@ struct test_platform_t final : api_test::test_platform_base_t
     std::size_t unicast_send_count{ 0U };
     std::size_t unicast_extent{ 0U };
     cy_err_t    subject_send_result{ CY_OK };
+    cy_err_t    unicast_send_result{ CY_OK };
 
     std::size_t fail_alloc_count{ 0U };
     std::size_t fail_alloc_size{ 0U };
@@ -178,8 +179,9 @@ extern "C" cy_err_t platform_unicast_send(cy_platform_t* const   platform,
     (void)lane;
     (void)deadline;
     (void)message;
-    platform_from(platform)->unicast_send_count++;
-    return CY_OK;
+    test_platform_t* const self = platform_from(platform);
+    self->unicast_send_count++;
+    return self->unicast_send_result;
 }
 
 extern "C" void platform_unicast_extent_set(cy_platform_t* const platform, const std::size_t extent)
@@ -947,13 +949,115 @@ void test_api_core_rejects_empty_and_pin_only_topic_names()
     TEST_ASSERT_NOT_NULL(platform.cy);
     TEST_ASSERT_EQUAL_size_t(2U, cy_namespace(platform.cy).len);
 
-    TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("")));
-    TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("#0")));
-    TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str("#1234")));
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(platform.cy));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(nullptr));
     TEST_ASSERT_NULL(cy_subscribe(platform.cy, cy_str(""), 128U));
-    TEST_ASSERT_NULL(cy_subscribe(platform.cy, cy_str("#0"), 128U));
-    TEST_ASSERT_NULL(cy_subscribe(platform.cy, cy_str("#1234"), 128U));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, cy_last_error(platform.cy)); // Failure on a fresh instance.
+    for (const char* const name : { "", "#0", "#1234" }) {
+        TEST_ASSERT_NULL(cy_advertise(platform.cy, cy_str(name)));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, cy_last_error(platform.cy));
+        TEST_ASSERT_NULL(cy_subscribe(platform.cy, cy_str(name), 128U));
+        TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, cy_last_error(platform.cy));
+    }
 
+    cy_publisher_t* const pub = cy_advertise(platform.cy, cy_str("valid"));
+    TEST_ASSERT_NOT_NULL(pub);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(platform.cy));
+    cy_unadvertise(pub);
+
+    TEST_ASSERT_NULL(cy_subscribe_ordered(platform.cy, cy_str("valid"), 128U, -1));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(platform.cy));
+    TEST_ASSERT_NULL(cy_subscribe(platform.cy, cy_str(""), 128U));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, cy_last_error(platform.cy)); // Failure must replace a different stale error.
+    cy_future_t* const sub = cy_subscribe_ordered(platform.cy, cy_str("valid"), 128U, 0);
+    TEST_ASSERT_NOT_NULL(sub);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(platform.cy));
+    cy_future_destroy(sub);
+
+    platform_deinit(&platform);
+}
+
+void test_api_core_last_error_reliable_start()
+{
+    test_platform_t platform{};
+    platform_init(&platform);
+    cy_t* const           cy  = platform.cy;
+    cy_publisher_t* const pub = cy_advertise(cy, cy_str("core/status"));
+    TEST_ASSERT_NOT_NULL(pub);
+    cy_breadcrumb_t breadcrumb{};
+    breadcrumb.cy       = cy;
+    breadcrumb.priority = cy_prio_nominal;
+
+    const cy_bytes_t empty{};
+    const cy_us_t    deadline = platform.now + 1000;
+    TEST_ASSERT_NULL(cy_publish_reliable(pub, -1, empty));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(cy));
+
+    platform.fail_alloc_count = 1U;
+    TEST_ASSERT_NULL(cy_publish_reliable(pub, deadline, empty));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, cy_last_error(cy));
+
+    platform.subject_send_result = CY_ERR_CAPACITY;
+    TEST_ASSERT_NULL(cy_publish_reliable(pub, deadline, empty));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_CAPACITY, cy_last_error(cy));
+
+    platform.subject_send_result = CY_ERR_MEDIA;
+    TEST_ASSERT_NULL(cy_request(pub, deadline, 1000, empty));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_MEDIA, cy_last_error(cy)); // Error from the nested reliable publish.
+    platform.subject_send_result = CY_OK;
+    cy_future_t* const req       = cy_request(pub, deadline, 1000, empty);
+    TEST_ASSERT_NOT_NULL(req);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(cy));
+
+    platform.unicast_send_result = CY_ERR_CAPACITY;
+    TEST_ASSERT_NULL(cy_respond_reliable(&breadcrumb, deadline, empty));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_CAPACITY, cy_last_error(cy));
+    platform.unicast_send_result = CY_OK;
+    cy_future_t* const rsp       = cy_respond_reliable(&breadcrumb, deadline, empty);
+    TEST_ASSERT_NOT_NULL(rsp);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(cy));
+
+    cy_future_destroy(rsp);
+    cy_future_destroy(req);
+    cy_unadvertise(pub);
+    platform_deinit(&platform);
+}
+
+void test_api_core_last_error_observation_and_void_operations()
+{
+    test_platform_t platform{};
+    platform_init(&platform);
+    cy_t* const        cy  = platform.cy;
+    cy_future_t* const sub = cy_subscribe(cy, cy_str("core/status"), 128U);
+    TEST_ASSERT_NOT_NULL(sub);
+
+    cy_diag_add(cy, nullptr);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(cy));
+    TEST_ASSERT_NULL(cy_topic_find_by_name(cy, cy_str("not/found")));
+    TEST_ASSERT_FALSE(cy_future_done(sub));
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(sub));
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(cy));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(cy)); // Pure queries and an otherwise uneventful spin.
+
+    TEST_ASSERT_NULL(cy_arrival_move(sub).message.content);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(cy)); // No message is a valid result.
+    TEST_ASSERT_NULL(cy_response_move(sub).message.content);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(cy)); // Wrong future type.
+    cy_future_context_set(sub, CY_USER_CONTEXT_EMPTY);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(cy));
+
+    TEST_ASSERT_NULL(cy_resolve(cy, cy_str("core/status"), 0U, nullptr).name.str);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(cy));
+    std::array<char, CY_TOPIC_NAME_MAX + 1U> name{};
+    TEST_ASSERT_NULL(cy_resolve(cy, cy_str("core/status"), 1U, name.data()).name.str);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_NAME, cy_last_error(cy));
+    TEST_ASSERT_NOT_NULL(cy_resolve(cy, cy_str("core/status"), name.size(), name.data()).name.str);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(cy));
+
+    cy_subscriber_name(sub, nullptr);
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(cy));
+    cy_future_destroy(sub);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(cy));
     platform_deinit(&platform);
 }
 
@@ -1066,10 +1170,6 @@ void test_api_core_cy_new_validation_and_failure_paths()
     TEST_ASSERT_NULL(cy_new(&platform.platform, h, remap));
     platform.platform.vtable = &platform.vtable;
 
-    platform.platform.cy = reinterpret_cast<cy_t*>(&platform); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
-    TEST_ASSERT_NULL(cy_new(&platform.platform, h, remap));
-    platform.platform.cy = nullptr;
-
     platform.platform.subject_id_modulus = 8000U; // below minimum
     TEST_ASSERT_NULL(cy_new(&platform.platform, h, remap));
     platform.platform.subject_id_modulus = 8192U; // even
@@ -1114,6 +1214,9 @@ void test_api_core_cy_new_validation_and_failure_paths()
     platform_prepare(&success);
     success.cy = cy_new(&success.platform, h, remap);
     TEST_ASSERT_NOT_NULL(success.cy);
+    TEST_ASSERT_EQUAL_INT(CY_OK, cy_last_error(success.cy));
+    TEST_ASSERT_NULL(cy_new(&success.platform, h, remap));
+    TEST_ASSERT_EQUAL_INT(CY_ERR_ARGUMENT, cy_last_error(success.cy));
     platform_deinit(&success);
 }
 
@@ -1394,6 +1497,7 @@ void test_api_core_advertise_oom_sweep()
         platform.fail_after_n_allocs = n;
 
         cy_publisher_t* const pub = cy_advertise(platform.cy, cy_str("oom/sweep/advertise"));
+        TEST_ASSERT_EQUAL_INT((pub == nullptr) ? CY_ERR_MEMORY : CY_OK, cy_last_error(platform.cy));
         if (pub != nullptr) {
             // Success -- we have found the threshold. All allocations succeeded. Clean up and stop.
             cy_unadvertise(pub);
@@ -1419,6 +1523,7 @@ void test_api_core_subscribe_oom_sweep()
         platform.fail_after_n_allocs = n;
 
         cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("oom/sweep/subscribe"), 512U);
+        TEST_ASSERT_EQUAL_INT((sub == nullptr) ? CY_ERR_MEMORY : CY_OK, cy_last_error(platform.cy));
         if (sub != nullptr) {
             cy_future_destroy(sub);
             TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
@@ -1442,6 +1547,7 @@ void test_api_core_subscribe_pattern_oom_sweep()
         platform.fail_after_n_allocs = n;
 
         cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("oom/*/pattern"), 512U);
+        TEST_ASSERT_EQUAL_INT((sub == nullptr) ? CY_ERR_MEMORY : CY_OK, cy_last_error(platform.cy));
         if (sub != nullptr) {
             cy_future_destroy(sub);
             TEST_ASSERT_EQUAL_INT(CY_OK, cy_spin_once(platform.cy));
@@ -1633,6 +1739,8 @@ void test_api_core_subscribe_then_advertise_oom_sweep()
         platform.alloc_counter       = 0U;
         platform.fail_after_n_allocs = n;
         cy_publisher_t* const pub    = cy_advertise(platform.cy, cy_str("oom/test/coupling"));
+        // Inline reader errors still go to the listener; the result of creating the publisher takes precedence.
+        TEST_ASSERT_EQUAL_INT((pub == nullptr) ? CY_ERR_MEMORY : CY_OK, cy_last_error(platform.cy));
         platform.fail_after_n_allocs = SIZE_MAX;
 
         cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("oom/test/coupling"));
@@ -1937,6 +2045,8 @@ int main()
     RUN_TEST(test_api_core_diag_listener_contracts);
     RUN_TEST(test_api_core_publish_and_request_argument_guards);
     RUN_TEST(test_api_core_rejects_empty_and_pin_only_topic_names);
+    RUN_TEST(test_api_core_last_error_reliable_start);
+    RUN_TEST(test_api_core_last_error_observation_and_void_operations);
     RUN_TEST(test_api_core_message_contract_and_future_callback_getter);
     RUN_TEST(test_api_core_destroy_after_subscriber_destroy_without_spin);
     RUN_TEST(test_api_core_destroy_after_pattern_subscriber_destroy_without_spin);

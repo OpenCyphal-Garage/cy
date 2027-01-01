@@ -571,6 +571,22 @@ void cy_ack_timeout_default_set(cy_t* const cy, const cy_us_t baseline, const cy
 /// The returned strings are NUL-terminated. The lifetime is bound to the Cy instance.
 cy_str_t cy_home(const cy_t* const cy);
 cy_str_t cy_namespace(const cy_t* const cy);
+/// The last recorded outcome for this instance. It starts at CY_OK. An operation that does not return cy_err_t
+/// (including void operations) records its immediate outcome whenever it has a live instance to record it on:
+/// CY_OK on success, replacing any previous error, or the specific error on failure. For operations returning
+/// a future, this describes only whether the operation was started; use cy_future_error() for the eventual result.
+/// Operations returning cy_err_t report their outcome directly instead.
+///
+/// Observing state (getters, lookups, iteration, type predicates, borrows, and this accessor) leaves the value
+/// unchanged. cy_resolve() and cy_subscriber_name() are fallible output operations, not passive queries.
+/// No result is recorded when there is no accessible instance or when the instance itself is destroyed.
+/// cy_future_callback_set() records its outcome before a possible immediate callback; that callback may record
+/// a subsequent outcome. Asynchronous diagnostic errors also update the value, including during cy_spin_*().
+/// If diagnostics are emitted during a synchronous operation, the listener still receives them, but the operation's
+/// own recorded outcome can replace them before it returns. Transport ingress (cy_on_message) does not itself
+/// record success.
+/// Read this immediately after the operation of interest. Returns CY_ERR_ARGUMENT if cy is NULL.
+cy_err_t cy_last_error(const cy_t* const cy);
 
 /// This function must be invoked periodically to ensure liveness.
 /// The returned value indicates the success of the platform spin().
@@ -605,6 +621,8 @@ typedef struct cy_resolved_t
 } cy_resolved_t;
 
 /// A convenience wrapper for cy_name_resolve(). On failure, the name field has length SIZE_MAX and NULL data pointer.
+/// Records CY_ERR_ARGUMENT for a null destination or malformed name span, and CY_ERR_NAME if the name cannot be
+/// resolved into the supplied buffer (including insufficient space).
 cy_resolved_t cy_resolve(const cy_t* const cy, const cy_str_t name, const size_t dest_size, char* const dest);
 
 /// Complexity is logarithmic in the number of topics. NULL if not found.

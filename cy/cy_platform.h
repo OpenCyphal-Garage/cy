@@ -208,6 +208,7 @@ typedef struct cy_platform_vtable_t
 } cy_platform_vtable_t;
 
 /// New message received, multicast or unicast. The data ownership is taken by this function.
+/// This is asynchronous ingress, not an operation with a synchronous last-error outcome (see cy_last_error()).
 /// The subject ID is NULL for unicast messages; it is a pointer only to represent absence of value.
 void cy_on_message(cy_platform_t* const  platform,
                    const cy_lane_t       lane,
