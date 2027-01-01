@@ -28,6 +28,9 @@
 /// Service-ID reserved for v1.1 unicast transfers over Cyphal/CAN.
 #define UNICAST_SERVICE_ID 511U
 
+/// Compatibility mode: added to the node-ID to obtain the remote-ID of the messages without a header, see cy_can.h.
+#define REMOTE_ID_HEADERLESS 256U
+
 #ifndef CY_CAN_NONBLOCKING_SPIN_LIMIT
 #define CY_CAN_NONBLOCKING_SPIN_LIMIT 100
 #endif
@@ -103,7 +106,8 @@ typedef struct subject_reader_pinned_t
 {
     subject_reader_t      base;
     canard_subscription_t sub_13b;
-    uint64_t              phony_tag;
+    uint64_t              phony_tag_baseline; // Random, like that of a real publisher.
+    uint64_t              phony_seqno;
     uint_least8_t         phony_header[HEADER_BYTES]; // Precomputed for 13-bit reception.
 } subject_reader_pinned_t;
 
@@ -431,12 +435,11 @@ static void v_on_msg_13b(canard_subscription_t* const self,
                  (int)multiframe);
         return;
     }
-    // Stamp precomputed phony header with incrementing tag. The first tag is 1, so it equals (seqno+1).
-    // The counter is shared by all remotes.
-    pinned->phony_tag++;
+    // Stamp precomputed phony header with incrementing tag. The counter is shared by all remotes.
+    const uint64_t seqno = pinned->phony_seqno++;
     (void)memcpy(msg->seg0, pinned->phony_header, HEADER_BYTES);
-    msg->seg0[1] = log2_floor(pinned->phony_tag); // log_seqno
-    le_serialize_u64(msg->seg0 + 16, pinned->phony_tag);
+    msg->seg0[1] = log2_floor(seqno + 1U); // log_seqno
+    le_serialize_u64(msg->seg0 + 16, pinned->phony_tag_baseline + seqno);
     msg->seg0_len = HEADER_BYTES;
 
     if (multiframe) {
@@ -449,7 +452,8 @@ static void v_on_msg_13b(canard_subscription_t* const self,
         }
         msg->seg0_len += payload.view.size;
     }
-    pending->lane           = make_lane(source_node_id, priority);
+    pending->lane = make_lane(source_node_id, priority);
+    pending->lane.id += REMOTE_ID_HEADERLESS;
     pending->subject_id     = reader->base.subject_id;
     pending->has_subject_id = true;
     pending->message        = (cy_message_ts_t){ .timestamp = timestamp, .content = &msg->base };
@@ -593,12 +597,13 @@ static cy_err_t v_subject_writer_send(cy_platform_t* const       platform,
 // =====================================================================================================================
 // SUBJECT READER
 
+static uint64_t v_random(cy_platform_t* const base);
+
 static void build_phony_header(subject_reader_pinned_t* const self, const uint32_t subject_id)
 {
     (void)memset(self->phony_header, 0, HEADER_BYTES);
     self->phony_header[3] = 0xFFU; // lage = -1 (int8_t)
-    // log_timeout and log_backlog are zero; they do not cover the reliable messages of the same remote, which come with
-    // real headers.
+    // log_timeout and log_backlog are zero: the tags are assigned upon arrival, so no older messages can follow.
     le_serialize_u32(&self->phony_header[4], (uint32_t)(UINT32_MAX - subject_id));
     le_serialize_u64(&self->phony_header[8], compat_topic_hash(subject_id));
 }
@@ -745,6 +750,7 @@ static cy_subject_reader_t* v_subject_reader_new(cy_platform_t* const base,
             return NULL;
         }
         p->sub_13b.user_context = self;
+        p->phony_tag_baseline   = v_random(base);
         build_phony_header(p, subject_id);
     }
 
