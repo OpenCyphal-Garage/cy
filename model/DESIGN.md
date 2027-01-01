@@ -310,7 +310,19 @@ Finished messages are refused even if they are not in the log, because it may no
 
 The state is only created once there is something to remember, which is when the first reliable message is accepted, unless there are ordered subscribers. Hence, topics that are only used for best-effort messages do not need any. It does not matter if reliable messages appear later: whatever preceded them was either best-effort or not accepted, so none of it can be a duplicate. If there are no more reliable messages, the blocks of the log expire.
 
-A publisher that has restarted starts with an unrelated tag, because the tags are initialized randomly. Each message tells approximately how many others precede it, which gives a range for the first tag. Every message narrows this range down. If there is no overlap, the message belongs to another session, so the state is replaced with a new one. No timeouts are involved, and since the tags are 64 bits wide, a restart practically cannot go unnoticed. The range is the widest if a subscriber joins a topic on which many messages have been published already, so the probability of missing a restart may exceed the benchmark given above for a while. This is accepted because it is still very low.
+A publisher that has restarted starts with an unrelated tag, because the tags are initialized randomly. Each message tells approximately how many others precede it, which gives a range for the first tag. Every message narrows this range down. If there is no overlap, the message belongs to another session, so the state is replaced with a new one. No timeouts are involved, and since the tags are 64 bits wide, a restart practically cannot go unnoticed. The exact probability is as follows.
+
+Let the first tag of each session be uniformly distributed and independent of the others. A message with the seqno $n$ and $k = \lfloor \log_2(n+1) \rfloor$ satisfies $2^k-1 \le n \le 2^{k+1}-2$, which leaves $2^k$ possible values for the first tag. The intersection of the ranges of all messages $n_1, n_2, \ldots$ that have been received since the state was created contains $W+1$ values, where
+
+$$W = \min_i \left( n_i - (2^{k_i}-1) \right) + \min_i \left( (2^{k_i+1}-2) - n_i \right) \le n_1$$
+
+Hence, the first tag is known exactly ($W=0$) if the very first message is received. Otherwise, $W$ is limited by how many messages were published before the state was created, e.g., because the subscriber has joined late; once the seqno passes the next power of two, $W$ is at most the number of messages that were missed right at that point.
+
+A restart is missed if the range of the first message received from the new session, with the seqno $n'$ and $k'$ respectively, overlaps with the intersection. The probability per restart, topic, and subscribing node is:
+
+$$P = \frac{W + 2^{k'}}{2^{64}} \le \frac{n_1 + n' + 1}{2^{64}}$$
+
+This is $5 \times 10^{-20}$ if no messages are missed, and it meets the benchmark given above as long as fewer than 1.8 million messages in total precede the first ones received from both sessions. If a subscriber joins after a billion messages, it is at most $5 \times 10^{-11}$ until the next power of two, which is accepted. If a restart is missed, the messages of the new session are mistaken for those of the old one, so they may be refused, or at worst acknowledged without being delivered.
 
 Ordered subscribers depend on the same state. Each of them only adds a buffer for the messages that have arrived too early, and the last tag that it has delivered. The state is kept for longer by the reordering window because messages may be held for that long. If the state is replaced, the messages in the buffer are delivered before those of the new session. If the range shows that nothing precedes a message, it is delivered at once; otherwise, it is held for the reordering window because it may have overtaken others. This happens if the subscriber has just joined, and again if the publisher was silent for so long that its state has expired.
 
