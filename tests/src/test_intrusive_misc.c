@@ -284,16 +284,6 @@ static void test_bytes_dup_oom_before_first_chunk(void)
     TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&fixture.heap));
 }
 
-static void test_bitmap_footprint_rounding(void)
-{
-    TEST_ASSERT_EQUAL_size_t(0U, bitmap_footprint(0U));
-    TEST_ASSERT_EQUAL_size_t(sizeof(bitmap_t), bitmap_footprint(1U));
-    TEST_ASSERT_EQUAL_size_t(sizeof(bitmap_t), bitmap_footprint(63U));
-    TEST_ASSERT_EQUAL_size_t(sizeof(bitmap_t), bitmap_footprint(64U));
-    TEST_ASSERT_EQUAL_size_t(2U * sizeof(bitmap_t), bitmap_footprint(65U));
-    TEST_ASSERT_EQUAL_size_t(3U * sizeof(bitmap_t), bitmap_footprint(130U));
-}
-
 static void test_bitmap_new_zero_init_and_oom(void)
 {
     fixture_t fixture;
@@ -303,7 +293,7 @@ static void test_bitmap_new_zero_init_and_oom(void)
     bitmap_t* const bm = bitmap_new(&fixture.cy, 130U);
     TEST_ASSERT_NOT_NULL(bm);
     TEST_ASSERT_EQUAL_size_t(1U, guarded_heap_allocated_fragments(&fixture.heap));
-    TEST_ASSERT_EQUAL_size_t(bitmap_footprint(130U), guarded_heap_allocated_bytes(&fixture.heap));
+    TEST_ASSERT_EQUAL_size_t(3U * sizeof(bitmap_t), guarded_heap_allocated_bytes(&fixture.heap));
     for (size_t i = 0U; i < BITMAP_WORDS(130U); i++) {
         TEST_ASSERT_EQUAL_UINT64(0U, bm[i]);
     }
@@ -479,7 +469,6 @@ int main(void)
     RUN_TEST(test_bytes_undup_null_is_noop);
     RUN_TEST(test_bytes_dup_all_empty_fragments_returns_sentinel);
     RUN_TEST(test_bytes_dup_oom_before_first_chunk);
-    RUN_TEST(test_bitmap_footprint_rounding);
     RUN_TEST(test_bitmap_new_zero_init_and_oom);
     RUN_TEST(test_bitmap_set_clear_test_cross_word);
     RUN_TEST(test_bitmap_clz_branch_matrix);

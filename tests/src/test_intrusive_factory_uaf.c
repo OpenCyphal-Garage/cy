@@ -63,7 +63,7 @@ static void test_reordering_cleanup_during_insert(void)
     TEST_ASSERT_NOT_NULL(topic);
     subscriber_t* const sub = topic_only_subscriber(topic);
 
-    // One reordering state per distinct remote (keyed by remote-ID, topic hash). Spread the IDs for tree depth.
+    // One reordering state per distinct remote (keyed by session). Spread the IDs for tree depth.
     const uint64_t remotes[] = { 50U, 20U, 80U, 10U, 30U, 70U, 90U, 40U, 60U };
     const size_t   n_remotes = sizeof(remotes) / sizeof(remotes[0]);
     for (size_t i = 0; i < n_remotes; i++) {

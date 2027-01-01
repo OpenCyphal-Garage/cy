@@ -76,7 +76,7 @@ struct record_t
     std::uint64_t         session = 0U; ///< Changes when the publisher restarts.
     std::string           topic{};
     bool                  reliable = false;
-    cy_us_t               done_at  = INT64_MAX; ///< When the publisher stopped waiting.
+    bool                  waiting  = true; ///< The publisher waits for the outcome.
     bool                  success  = false;
     bool                  failure  = false;
     std::set<std::size_t> excused{}; ///< Nodes where an ordered subscriber was destroyed while it could be holding it.
@@ -150,6 +150,8 @@ struct simulator_t
     std::uint64_t                        order    = 0U;
     std::uint64_t                        sessions = 0U;
     std::function<bool(const frame_t&)>  drop{}; ///< If set, replaces the random losses.
+    std::function<bool(const frame_t&)>  hold{}; ///< The first frame that matches is kept until release().
+    frame_t                              held{};
     double                               loss        = 0;
     double                               ack_loss    = 0;
     double                               stuck       = 0;
@@ -165,10 +167,11 @@ struct simulator_t
     std::string                          name{};
     std::string                          failure{};
 
-    double uniform() { return static_cast<double>(rng() >> 11U) * 0x1p-53; }
-    bool   chance(const double p) { return uniform() < p; }
-    double log_uniform(const double lo, const double hi) { return lo * std::pow(hi / lo, uniform()); }
-    void   fail(const std::string& what)
+    double  uniform() { return static_cast<double>(rng() >> 11U) * 0x1p-53; }
+    bool    chance(const double p) { return uniform() < p; }
+    double  log_uniform(const double lo, const double hi) { return lo * std::pow(hi / lo, uniform()); }
+    cy_us_t random_time(const double lo, const double hi) { return static_cast<cy_us_t>(log_uniform(lo, hi) * 1e6); }
+    void    fail(const std::string& what)
     {
         failure += failure.empty() ? (what + " at " + std::to_string(static_cast<double>(now) * 1e-6)) : "";
     }
@@ -205,6 +208,11 @@ void transmit(node_t& self, const std::size_t destination, frame_t frame, const 
     const bool ack    = (type == header_msg_ack) || (type == header_msg_nack) || //
                      (type == header_rsp_ack) || (type == header_rsp_nack);
     const auto loss = ack ? sim.ack_loss : sim.loss;
+    if (sim.hold && sim.hold(frame)) {
+        sim.held = std::move(frame);
+        sim.hold = {};
+        return;
+    }
     if (is_connected(self) && !(sim.drop ? sim.drop(frame) : sim.chance(loss))) {
         frame.at = sim.now + 1000;
         // Some of the frames are stuck in the transmission queue, but not longer than allowed, or in the network.
@@ -218,6 +226,12 @@ void transmit(node_t& self, const std::size_t destination, frame_t frame, const 
         frame.order = sim.order++;
         sim.network.push(std::move(frame));
     }
+}
+
+void release(simulator_t& sim)
+{
+    sim.held.at = sim.now;
+    sim.network.push(std::move(sim.held));
 }
 
 std::vector<unsigned char> flatten(const cy_bytes_t message)
@@ -386,7 +400,7 @@ extern "C" void on_arrival(cy_future_t* const future)
 
 void retire_future(node_t& self, cy_future_t* const future)
 {
-    self.sim->records.at(self.pending.at(future)).done_at = self.sim->now;
+    self.sim->records.at(self.pending.at(future)).waiting = false;
     self.pending.erase(future);
     cy_future_destroy(future);
 }
@@ -577,7 +591,7 @@ std::size_t publish(node_t& self, const std::string& topic, const cy_us_t timeou
 }
 
 /// The responses are accepted until close_request().
-cy_future_t* request(node_t& self, const std::string& topic, const cy_us_t timeout)
+void request(node_t& self, const std::string& topic, const cy_us_t timeout)
 {
     cy_publisher_t* const publisher = advertise(self, topic);
     const no_oom_t        guard(enter(self));
@@ -586,7 +600,7 @@ cy_future_t* request(node_t& self, const std::string& topic, const cy_us_t timeo
     rec.node    = self.index;
     rec.session = self.session;
     rec.topic   = topic;
-    rec.done_at = self.sim->now; // Unknown.
+    rec.waiting = false; // The outcome is not known.
     rec.request = true;
     rec.open    = true;
     self.sim->records.push_back(rec);
@@ -597,7 +611,6 @@ cy_future_t* request(node_t& self, const std::string& topic, const cy_us_t timeo
     self.requests[future] = id;
     cy_future_context_set(future, cy_user_context_t{ { &self } });
     cy_future_callback_set(future, on_response);
-    return future;
 }
 
 void receive(node_t& self, const frame_t& frame)
@@ -616,12 +629,11 @@ void receive(node_t& self, const frame_t& frame)
         const auto id = static_cast<std::size_t>(payload);
         // Ordered subscribers can refuse late messages. Pattern subscribers may not know the topic yet.
         record_t&  rec      = self.sim->records.at(id);
-        const bool waiting  = rec.done_at == INT64_MAX;
         const bool known    = cy_topic_find_by_hash(self.cy, hash) != nullptr;
         const bool accepted = std::ranges::any_of(self.subscribers, [&](const subscriber_t* const x) {
             return !x->ordered && x->matches(rec.topic) && (known || !x->name.ends_with('>'));
         });
-        if (waiting && accepted && (self.oom <= 0)) {
+        if (rec.waiting && accepted && (self.oom <= 0)) {
             rec.required.insert(self.index);
         }
         for (subscriber_t* const x : self.subscribers) {
@@ -761,9 +773,7 @@ void random_advertise(node_t& self, const std::string& topic)
 {
     simulator_t& sim = *self.sim;
     if (!self.publishers.contains(topic) && sim.chance(0.5)) {
-        cy_ack_timeout_set(advertise(self, topic),
-                           static_cast<cy_us_t>(sim.log_uniform(0.05, 2) * 1e6),
-                           static_cast<cy_us_t>(sim.log_uniform(0.5, 1000) * 1e6));
+        cy_ack_timeout_set(advertise(self, topic), sim.random_time(0.05, 2), sim.random_time(0.5, 1000));
     }
 }
 
@@ -772,7 +782,7 @@ void random_publish(node_t& self, const bool reliable, const double max_timeout)
     simulator_t&      sim   = *self.sim;
     const std::string topic = sim.chance(0.7) ? "/t/a" : "/t/b";
     random_advertise(self, topic);
-    publish(self, topic, reliable, static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6));
+    publish(self, topic, reliable, sim.random_time(0.05, max_timeout));
 }
 
 void random_case(const std::uint64_t seed, totals_t& totals)
@@ -780,7 +790,7 @@ void random_case(const std::uint64_t seed, totals_t& totals)
     simulator_t sim{};
     sim.name = "seed " + std::to_string(seed) + ": ";
     sim.rng.seed(seed);
-    const auto   duration     = static_cast<cy_us_t>(sim.log_uniform(100, 1500) * 1e6);
+    const auto   duration     = sim.random_time(100, 1500);
     const double max_timeout  = sim.log_uniform(1, 300);
     const double rate         = sim.log_uniform(0.05, 3);
     const double reliable     = sim.uniform();
@@ -792,24 +802,22 @@ void random_case(const std::uint64_t seed, totals_t& totals)
     sim.slow                  = 0.2;
     sim.transit_max           = INT64_MAX;
     for (std::size_t i = 0U; i < node_count; i++) {
-        node_t& node    = add_node(sim, static_cast<cy_us_t>(sim.log_uniform(1.5, 30) * 1e6));
+        node_t& node    = add_node(sim, sim.random_time(1.5, 30));
         node.rate       = 1 + ((sim.uniform() - 0.5) * 1e-4);
         node.oom        = (oom && (i > 0U)) ? (sim.uniform() * 0.3) : 0;
         node.scarce     = node.oom > 0;
         sim.transit_max = std::min(sim.transit_max, (node.transit_max * 9) / 10); // The clocks are not exact.
         for (cy_us_t at = 0; (at < duration) && sim.chance(0.8);) {
-            const cy_us_t from = at + static_cast<cy_us_t>(sim.log_uniform(5, 400) * 1e6);
-            at                 = from + static_cast<cy_us_t>(sim.log_uniform(1, 300) * 1e6);
+            const cy_us_t from = at + sim.random_time(5, 400);
+            at                 = from + sim.random_time(1, 300);
             node.outages.emplace_back(from, at);
         }
     }
     sim.respond = [&] {
-        stream_t out{};
-        out.count    = sim.chance(0.5) ? 1U : static_cast<std::size_t>(sim.log_uniform(1, 1000));
-        out.period   = static_cast<cy_us_t>(sim.log_uniform(0.01, 5) * 1e6);
-        out.timeout  = static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6);
-        out.reliable = sim.chance(0.5) ? 1 : sim.uniform();
-        return out;
+        return stream_t{ .count    = sim.chance(0.5) ? 1U : static_cast<std::size_t>(sim.log_uniform(1, 1000)),
+                         .period   = sim.random_time(0.01, 5),
+                         .timeout  = sim.random_time(0.05, max_timeout),
+                         .reliable = sim.chance(0.5) ? 1 : sim.uniform() };
     };
     node_t& first = *sim.nodes.front();
     random_subscribe(*sim.nodes.at(1U));
@@ -847,7 +855,7 @@ void random_case(const std::uint64_t seed, totals_t& totals)
         }
         if (sim.chance(request_rate)) {
             random_advertise(first, "/t/a");
-            request(first, "/t/a", static_cast<cy_us_t>(sim.log_uniform(0.05, max_timeout) * 1e6));
+            request(first, "/t/a", sim.random_time(0.05, max_timeout));
         }
         if (sim.chance(request_rate) && !first.requests.empty()) {
             close_request(
@@ -995,12 +1003,7 @@ void test_api_delivery_sim_stream_outages()
         node_t& client = add_node(sim, 10 * second);
         node_t& server = add_node(sim, 10 * second);
         sim.respond    = [&] {
-            stream_t out{};
-            out.count    = x.count;
-            out.period   = x.period;
-            out.timeout  = x.timeout;
-            out.reliable = 1;
-            return out;
+            return stream_t{ .count = x.count, .period = x.period, .timeout = x.timeout, .reliable = 1 };
         };
         subscribe(server, "/t/a", -1);
         spin_for(sim, second);
@@ -1023,8 +1026,7 @@ void test_api_delivery_sim_stream_outages()
 }
 
 /// One message remains pending for long because one of the subscribers is not reachable, so the other one cannot forget
-/// anything. Nevertheless, its log does not grow as long as there are no gaps. The best-effort messages close theirs
-/// unless they are the first ones in their block.
+/// anything. Nevertheless, its log does not grow as long as there are no gaps. The best-effort messages close theirs.
 void test_api_delivery_sim_growth_while_pending()
 {
     constexpr std::size_t count = 12'800U; // A hundred blocks.
@@ -1047,7 +1049,7 @@ void test_api_delivery_sim_growth_while_pending()
             spin(sim, 10'000);
         }
         TEST_ASSERT_FALSE(sim.records.at(pending).success);
-        TEST_ASSERT_TRUE((guarded_heap_allocated_fragments(&node.heap) - fragments) <= (mixed ? 20U : 1U));
+        TEST_ASSERT_TRUE((guarded_heap_allocated_fragments(&node.heap) - fragments) <= (mixed ? 3U : 1U));
         spin_for(sim, 500 * second);
         TEST_ASSERT_TRUE(sim.records.at(pending).success);
         finalize(sim);
@@ -1127,19 +1129,12 @@ void test_api_delivery_sim_longest_announced_time_applies()
     node_t&             node      = add_node(sim, 10 * second);
     const subscriber_t& sub       = subscribe(node, "/t/a", -1);
     spin_for(sim, second);
-    std::vector<frame_t> held{};
-    sim.drop = [&](const frame_t& frame) { // The first message is very slow.
-        const bool hold = (frame.data.at(0) == header_msg_rel) && held.empty();
-        if (hold) {
-            held.push_back(frame);
-        }
-        return hold || (frame.data.at(0) == header_msg_ack);
-    };
+    sim.hold = [](const frame_t& frame) { return frame.data.at(0) == header_msg_rel; }; // The first one is very slow.
+    sim.drop = [](const frame_t& frame) { return frame.data.at(0) == header_msg_ack; };
     publish(publisher, "/t/a", second);
     const std::size_t id = publish(publisher, "/t/a", 5 * hour);
     spin_for(sim, 5 * second);
-    held.front().at = sim.now;
-    sim.network.push(held.front());
+    release(sim);
     spin_for(sim, second);
     TEST_ASSERT_EQUAL_size_t(2U, sub.received.size());
     node.outages.emplace_back(sim.now, sim.now + (900 * second));
@@ -1161,20 +1156,14 @@ void test_api_delivery_sim_best_effort_overtaken_in_queue()
         const subscriber_t& ordered   = subscribe(node, "/t/a", second / 10);
         const subscriber_t& unordered = subscribe(node, "/t/a", -1);
         spin_for(sim, second);
-        std::vector<frame_t> held{};
-        sim.drop = [&](const frame_t& frame) {
-            const bool hold = (frame.data.at(0) == header_msg_be) && (frame.destination == node.index) && held.empty();
-            if (hold) {
-                held.push_back(frame);
-            }
-            return hold;
+        sim.hold = [&](const frame_t& frame) {
+            return (frame.data.at(0) == header_msg_be) && (frame.destination == node.index);
         };
         const std::size_t late = publish(publisher, "/t/a", false, 100 * second);
         const std::size_t next = publish(publisher, "/t/a", reliable, second);
         spin_for(sim, 95 * second);
         TEST_ASSERT_TRUE(ordered.received.contains(next));
-        held.front().at = sim.now;
-        sim.network.push(held.front());
+        release(sim);
         spin_for(sim, second);
         TEST_ASSERT_FALSE(ordered.received.contains(late));
         TEST_ASSERT_TRUE(unordered.received.contains(late));
@@ -1198,20 +1187,14 @@ void test_api_delivery_sim_restart_and_overtaking()
         publish(publisher, "/t/a", timeout);
         spin_for(sim, second);
         TEST_ASSERT_TRUE(ordered.received.contains(0U)); // Nothing precedes it.
-        std::vector<frame_t> held{};
-        sim.drop = [&](const frame_t& frame) {
-            const bool hold = (frame.data.at(0) == header_msg_be) && (frame.destination == node.index) && held.empty();
-            if (hold) {
-                held.push_back(frame);
-            }
-            return hold;
+        sim.hold = [&](const frame_t& frame) {
+            return (frame.data.at(0) == header_msg_be) && (frame.destination == node.index);
         };
         const std::size_t late = publish(publisher, "/t/a");
         const std::size_t next = publish(publisher, "/t/a", timeout);
         spin_for(sim, 50 * second);
         TEST_ASSERT_FALSE(ordered.received.contains(next));
         TEST_ASSERT_TRUE(unordered.received.contains(next));
-        sim.drop = {};
         restart(publisher);
         const std::size_t first = publish(publisher, "/t/a", timeout);
         spin_for(sim, second);
@@ -1221,8 +1204,7 @@ void test_api_delivery_sim_restart_and_overtaking()
             publish(publisher, "/t/a", timeout);
             spin(sim, 1000);
         }
-        held.front().at = sim.now;
-        sim.network.push(held.front());
+        release(sim);
         spin_for(sim, second);
         TEST_ASSERT_TRUE(unordered.received.contains(late));
         finalize(sim);
@@ -1280,14 +1262,7 @@ void test_api_delivery_sim_response_after_client_left()
     sim.rng.seed(9U);
     node_t& client = add_node(sim, 10 * second);
     node_t& server = add_node(sim, 10 * second);
-    sim.respond    = [&] {
-        stream_t out{};
-        out.count    = 1U;
-        out.period   = second;
-        out.timeout  = 1000 * second;
-        out.reliable = 1;
-        return out;
-    };
+    sim.respond    = [&] { return stream_t{ .count = 1U, .period = second, .timeout = 1000 * second, .reliable = 1 }; };
     subscribe(server, "/t/a", -1);
     spin_for(sim, second);
     sim.drop = [](const frame_t& frame) { return frame.data.at(0) == header_rsp_ack; };

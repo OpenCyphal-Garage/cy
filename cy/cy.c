@@ -453,12 +453,10 @@ typedef uint64_t bitmap_t;
 
 #define BITMAP_WORDS(bit_count) (((bit_count) + 63U) / 64U)
 
-static size_t bitmap_footprint(const size_t bit_count) { return BITMAP_WORDS(bit_count) * sizeof(bitmap_t); }
-
 // Initially the bitmap will have all bits cleared.
 static bitmap_t* bitmap_new(const cy_t* const cy, const size_t count)
 {
-    return mem_alloc_zero(cy, bitmap_footprint(count));
+    return mem_alloc_zero(cy, BITMAP_WORDS(count) * sizeof(bitmap_t));
 }
 
 static void bitmap_set(bitmap_t* const bitmap, const size_t bit) { bitmap[bit / 64U] |= 1ULL << (bit % 64U); }
@@ -468,6 +466,7 @@ static bool bitmap_test(const bitmap_t* const bitmap, const size_t bit)
 {
     return (bitmap[bit / 64U] & (1ULL << (bit % 64U))) != 0;
 }
+
 // Find the index of the first set bit. Returns `count` if no bits are set.
 static size_t bitmap_clz(const bitmap_t* const bitmap, const size_t bit_count)
 {
@@ -863,7 +862,7 @@ typedef struct
     bitmap_t  bitmap[BITMAP_WORDS(RXLOG_BLOCK_BITS)];
 } rxlog_block_t;
 static_assert((sizeof(void*) > 4) || (sizeof(rxlog_block_t) <= (64 - 8)), "o1heap block spill");
-static_assert(BITMAP_WORDS(RXLOG_BLOCK_BITS) == 2, "see rxlog_block_is_complete()");
+static_assert(BITMAP_WORDS(RXLOG_BLOCK_BITS) == 2, "see rxlog_accept()");
 
 // The cleanup visits a few items per call, starting from the cursors, or from the beginning if they are NULL.
 typedef struct
@@ -924,46 +923,43 @@ static bool rxlog_test(const rxlog_block_t* const block, const uint64_t number)
            (is_before(number, block->first) || bitmap_test(block->bitmap, (size_t)(number % RXLOG_BLOCK_BITS)));
 }
 
-static bool rxlog_block_is_complete(const rxlog_block_t* const block)
-{
-    return (block->bitmap[0] & block->bitmap[1]) == UINT64_MAX;
-}
-
 // There must be no block that covers the number. NULL if out of memory.
-// If the block is new, it has to be either used via rxlog_accept() or destroyed afterward.
-static rxlog_block_t* rxlog_block_add(const cy_t* const  cy,
+// The block has to be either used via rxlog_accept() or destroyed afterward.
+static rxlog_block_t* rxlog_block_new(const cy_t* const  cy,
                                       rxlog_set_t* const set,
                                       rxlog_t* const     log,
                                       const uint64_t     number)
 {
-    const rxlog_block_key_t key   = rxlog_block_key(log, number);
-    rxlog_block_t*          block = rxlog_find(set, log, key.first - 1U);
-    if ((block != NULL) && rxlog_block_is_complete(block)) { // Move on; its position in the index remains the same.
-        block->first = key.first;
-        block->run++;
-        memset(block->bitmap, 0, sizeof(block->bitmap));
-    } else {
-        block = (rxlog_block_t*)mem_alloc_zero(cy, sizeof(rxlog_block_t));
-        if (block != NULL) {
-            block->log     = log;
-            block->first   = key.first;
-            block->dead_at = BIG_BANG;
-            const cy_tree_t* const ins =
-              cavl2_find_or_insert(&set->blocks, &key, rxlog_block_cavl_compare, &block->index, cavl2_trivial_factory);
-            CY_ASSERT(ins == &block->index);
-            (void)ins;
-        }
+    rxlog_block_t* const block = (rxlog_block_t*)mem_alloc_zero(cy, sizeof(rxlog_block_t));
+    if (block != NULL) {
+        const rxlog_block_key_t key = rxlog_block_key(log, number);
+        block->log                  = log;
+        block->first                = key.first;
+        block->dead_at              = BIG_BANG;
+        const cy_tree_t* const ins =
+          cavl2_find_or_insert(&set->blocks, &key, rxlog_block_cavl_compare, &block->index, cavl2_trivial_factory);
+        CY_ASSERT(ins == &block->index);
+        (void)ins;
     }
     return block;
 }
 
+static void rxlog_free_if_discarded(const cy_t* const cy, const rxlog_set_t* const set, rxlog_t* const log)
+{
+    if ((log->dead_at == BIG_BANG) && (cavl2_find(set->blocks, log, rxlog_block_cavl_compare_log) == NULL)) {
+        mem_free(cy, log);
+    }
+}
+
 static void rxlog_block_destroy(const cy_t* const cy, rxlog_set_t* const set, rxlog_block_t* const block)
 {
+    rxlog_t* const log = block->log;
     if (set->block_cursor == &block->index) {
         set->block_cursor = cavl2_next_greater(&block->index);
     }
     cavl2_remove(&set->blocks, &block->index);
     mem_free(cy, block);
+    rxlog_free_if_discarded(cy, set, log);
 }
 
 // Every copy of an accepted item prolongs the block because there may be more of them. Has no effect if BIG_BANG.
@@ -983,12 +979,16 @@ static void rxlog_accept(const cy_t* const    cy,
     CY_ASSERT(!rxlog_test(block, number));
     bitmap_set(block->bitmap, (size_t)(number % RXLOG_BLOCK_BITS));
     rxlog_block_prolong(block, dead_at);
-    if (rxlog_block_is_complete(block)) { // It is replaced with the next one, if there is one.
+    if ((block->bitmap[0] & block->bitmap[1]) == UINT64_MAX) { // Complete, so the next group takes over.
         rxlog_block_t* const next = rxlog_find(set, block->log, block->first + RXLOG_BLOCK_BITS);
         if (next != NULL) {
             next->run += block->run + 1U;
             next->dead_at = later(next->dead_at, block->dead_at);
             rxlog_block_destroy(cy, set, block);
+        } else { // The position in the index remains the same.
+            block->first += RXLOG_BLOCK_BITS;
+            block->run++;
+            memset(block->bitmap, 0, sizeof(block->bitmap));
         }
     }
 }
@@ -998,13 +998,6 @@ static void rxlog_fill(const cy_t* const cy, rxlog_set_t* const set, rxlog_block
 {
     if ((block != NULL) && !rxlog_test(block, number)) {
         rxlog_accept(cy, set, block, number, BIG_BANG);
-    }
-}
-
-static void rxlog_free_if_discarded(const cy_t* const cy, const rxlog_set_t* const set, rxlog_t* const log)
-{
-    if ((log->dead_at == BIG_BANG) && (cavl2_find(set->blocks, log, rxlog_block_cavl_compare_log) == NULL)) {
-        mem_free(cy, log);
     }
 }
 
@@ -1024,12 +1017,10 @@ static void rxlog_clean_blocks(const cy_t* const cy, rxlog_set_t* const set, con
     for (size_t i = 0; (i < RXLOG_CLEANUP_VISITS) && (set->blocks != NULL); i++) {
         rxlog_block_t* const block =
           (rxlog_block_t*)((set->block_cursor != NULL) ? set->block_cursor : cavl2_min(set->blocks));
-        rxlog_t* const log = block->log;
-        set->block_cursor  = cavl2_next_greater(&block->index);
-        if ((block->dead_at < now) || (log->dead_at == BIG_BANG) ||
-            is_before(block->first + (RXLOG_BLOCK_BITS - 1U), log->mark)) {
+        set->block_cursor = cavl2_next_greater(&block->index);
+        if ((block->dead_at < now) || (block->log->dead_at == BIG_BANG) ||
+            is_before(block->first + (RXLOG_BLOCK_BITS - 1U), block->log->mark)) {
             rxlog_block_destroy(cy, set, block);
-            rxlog_free_if_discarded(cy, set, log);
         }
     }
 }
@@ -1066,7 +1057,7 @@ static void rxlog_destroy_all(const cy_t* const cy, rxlog_set_t* const set)
         rxlog_discard(cy, set, (rxlog_t*)set->logs);
     }
     while (set->blocks != NULL) {
-        rxlog_clean_blocks(cy, set, BIG_BANG);
+        rxlog_block_destroy(cy, set, (rxlog_block_t*)set->blocks);
     }
 }
 
@@ -2269,12 +2260,12 @@ static byte_t compute_log_backlog(const cy_topic_t* const topic, const uint64_t 
 }
 
 // If lane is provided, unicast delivery will be used, otherwise normal multicast on the topic's subject.
-static cy_err_t do_publish_impl(cy_publisher_t* const  pub,
-                                const cy_us_t          deadline,
-                                const cy_bytes_t       message,
-                                const header_type_t    header_type,
-                                const uint64_t         tag,
-                                const cy_lane_t* const lane)
+static cy_err_t do_publish(cy_publisher_t* const  pub,
+                           const cy_us_t          deadline,
+                           const cy_bytes_t       message,
+                           const header_type_t    header_type,
+                           const uint64_t         tag,
+                           const cy_lane_t* const lane)
 {
     cy_topic_t* const                 topic = pub->topic;
     cy_t* const                       cy    = topic->cy;
@@ -2314,28 +2305,20 @@ static cy_err_t do_publish_impl(cy_publisher_t* const  pub,
     return vt->subject_writer_send(cy->platform, topic->pub_writer->handle, deadline, pub->priority, headed_message);
 }
 
-static cy_err_t do_publish(cy_publisher_t* const pub,
-                           const cy_us_t         deadline,
-                           const cy_bytes_t      message,
-                           const header_type_t   header_type,
-                           uint64_t* const       out_tag)
+// Every message gets a new tag, even if it cannot be transmitted.
+static uint64_t next_publish_tag(cy_topic_t* const topic, const cy_us_t deadline)
 {
-    if ((pub == NULL) || (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
-        return CY_ERR_ARGUMENT;
-    }
-    cy_topic_t* const topic = pub->topic;
-    CY_ASSERT(topic->pub_count > 0);
-    const uint64_t tag = topic->pub_tag_baseline + topic->pub_seqno++;
-    if (out_tag != NULL) {
-        *out_tag = tag;
-    }
     topic->pub_deadline_max = later(topic->pub_deadline_max, deadline);
-    return do_publish_impl(pub, deadline, message, header_type, tag, NULL);
+    return topic->pub_tag_baseline + topic->pub_seqno++;
 }
 
 cy_err_t cy_publish(cy_publisher_t* const pub, const cy_us_t deadline, const cy_bytes_t message)
 {
-    return do_publish(pub, deadline, message, header_msg_be, NULL);
+    if ((pub == NULL) || (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
+        return CY_ERR_ARGUMENT;
+    }
+    const uint64_t tag = next_publish_tag(pub->topic, deadline);
+    return do_publish(pub, deadline, message, header_msg_be, tag, NULL);
 }
 
 typedef struct
@@ -2513,7 +2496,7 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     }
 
     // Send the message.
-    const cy_err_t er = do_publish_impl(self->owner, tx_deadline, *self->data, header_msg_rel, self->base.key, lane_p);
+    const cy_err_t er = do_publish(self->owner, tx_deadline, *self->data, header_msg_rel, self->base.key, lane_p);
     ON_ASYNC_ERROR_IF(cy, topic, er);
     self->compromised = self->compromised || (er != CY_OK);
     self->error       = (er != CY_OK) ? er : self->error; // May overwrite lag error because this one is stronger.
@@ -2624,11 +2607,10 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
         fut->data = NULL; // Not enough time for retransmissions, no need to copy the data.
     }
 
-    topic->pub_deadline_max = later(topic->pub_deadline_max, deadline);
-
     // Once the fallible operations are completed, it is safe to transmit.
     // The initial transmission always uses multicast. We can switch to unicast later if only few nodes need retries.
-    const cy_err_t res = do_publish(pub, tx_deadline, message, header_msg_rel, &fut->base.key);
+    fut->base.key      = next_publish_tag(topic, deadline);
+    const cy_err_t res = do_publish(pub, tx_deadline, message, header_msg_rel, fut->base.key, NULL);
     if (res != CY_OK) {
         bytes_undup(cy, fut->data); // No-op if NULL.
         mem_free(cy, fut->assoc_knockout);
@@ -2829,7 +2811,7 @@ static bool on_response(cy_topic_t* const       topic,
             }
         }
         if ((log != NULL) && (block == NULL)) {
-            block = rxlog_block_add(cy, set, &log->log, number);
+            block = rxlog_block_new(cy, set, &log->log, number);
         }
         if (block == NULL) { // The remote will retransmit and we might be able to accept it then.
             ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
@@ -3181,17 +3163,8 @@ typedef struct
     cy_unicast_context_t unicast_ctx; // Updated with the latest received message.
 
     uint64_t   last_tag;        // Either ejected to the application or no longer waited for; older ones are late.
-    size_t     interned_count;  // Number of currently allocated slots. Usually zero or one.
-    cy_tree_t* interned_by_tag; // reordering_slot_t indexed by tag.
+    cy_tree_t* interned_by_tag; // reordering_slot_t indexed by tag. Usually empty or a single one.
 } reordering_t;
-
-typedef struct
-{
-    const session_t* session;
-    subscriber_t*    subscriber;
-    cy_topic_t*      topic;
-    uint64_t         tag;
-} reordering_context_t;
 
 // Remove the slot and invoke the user callback.
 static void reordering_eject(reordering_t* const self, reordering_slot_t* const slot)
@@ -3203,9 +3176,6 @@ static void reordering_eject(reordering_t* const self, reordering_slot_t* const 
     // Remove the slot from the index.
     CY_ASSERT(cavl2_is_inserted(self->interned_by_tag, &slot->index_tag));
     cavl2_remove(&self->interned_by_tag, &slot->index_tag);
-    CY_ASSERT(self->interned_count > 0);
-    self->interned_count--;
-    CY_ASSERT((self->interned_by_tag == NULL) == (self->interned_count == 0));
 
     // Update the state with the removed slot.
     CY_ASSERT(self->subscriber->params.reordering_window >= 0); // we should only end up here if ordered mode is used
@@ -3253,24 +3223,13 @@ static void reordering_on_window_expiration(olga_t* const sched, olga_event_t* c
     reordering_scan(event->user, true);
 }
 
-// Ejects all messages in the correct order and destroys the state.
-// Silent drop is to be used during teardown when we don't want to invoke the callback to avoid reentrancy issues.
-static void reordering_destroy(reordering_t* const self, const bool silenced)
+// Ejects all messages in the correct order and destroys the state. If the subscriber is disposed, they are dropped.
+static void reordering_destroy(reordering_t* const self)
 {
     const cy_t* const cy = self->topic->cy;
-    while (self->interned_count > 0) {
-        reordering_slot_t* const slot = (reordering_slot_t*)cavl2_min(self->interned_by_tag);
-        CY_ASSERT(slot != NULL);
-        if (!silenced) {
-            reordering_eject(self, slot);
-        } else {
-            cavl2_remove(&self->interned_by_tag, &slot->index_tag);
-            self->interned_count--;
-            cy_message_refcount_dec(slot->message.content);
-            mem_free(cy, slot);
-        }
+    while (self->interned_by_tag != NULL) {
+        reordering_eject(self, (reordering_slot_t*)cavl2_min(self->interned_by_tag));
     }
-    CY_ASSERT(self->interned_by_tag == NULL);
     olga_cancel(&self->topic->cy->olga, &self->timeout);
     CY_ASSERT(cavl2_is_inserted(self->subscriber->index_reordering_by_session, &self->index));
     cavl2_remove(&self->subscriber->index_reordering_by_session, &self->index);
@@ -3283,12 +3242,13 @@ static void reordering_destroy(reordering_t* const self, const bool silenced)
 // This is only intended for use when the reordering window is non-negative, otherwise no reordering manager is needed.
 static bool reordering_push(reordering_t* const   self,
                             const uint64_t        tag,
-                            const cy_prio_t       priority,
+                            const cy_lane_t       lane,
                             const cy_message_ts_t message)
 {
     CY_ASSERT(self->subscriber->params.reordering_window >= 0);
     CY_ASSERT(self->topic->cy == self->subscriber->root->cy);
-    cy_t* const cy = self->topic->cy;
+    cy_t* const cy    = self->topic->cy;
+    self->unicast_ctx = lane.ctx; // keep the latest known return path discovery from the transport
 
     // Late arrival or duplicate, the gap is already closed and the application has moved on, cannot accept.
     // Note that this check does not detect possible duplicates that are currently interned; this is checked below.
@@ -3303,7 +3263,7 @@ static bool reordering_push(reordering_t* const   self,
 
     // If the message is too far ahead, we are holding too many old messages, so we need to move the window a little.
     // We move it only by the bare minimum amount to minimize losses to forced ejections.
-    while ((self->interned_count > 0) && ((tag - self->last_tag) > REORDERING_CAPACITY)) {
+    while ((self->interned_by_tag != NULL) && ((tag - self->last_tag) > REORDERING_CAPACITY)) {
         reordering_scan(self, true);
     }
     // Any callback that ran before this point (e.g., the forced ejects above) may have disposed this sub; the current
@@ -3312,8 +3272,6 @@ static bool reordering_push(reordering_t* const   self,
     if (self->subscriber->disposed) {
         return false;
     }
-
-    const cy_lane_t lane = { .id = self->session->log.remote_id, .ctx = self->unicast_ctx, .prio = priority };
 
     // The next expected message can be ejected immediately. No need to allocate state, happy fast path, most common.
     if (tag == (self->last_tag + 1U)) {
@@ -3348,15 +3306,10 @@ static bool reordering_push(reordering_t* const   self,
     }
     cy_message_refcount_inc(message.content); // stayin' alive
     slot->tag      = tag;
-    slot->priority = priority;
+    slot->priority = lane.prio;
     slot->message  = message;
-    self->interned_count++;
-    CY_ASSERT((self->interned_count == 1) || olga_is_pending(&cy->olga, &self->timeout));
-    // Re-arm against the current head-of-line slot. A newly inserted lower tag may need a later deadline.
-    const reordering_slot_t* const first_slot = (reordering_slot_t*)cavl2_min(self->interned_by_tag);
-    const cy_us_t deadline = first_slot->message.timestamp + self->subscriber->params.reordering_window;
-    olga_defer(&cy->olga, deadline, self, reordering_on_window_expiration, &self->timeout);
-    return true; // Interned messages will eventually be ejected and seen by the application.
+    reordering_scan(self, false); // Update the timeout because the first slot may have changed.
+    return true;                  // Interned messages will eventually be ejected and seen by the application.
 }
 
 static int32_t reordering_cavl_compare(const void* const user, const cy_tree_t* const node)
@@ -3366,26 +3319,37 @@ static int32_t reordering_cavl_compare(const void* const user, const cy_tree_t* 
     return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
 }
 
-static cy_tree_t* reordering_cavl_factory(void* const user)
+// Finds the state of the session or creates a new one. NULL if out of memory.
+static reordering_t* reordering_ensure(subscriber_t* const    subscriber,
+                                       cy_topic_t* const      topic,
+                                       const session_t* const session,
+                                       const uint64_t         tag)
 {
-    const reordering_context_t* const outer = (const reordering_context_t*)user;
-    reordering_t* const               self  = mem_alloc_zero(outer->subscriber->root->cy, sizeof(reordering_t));
-    if (self != NULL) {
-        self->timeout    = OLGA_EVENT_INIT;
-        self->session    = outer->session;
-        self->subscriber = outer->subscriber;
-        self->topic      = outer->topic;
-        // We don't know if the first message is in order or not. For example, if we receive tag 3, we don't know if
-        // it's in a sequence of (3 2 1) or (3 4 5); to properly handle the former case without message loss, we start
-        // with the reordering delay.
-        self->last_tag = outer->tag - (REORDERING_CAPACITY / 2U);
+    cy_tree_t** const index = &subscriber->index_reordering_by_session;
+    reordering_t*     self  = (reordering_t*)cavl2_find(*index, session, reordering_cavl_compare);
+    if (self == NULL) {
+        self = (reordering_t*)mem_alloc_zero(topic->cy, sizeof(reordering_t));
+        if (self != NULL) {
+            self->timeout    = OLGA_EVENT_INIT;
+            self->session    = session;
+            self->subscriber = subscriber;
+            self->topic      = topic;
+            // We don't know if the first message is in order or not. For example, if we receive tag 3, we don't know if
+            // it's in a sequence of (3 2 1) or (3 4 5); to properly handle the former case without message loss, we
+            // start with the reordering delay.
+            self->last_tag = tag - (REORDERING_CAPACITY / 2U);
+            (void)cavl2_find_or_insert(index, session, reordering_cavl_compare, &self->index, cavl2_trivial_factory);
+        }
+        CY_TRACE(topic->cy,
+                 "🔢 REORDERING: N%016jx tag=%016jx: %s",
+                 (uintmax_t)session->log.remote_id,
+                 (uintmax_t)tag,
+                 (self != NULL) ? "ok" : "OUT OF MEMORY");
     }
-    CY_TRACE(outer->topic->cy,
-             "🔢 REORDERING: N%016jx tag=%016jx: %s",
-             (uintmax_t)outer->session->log.remote_id,
-             (uintmax_t)outer->tag,
-             (self != NULL) ? "ok" : "OUT OF MEMORY");
-    return (self != NULL) ? &self->index : NULL;
+    if ((self != NULL) && is_before(self->last_tag, session->first_min - 1U)) {
+        self->last_tag = session->first_min - 1U; // There are no older messages to wait for.
+    }
+    return self;
 }
 
 // --------------------------------------------------------------------------------------------------------------------
@@ -3418,7 +3382,7 @@ static void session_discard(cy_topic_t* const topic, session_t* const self)
         for (const subscriber_t* sub = cpl->root->head; sub != NULL; sub = sub->next) {
             cy_tree_t* const rr = cavl2_find(sub->index_reordering_by_session, self, reordering_cavl_compare);
             if (rr != NULL) {
-                reordering_destroy((reordering_t*)rr, false);
+                reordering_destroy((reordering_t*)rr);
             }
         }
     }
@@ -3458,9 +3422,9 @@ static bool on_message(cy_t* const           cy,
     const uint64_t seqno_min   = (1ULL << (fields & 63U)) - 1U;
     const uint64_t first_max   = tag - seqno_min;
     const uint64_t first_min   = first_max - seqno_min; // The seqno is up to two times larger.
-    session_t*     known       = (session_t*)cavl2_find(topic->sub_log.logs, &lane.id, session_cavl_compare);
-    session_t*     self        = ((known != NULL) && session_match(known, first_min, first_max)) ? known : NULL;
-    rxlog_block_t* block       = rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
+    session_t*     self        = (session_t*)cavl2_find(topic->sub_log.logs, &lane.id, session_cavl_compare);
+    const bool     restarted   = (self != NULL) && !session_match(self, first_min, first_max);
+    rxlog_block_t* block       = restarted ? NULL : rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
 
     // Without subscribers we cannot accept, so we only re-ack the messages accepted earlier in case our acks got lost.
     // The state must not be prolonged, otherwise the remotes could keep unused topics forever.
@@ -3468,8 +3432,10 @@ static bool on_message(cy_t* const           cy,
     cy_us_t window     = -1; // The longest reordering window; negative if there are no ordered subscribers.
     for (const cy_topic_coupling_t* cpl = topic->couplings; cpl != NULL; cpl = cpl->next) {
         for (const subscriber_t* sub = cpl->root->head; sub != NULL; sub = sub->next) {
-            subscribed = subscribed || !sub->disposed;
-            window     = sub->disposed ? window : later(window, sub->params.reordering_window);
+            if (!sub->disposed) {
+                subscribed = true;
+                window     = later(window, sub->params.reordering_window);
+            }
         }
     }
     if (!subscribed) {
@@ -3480,10 +3446,11 @@ static bool on_message(cy_t* const           cy,
     const bool     ordered = window >= 0;
     const cy_us_t  dead_at = rxlog_expiration(now, log_timeout) + later(window, 0);
     const uint64_t mark    = tag - (256ULL << (2U * log_backlog)) + 1U;
-    if (self != known) { // The remote has restarted.
-        session_discard(topic, known);
-        known = NULL;
+    if (restarted) {
+        session_discard(topic, self);
+        self = NULL;
     }
+    bool fresh = false; // True if the session is created for this message.
     if (self != NULL) {
         self->log.dead_at = later(self->log.dead_at, dead_at);
         self->log.mark    = is_before(self->log.mark, mark) ? mark : self->log.mark;
@@ -3497,8 +3464,9 @@ static bool on_message(cy_t* const           cy,
             return true; // Already received, ack but don't process.
         }
     } else if (reliable || ordered) {
-        self = (session_t*)mem_alloc_zero(cy, sizeof(session_t));
-        if (self != NULL) {
+        self  = (session_t*)mem_alloc_zero(cy, sizeof(session_t));
+        fresh = self != NULL;
+        if (fresh) {
             self->log.remote_id = lane.id;
             self->log.mark      = mark;
             self->log.dead_at   = dead_at;
@@ -3511,9 +3479,9 @@ static bool on_message(cy_t* const           cy,
 
     // The memory is allocated in advance: if there is none, the remote will retransmit, and we might accept it then.
     if (reliable && (block == NULL)) {
-        block = (self != NULL) ? rxlog_block_add(cy, &topic->sub_log, &self->log, tag) : NULL;
+        block = (self != NULL) ? rxlog_block_new(cy, &topic->sub_log, &self->log, tag) : NULL;
         if (block == NULL) {
-            if (self != known) { // Do not hold the memory that others may need, as there is nothing to remember yet.
+            if (fresh) { // Do not hold the memory that others may need, as there is nothing to remember yet.
                 session_discard(topic, self);
             }
             // We could notify subscribers about the error, but the value of that notification is rather low.
@@ -3524,43 +3492,19 @@ static bool on_message(cy_t* const           cy,
 
     // Go over the matching subscribers and invoke the handlers.
     // Remember that one topic may match many subscribers, and a single pattern subscriber may match many topics.
-    bool                       acknowledge = false;
-    const cy_topic_coupling_t* cpl         = topic->couplings;
-    while (cpl != NULL) {
-        const cy_topic_coupling_t* const next_cpl = cpl->next;
-        subscriber_t*                    sub      = cpl->root->head;
-        CY_ASSERT(sub != NULL); // Otherwise it should have been removed from the coupling list.
-        while (sub != NULL) {
-            subscriber_t* const next_sub = sub->next;
+    bool acknowledge = false;
+    for (const cy_topic_coupling_t* cpl = topic->couplings; cpl != NULL; cpl = cpl->next) {
+        CY_ASSERT(cpl->root->head != NULL); // Otherwise it should have been removed from the coupling list.
+        for (subscriber_t* sub = cpl->root->head; sub != NULL; sub = sub->next) {
             if (sub->disposed) { // Skip to avoid acknowledging the message erroneously.
                 CY_TRACE(cy, "🦘 Skipping disposed subscriber %p", (void*)sub);
-                sub = next_sub;
                 continue;
             }
             const bool use_reordering = (sub->params.reordering_window >= 0); // minimums enforced at API level
             if (use_reordering) {
-                reordering_context_t ctx = {
-                    .session    = self,
-                    .subscriber = sub,
-                    .topic      = topic, // The topic and coupling references will be kept alive by the session.
-                    .tag        = tag,
-                };
-                // Will either find an existing state or create a new one; NULL if there is no session or on OOM.
-                reordering_t* const rr = (self == NULL)
-                                           ? NULL
-                                           : (reordering_t*)cavl2_find_or_insert(&sub->index_reordering_by_session, //
-                                                                                 self,
-                                                                                 reordering_cavl_compare,
-                                                                                 &ctx,
-                                                                                 reordering_cavl_factory);
+                reordering_t* const rr = (self != NULL) ? reordering_ensure(sub, topic, self, tag) : NULL;
                 if (rr != NULL) {
-                    CY_ASSERT(rr->topic == topic);
-                    CY_ASSERT(rr->subscriber == sub);
-                    rr->unicast_ctx = lane.ctx; // keep the latest known return path discovery from the transport
-                    if (is_before(rr->last_tag, self->first_min - 1U)) {
-                        rr->last_tag = self->first_min - 1U; // There are no older messages to wait for.
-                    }
-                    if (reordering_push(rr, tag, lane.prio, message)) {
+                    if (reordering_push(rr, tag, lane, message)) {
                         // NOTE: If the subscriber is destroyed while there are messages interned in the reordering
                         // buffer, the remote might be mislead into thinking that the application has received the
                         // messages while this is not technically true. This is more of an API design issue -- ideally
@@ -3576,9 +3520,7 @@ static bool on_message(cy_t* const           cy,
             } else if (subscriber_notify(sub, make_arrival(topic, lane, tag, message))) {
                 acknowledge = true;
             }
-            sub = next_sub;
         }
-        cpl = next_cpl;
     }
 
     // A message that nobody has accepted must not be recorded because it would be falsely acked when retransmitted.
@@ -3592,7 +3534,7 @@ static bool on_message(cy_t* const           cy,
     } else {
         rxlog_fill(cy, &topic->sub_log, block, tag);
     }
-    if (!acknowledge && (self != known)) { // See above.
+    if (fresh && !acknowledge) { // See above.
         session_discard(topic, self);
     }
     return acknowledge;
@@ -3907,11 +3849,10 @@ static void subscriber_destroy(subscriber_t* const self)
     CY_TRACE(cy, "🗑️ %s", name);
 #endif
 
-    // Drop all pending ordered messages first because the states keep pointers into topic couplings.
+    // The messages that are still held are dropped.
+    CY_ASSERT(self->disposed || (self->index_reordering_by_session == NULL));
     while (self->index_reordering_by_session != NULL) {
-        reordering_t* const rr = CAVL2_TO_OWNER(cavl2_min(self->index_reordering_by_session), reordering_t, index);
-        CY_ASSERT(rr != NULL);
-        reordering_destroy(rr, true);
+        reordering_destroy((reordering_t*)self->index_reordering_by_session);
     }
 
     // Delist this subscriber from the root.
@@ -4739,17 +4680,12 @@ static cy_err_t send_ack(cy_t* const cy, const cy_lane_t lane, const byte_t head
       cy->platform, &lane, deadline, (cy_bytes_t){ .size = HEADER_BYTES, .data = header });
 }
 
-static void send_message_ack(cy_t* const       cy,
-                             cy_topic_t* const topic, // May be NULL.
-                             const cy_lane_t   lane,
-                             const uint64_t    tag,
-                             const uint64_t    topic_hash,
-                             const bool        positive)
+static void send_message_ack(cy_topic_t* const topic, const cy_lane_t lane, const uint64_t tag, const bool positive)
 {
     byte_t header[HEADER_BYTES] = { (byte_t)(positive ? header_msg_ack : header_msg_nack) };
-    (void)serialize_u64(&header[8], topic_hash);
+    (void)serialize_u64(&header[8], topic->hash);
     (void)serialize_u64(&header[16], tag);
-    ON_ASYNC_ERROR_IF(cy, topic, send_ack(cy, lane, header));
+    ON_ASYNC_ERROR_IF(topic->cy, topic, send_ack(topic->cy, lane, header));
 }
 
 static void send_response_ack(cy_t* const       cy,
@@ -4807,9 +4743,7 @@ void cy_on_message(cy_platform_t* const  platform,
                 CY_TRACE(cy, "🫣 Inline CRDT gossip inconsistent with chosen subject, suspect publisher malfunction");
                 goto bad_message;
             }
-            const uint64_t tag = deserialize_u64(&header[16]);
             // Process the message if the topic is known.
-            bool accepted = false;
             if (topic != NULL) {
                 CY_ASSERT((topic->sub_reader == NULL) ||
                           (topic_subject_id(topic) == topic->sub_reader->handle->subject_id));
@@ -4823,7 +4757,15 @@ void cy_on_message(cy_platform_t* const  platform,
                 // AcceptGossip(remote, topics) TLA+ operator.
                 // Aside from divergence handling, we also use this opportunity to sync the age.
                 on_gossip_known_topic(cy, message.timestamp, topic, evictions, lage, gossip_inline); // may alter topic
-                accepted = on_message(cy, topic, header, message, reliable, lane);
+                const bool accepted = on_message(cy, topic, header, message, reliable, lane);
+                // Must positive-ack if accepted, which can be true for new or retransmitted messages if acks are lost.
+                // Negative ack are used only when we see that the remote is trying to reach us using unicast and we
+                // have no subscribers on this topic (anymore) but the remote believes that we do; a negative ack is
+                // used to inform the remote that it should cease delivery attempts to save work instead of waiting for
+                // timeout. Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc.
+                if (reliable && (accepted || (unicast && (topic->couplings == NULL)))) {
+                    send_message_ack(topic, lane, deserialize_u64(&header[16]), accepted);
+                }
             } else {
                 // We are using this subject for a different topic! There is an allocation collision that the
                 // sender doesn't know about. One of us has to move, either our topic or the remote one;
@@ -4831,17 +4773,8 @@ void cy_on_message(cy_platform_t* const  platform,
                 // is implemented in the unknown topic handler so we just invoke it. If we lose arbitration,
                 // our topic will move; if the remote loses, we will schedule urgent consensus repair gossips
                 // to let everyone know that we're occupying this subject-ID and are not moving anywhere.
+                // There is no nack because a pattern subscriber may be about to discover this topic.
                 on_gossip_unknown_topic(cy, message.timestamp, hash, evictions, lage);
-            }
-            // Must positive-ack if accepted, which can be true for new or retransmitted messages if acks are lost.
-            // Negative ack are used only when we see that the remote is trying to reach us using unicast and we have
-            // no subscribers on this topic (anymore) but the remote believes that we do; a negative ack is used to
-            // inform the remote that it should cease delivery attempts to save work instead of waiting for timeout.
-            // Note that we MUST NOT send a nack if we failed to accept the message due to reordering etc., or if the
-            // topic is not known, because a pattern subscriber may be about to discover it.
-            const bool unsubscribed = (topic != NULL) && (topic->couplings == NULL);
-            if (reliable && (accepted || (unicast && unsubscribed))) {
-                send_message_ack(cy, topic, lane, tag, hash, accepted);
             }
             break;
         }

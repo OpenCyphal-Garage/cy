@@ -811,8 +811,7 @@ static void test_request_notify_on_response_reliable_destroy(void)
     TEST_ASSERT_EQUAL_INT(CY_OK, cap.last_error);
 
     // The callback destroyed the future during the FIRST reliable response, whose log was created moments earlier in
-    // the very same call. It is reaped by poll(); this fixture has exactly one topic and cy_spin_once() runs poll()
-    // once, so the blocks and then the log are gone after two spins.
+    // the very same call. It is reaped by poll().
     cy_topic_t* const topic = cy_publisher_topic(pub);
     TEST_ASSERT_NOT_NULL(topic->request_log.blocks);
     fixture_spin_to(&fixture, fixture.now + RESPONSE_LIFETIME_us + 1);

@@ -83,7 +83,7 @@ static void test_intrusive_can_phony_header(void)
     sub = cy_subscribe(rx.cy, cy_str("123#123"), 64U);
     TEST_ASSERT_NOT_NULL(sub);
     const uint64_t new_baseline = find_reader(&rx)->phony_tag_baseline;
-    TEST_ASSERT_TRUE((new_baseline - baseline + (UINT64_C(1) << 48U)) > (UINT64_C(1) << 49U)); // Far away.
+    TEST_ASSERT_TRUE((new_baseline - baseline + 1000U) > 2000U); // Unrelated.
     check_reception(&tx, &rx, pub, sub, new_baseline, 0U);
     check_reception(&tx, &rx, pub, sub, new_baseline + 1U, 1U);
 

@@ -12,9 +12,7 @@ typedef struct
     cy_t                 cy;
     guarded_heap_t       heap;
 
-    size_t fail_size;
-    size_t fail_size_skip;  // Matching allocations to let through before failing; both promotion allocations
-    size_t fail_size_count; // are the same size, so failing only the second one requires a skip.
+    size_t fail_size; ///< The next allocation of this size fails.
 
     cy_us_t   now;
     uint64_t  random_state;
@@ -49,15 +47,9 @@ static_assert(sizeof(response_log_t) != sizeof(rxlog_block_t), "size-keyed OOM i
 static void* fixture_realloc(cy_platform_t* const platform, void* const ptr, const size_t size)
 {
     fixture_t* const self = (fixture_t*)platform;
-    if ((ptr == NULL) && (size > 0U)) {
-        if ((self->fail_size_count > 0U) && (self->fail_size == size)) {
-            if (self->fail_size_skip > 0U) {
-                self->fail_size_skip--;
-            } else {
-                self->fail_size_count--;
-                return NULL;
-            }
-        }
+    if ((ptr == NULL) && (size > 0U) && (self->fail_size == size)) {
+        self->fail_size = 0U;
+        return NULL;
     }
     return guarded_heap_realloc(&self->heap, ptr, size);
 }
@@ -154,21 +146,6 @@ static void fixture_init(fixture_t* const self)
     self->async_error_count       = 0U;
 }
 
-static void fixture_fail_alloc_size_after(fixture_t* const self,
-                                          const size_t     size,
-                                          const size_t     skip,
-                                          const size_t     count)
-{
-    self->fail_size       = size;
-    self->fail_size_skip  = skip;
-    self->fail_size_count = count;
-}
-
-static void fixture_fail_alloc_size(fixture_t* const self, const size_t size, const size_t count)
-{
-    fixture_fail_alloc_size_after(self, size, 0U, count);
-}
-
 static void fixture_advance_to(fixture_t* const self, const cy_us_t now)
 {
     self->now = now;
@@ -211,7 +188,6 @@ static request_future_t* make_request_future(fixture_t* const  fixture,
                                              const uint64_t    key,
                                              const cy_us_t     liveness_timeout)
 {
-    memset(topic, 0, sizeof(*topic));
     topic->cy                   = &fixture->cy;
     request_future_t* const out = future_new(&fixture->cy, &request_future_vtable, sizeof(request_future_t));
     TEST_ASSERT_NOT_NULL(out);
@@ -787,9 +763,9 @@ static void test_on_response_best_effort_overwrite_and_callback(void)
     fixture_t fixture;
     fixture_init(&fixture);
 
-    cy_topic_t         topic;
-    request_future_t*  fut = make_request_future(&fixture, &topic, UINT64_C(1001), 25000);
-    callback_capture_t cap = { 0 };
+    cy_topic_t         topic = { 0 };
+    request_future_t*  fut   = make_request_future(&fixture, &topic, UINT64_C(1001), 25000);
+    callback_capture_t cap   = { 0 };
     cy_future_context_set(&fut->base, (cy_user_context_t){ { &cap } });
     cy_future_callback_set(&fut->base, request_callback);
     const size_t callback_base = cap.count;
@@ -834,8 +810,8 @@ static void test_request_future_dispose_releases_last_response(void)
         fixture_t fixture;
         fixture_init(&fixture);
         cy_test_message_reset_counters();
-        cy_topic_t        topic;
-        request_future_t* fut = make_request_future(&fixture, &topic, UINT64_C(1102), 20000);
+        cy_topic_t        topic = { 0 };
+        request_future_t* fut   = make_request_future(&fixture, &topic, UINT64_C(1102), 20000);
         TEST_ASSERT_TRUE(respond(&fixture, fut, 88U, 9U, reliable != 0));
         assert_message_counters(0U, 1U);
         cy_future_destroy(&fut->base);
@@ -853,8 +829,8 @@ static void test_on_response_deduplication(void)
     static const uint64_t seqnos[] = { 100000U, 99999U, 5U, 0U, 1U, SEQNO40_MASK, 128U, 129U, 2U, SEQNO40_MASK - 1U };
     fixture_t             fixture;
     fixture_init(&fixture);
-    cy_topic_t        topic;
-    request_future_t* fut = make_request_future(&fixture, &topic, UINT64_C(1002), 20000);
+    cy_topic_t        topic = { 0 };
+    request_future_t* fut   = make_request_future(&fixture, &topic, UINT64_C(1002), 20000);
     for (uint64_t remote_id = 1U; remote_id < 4U; remote_id++) {
         const uint64_t count = fut->response_count;
         for (size_t i = 0U; i < (sizeof(seqnos) / sizeof(seqnos[0])); i++) {
@@ -880,8 +856,8 @@ static void test_response_after_request_ack_seen_nack_unseen(void)
     const uint64_t    topic_hash  = UINT64_C(0x5150515051505150);
     const uint64_t    message_tag = UINT64_C(1003);
     const uint64_t    remote_id   = 555U;
-    cy_topic_t        topic;
-    request_future_t* fut = make_indexed_request_future(&fixture, &topic, message_tag, 20000, topic_hash);
+    cy_topic_t        topic       = { 0 };
+    request_future_t* fut         = make_indexed_request_future(&fixture, &topic, message_tag, 20000, topic_hash);
     TEST_ASSERT_TRUE(respond(&fixture, fut, remote_id, 5U, true));
     TEST_ASSERT_TRUE(respond(&fixture, fut, remote_id + 1U, 0U, true));
     cy_future_destroy(&fut->base); // `fut` is freed here; only the log survives.
@@ -944,13 +920,10 @@ static void test_first_responses_share_memory(void)
     for (size_t b = 0U; b < (sizeof(baselines) / sizeof(baselines[0])); b++) {
         fixture_t fixture;
         fixture_init(&fixture);
-        cy_topic_t topic;
+        cy_topic_t topic = { .pub_tag_baseline = baselines[b] };
         for (uint64_t i = 0U; i < request_count; i++) {
-            const uint64_t    tag  = baselines[b] + i;
-            rxlog_set_t       log  = (i > 0U) ? topic.request_log : (rxlog_set_t){ 0 };
-            request_future_t* fut  = make_request_future(&fixture, &topic, tag, 20000); // Resets the topic.
-            topic.request_log      = log;
-            topic.pub_tag_baseline = baselines[b];
+            const uint64_t    tag = baselines[b] + i;
+            request_future_t* fut = make_request_future(&fixture, &topic, tag, 20000);
             for (uint64_t remote_id = 0U; remote_id < 2U; remote_id++) {
                 TEST_ASSERT_TRUE(respond(&fixture, fut, remote_id, 0U, true));
                 TEST_ASSERT_TRUE(respond(&fixture, fut, remote_id, 0U, true));
@@ -984,7 +957,7 @@ static void test_long_stream_reaches_steady_state(void)
     for (int mode = 0; mode < MODE_COUNT; mode++) {
         fixture_t fixture;
         fixture_init(&fixture);
-        cy_topic_t        topic;
+        cy_topic_t        topic      = { 0 };
         request_future_t* fut        = make_request_future(&fixture, &topic, 1U, 20000);
         const cy_us_t     period     = MEGA / 10;
         const size_t      lifetime   = (size_t)(RESPONSE_LIFETIME_us / period);
@@ -1013,9 +986,9 @@ static void test_response_expiration(void)
             for (int pending = 0; pending < 2; pending++) {
                 fixture_t fixture;
                 fixture_init(&fixture);
-                const cy_us_t     lifetime = rxlog_expiration(0, log_timeout);
-                cy_topic_t        topic;
-                request_future_t* fut = make_request_future(&fixture, &topic, 1U, 20000);
+                const cy_us_t     lifetime = ((cy_us_t)(2ULL << log_timeout) * MEGA) + CY_CONFIG_TRANSIT_MAX_us;
+                cy_topic_t        topic    = { 0 };
+                request_future_t* fut      = make_request_future(&fixture, &topic, 1U, 20000);
                 TEST_ASSERT_TRUE(respond_with_timeout(&fixture, &topic, fut, 1U, 1U, seqnos[i], true, log_timeout));
                 if (pending == 0) {
                     cy_future_destroy(&fut->base);
@@ -1050,9 +1023,9 @@ static void test_on_response_reliable_oom_stays_pending_silent(void)
     for (size_t i = 0U; i < 2U; i++) {
         fixture_t fixture;
         fixture_init(&fixture);
-        cy_topic_t         topic;
-        request_future_t*  fut = make_request_future(&fixture, &topic, UINT64_C(1004), 20000);
-        callback_capture_t cap = { 0 };
+        cy_topic_t         topic = { 0 };
+        request_future_t*  fut   = make_request_future(&fixture, &topic, UINT64_C(1004), 20000);
+        callback_capture_t cap   = { 0 };
         cy_future_context_set(&fut->base, (cy_user_context_t){ { &cap } });
         cy_future_callback_set(&fut->base, request_callback);
         future_deadline_arm(&fut->base, fixture.now + 500000);
@@ -1060,9 +1033,9 @@ static void test_on_response_reliable_oom_stays_pending_silent(void)
         const cy_us_t deadline_base = fut->base.timeout.deadline;
         const size_t  sizes[]       = { sizeof(response_log_t), sizeof(rxlog_block_t) };
         for (size_t k = 0U; k < 2U; k++) {
-            fixture_fail_alloc_size(&fixture, sizes[k], 1U);
+            fixture.fail_size = sizes[k];
             TEST_ASSERT_FALSE(respond(&fixture, fut, 1000U, seqnos[i], true));
-            TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size_count); // the injection was consumed, not absorbed elsewhere
+            TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size); // the injection was consumed, not absorbed elsewhere
             TEST_ASSERT_EQUAL_size_t(callback_base, cap.count);
             TEST_ASSERT_EQUAL_INT64(deadline_base, fut->base.timeout.deadline);
             TEST_ASSERT_EQUAL_UINT64(0U, fut->response_count);
@@ -1095,18 +1068,18 @@ static void test_response_wire_reliable_oom_silent_then_retransmit(void)
     const byte_t   tag         = 0x6CU;
     const uint64_t seqno       = 0U;
 
-    cy_topic_t         topic;
-    request_future_t*  fut = make_indexed_request_future(&fixture, &topic, message_tag, 20000, topic_hash);
-    callback_capture_t cap = { 0 };
+    cy_topic_t         topic = { 0 };
+    request_future_t*  fut   = make_indexed_request_future(&fixture, &topic, message_tag, 20000, topic_hash);
+    callback_capture_t cap   = { 0 };
     cy_future_context_set(&fut->base, (cy_user_context_t){ { &cap } });
     cy_future_callback_set(&fut->base, request_callback);
     const size_t  callback_base = cap.count;
     const cy_us_t deadline_base = fut->base.timeout.deadline;
 
-    fixture_fail_alloc_size(&fixture, sizeof(rxlog_block_t), 1U);
+    fixture.fail_size = sizeof(rxlog_block_t);
     dispatch_response_control(
       &fixture, (byte_t)header_rsp_rel, tag, seqno, topic_hash, message_tag, remote_id, fixture.now + 10U, false);
-    TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size_count); // the injection was consumed, not absorbed elsewhere
+    TEST_ASSERT_EQUAL_size_t(0U, fixture.fail_size); // the injection was consumed, not absorbed elsewhere
     TEST_ASSERT_EQUAL_size_t(0U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(callback_base, cap.count);
     TEST_ASSERT_EQUAL_UINT64(0U, fut->response_count);
@@ -1180,8 +1153,8 @@ static void test_response_wire_reliable_client_gone_nacks(void)
     const byte_t   tag         = 0x7DU;
     const uint64_t seqno       = 0U;
 
-    cy_topic_t        topic;
-    request_future_t* fut = make_indexed_request_future(&fixture, &topic, message_tag, 20000, topic_hash);
+    cy_topic_t        topic = { 0 };
+    request_future_t* fut   = make_indexed_request_future(&fixture, &topic, message_tag, 20000, topic_hash);
     cy_future_destroy(&fut->base);
     TEST_ASSERT_NULL(topic.request_futures_by_tag);
 
@@ -1204,9 +1177,9 @@ static void test_request_future_dispose_destroys_publish_and_removes_index(void)
     fixture_init(&fixture);
     g_dummy_publish_dispose_count = 0U;
 
-    cy_topic_t        topic;
-    request_future_t* fut = make_request_future(&fixture, &topic, UINT64_C(1005), 20000);
-    fut->publish          = dummy_publish_new(&fixture.cy);
+    cy_topic_t        topic = { 0 };
+    request_future_t* fut   = make_request_future(&fixture, &topic, UINT64_C(1005), 20000);
+    fut->publish            = dummy_publish_new(&fixture.cy);
     future_deadline_arm(&fut->base, fixture.now + 1000U);
 
     cy_future_destroy(&fut->base);
@@ -1221,9 +1194,9 @@ static void test_request_publish_callback_pending_update_noop(void)
     fixture_init(&fixture);
     g_dummy_publish_dispose_count = 0U;
 
-    cy_topic_t        topic;
-    request_future_t* fut = make_request_future(&fixture, &topic, UINT64_C(1006), 20000);
-    fut->publish          = dummy_publish_new(&fixture.cy);
+    cy_topic_t        topic = { 0 };
+    request_future_t* fut   = make_request_future(&fixture, &topic, UINT64_C(1006), 20000);
+    fut->publish            = dummy_publish_new(&fixture.cy);
     cy_future_context_set(fut->publish, (cy_user_context_t){ { fut } });
     future_deadline_arm(&fut->base, fixture.now + 1000U);
     TEST_ASSERT_TRUE(future_deadline_armed(&fut->base));

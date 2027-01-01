@@ -268,7 +268,7 @@ typedef struct cy_response_t
 ///
 /// If the remote node that sends the responses uses reliable delivery, it will be able to monitor whether the
 /// requester is still listening for responses (i.e., whether the future is still alive):
-/// once the future is destroyed, the local node will respond to further responses from the remote node with negative
+/// once the future is destroyed, the local node will respond to new responses from the remote node with negative
 /// acknowledgments, which the remote application can use to decide when to cease responding if streaming is used.
 ///
 /// Responses may arrive out of order depending on the behavior of the underlying network; the library does not attempt
@@ -431,9 +431,6 @@ cy_future_t* cy_subscribe(cy_t* const cy, const cy_str_t name, const size_t exte
 /// messages arrive later, they will be dropped since ejecting them would violate the ordering constraint.
 /// This is not a hard limit: a message may be held longer if the ones preceding it also arrive late, or ejected sooner
 /// if a much newer message arrives.
-///
-/// The first message received from a remote, or the first one after a long silence, is usually held for this long as
-/// well because it is not known if it has overtaken any others.
 cy_future_t* cy_subscribe_ordered(cy_t* const    cy,
                                   const cy_str_t name,
                                   const size_t   extent,

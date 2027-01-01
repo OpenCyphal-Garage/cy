@@ -67,7 +67,7 @@ static bool accept(fixture_t* const   self,
 {
     rxlog_block_t* block = rxlog_find(set, log, number);
     TEST_ASSERT_FALSE(rxlog_test(block, number));
-    block = (block != NULL) ? block : rxlog_block_add(&self->cy, set, log, number);
+    block = (block != NULL) ? block : rxlog_block_new(&self->cy, set, log, number);
     if (block != NULL) {
         rxlog_accept(&self->cy, set, block, number, dead_at);
         TEST_ASSERT_TRUE(rxlog_test(rxlog_find(set, log, number), number));
@@ -169,8 +169,8 @@ static void test_rxlog_merged_block_keeps_latest_expiration(void)
             }
             TEST_ASSERT_EQUAL_size_t(1U, count_blocks(&set));
             const rxlog_block_t* const block = (rxlog_block_t*)set.blocks;
-            TEST_ASSERT_EQUAL_size_t(2U, block->run);
-            TEST_ASSERT_EQUAL_UINT64(256U, block->first);
+            TEST_ASSERT_EQUAL_size_t(3U, block->run);
+            TEST_ASSERT_EQUAL_UINT64(384U, block->first);
             TEST_ASSERT_EQUAL_INT64(5000, block->dead_at);
             TEST_ASSERT_EQUAL_INT64(5000, log->dead_at);
             rxlog_clean_blocks(&fix.cy, &set, 5000);
@@ -261,18 +261,17 @@ static void model_check(const rxlog_set_t* const set, const model_log_t* const l
             }
         }
     }
-    // The blocks must be ordered and must not overlap. A complete one is merged into the next one, if there is one.
+    // The blocks must be ordered and must not overlap. There are no complete ones because the next group takes over.
     const rxlog_block_t* previous = NULL;
     for (cy_tree_t* p = cavl2_min(set->blocks); p != NULL; p = cavl2_next_greater(p)) {
         const rxlog_block_t* const block = (rxlog_block_t*)p;
         TEST_ASSERT_EQUAL_UINT64(0U, block->first % RXLOG_BLOCK_BITS);
-        TEST_ASSERT_TRUE((block->bitmap[0] | block->bitmap[1]) != 0U);
+        TEST_ASSERT_TRUE(((block->bitmap[0] | block->bitmap[1]) != 0U) || (block->run > 0U));
+        TEST_ASSERT_TRUE((block->bitmap[0] & block->bitmap[1]) != UINT64_MAX);
         TEST_ASSERT_TRUE((block->log->dead_at == BIG_BANG) || (block->log->dead_at >= block->dead_at));
         if ((previous != NULL) && (previous->log == block->log)) {
             const uint64_t distance = (block->first - previous->first) / RXLOG_BLOCK_BITS;
             TEST_ASSERT_TRUE((distance > block->run) && (distance < model_numbers));
-            const bool complete = (previous->bitmap[0] & previous->bitmap[1]) == UINT64_MAX;
-            TEST_ASSERT_TRUE(!complete || (distance > (block->run + 1U)));
         }
         previous = block;
     }

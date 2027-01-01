@@ -36,7 +36,7 @@ A message can only be recovered until a very large number of newer messages have
 
 _Example_: 10000 messages per second are published with a deadline of 10 minutes, and the connection is lost for 8 minutes. The first messages that are published after the loss of the connection are not delivered.
 
-_Why accepted_: the publisher and the subscribers have to remember all pending messages, so this is only relevant if there are gigabytes of memory. Responses are not affected.
+_Why accepted_: it takes a high message rate throughout a long loss of connectivity. Responses are not affected.
 
 ### ⛔ Change of the CAN node-ID of a client
 

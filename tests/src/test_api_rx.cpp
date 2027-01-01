@@ -336,8 +336,6 @@ void test_api_malformed_header_drops_message()
     TEST_ASSERT_EQUAL_size_t(0, platform.unicast_count);
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 // The reserved bits are the three most significant bits of byte 2.
@@ -456,8 +454,6 @@ void test_api_inline_msg_accepts_pinned_evictions_with_in_range_lage()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_inline_msg_rejects_multicast_subject_mismatch()
@@ -495,8 +491,6 @@ void test_api_inline_msg_rejects_multicast_subject_mismatch()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_inline_msg_unicast_skips_subject_consistency_check()
@@ -529,8 +523,6 @@ void test_api_inline_msg_unicast_skips_subject_consistency_check()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_inline_msg_unknown_topic_collision_path_smoke()
@@ -566,8 +558,6 @@ void test_api_inline_msg_unknown_topic_collision_path_smoke()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_reliable_duplicate_acked_once_to_application()
@@ -601,8 +591,6 @@ void test_api_reliable_duplicate_acked_once_to_application()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 // The timestamp is that of the first frame, so it may be far in the past if the message is long and the link is slow.
@@ -667,8 +655,6 @@ void test_api_ordered_subscriber_timeout_flush()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_unsubscribe_from_own_callback_is_deferred_and_safe()
@@ -701,8 +687,6 @@ void test_api_unsubscribe_from_own_callback_is_deferred_and_safe()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_unsubscribe_effect_is_applied_on_spin()
@@ -736,8 +720,6 @@ void test_api_unsubscribe_effect_is_applied_on_spin()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_subscriber_destroy_releases_pending_arrival_without_double_free()
@@ -761,8 +743,6 @@ void test_api_subscriber_destroy_releases_pending_arrival_without_double_free()
     assert_message_counters(1U, 0U);
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_subscriber_move_demotes_done_unless_liveness()
@@ -1313,8 +1293,6 @@ void test_api_gossip_rejects_invalid_lage()
     cy_unadvertise(pub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 /// When a subscriber is destroyed (disposed) but a second subscriber on the same topic is still alive,
 /// a message arriving should be delivered only to the live subscriber -- the disposed one early-returns.
@@ -1360,9 +1338,9 @@ void test_api_disposed_subscriber_skipped_on_message()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
+
+std::uint8_t log_seqno(const std::uint64_t seqno) { return static_cast<std::uint8_t>(std::bit_width(seqno + 1U) - 1); }
 
 /// The fields that make_message_header() does not cover.
 struct session_fields_t
@@ -1370,6 +1348,7 @@ struct session_fields_t
     std::uint8_t log_seqno;
     std::uint8_t log_timeout;
     std::uint8_t log_backlog;
+    cy_us_t      duration = 0; ///< How long it takes to receive the message.
 };
 
 void dispatch_message_in_session(test_platform_t* const  self,
@@ -1389,7 +1368,7 @@ void dispatch_message_in_session(test_platform_t* const  self,
                  wire.size(),
                  cy_lane_t{ .id = UINT64_C(0xABC), .ctx = { { 0 } }, .prio = cy_prio_nominal },
                  nullptr,
-                 self->now);
+                 self->now - fields.duration);
 }
 
 /// The log-backlog tells which messages are finished; they are neither delivered nor acknowledged, as they could be
@@ -1404,31 +1383,25 @@ void test_api_reliable_finished_is_refused()
             platform_init(&platform);
             cy_test_message_reset_counters();
 
-            arrival_capture_t  capture{};
             cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("rx/old"), 256U);
             TEST_ASSERT_NOT_NULL(sub);
-            cy_user_context_t context = CY_USER_CONTEXT_EMPTY;
-            context.ptr[0]            = &capture;
-            cy_future_context_set(sub, context);
-            cy_future_callback_set(sub, on_arrival_capture_rx);
             const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/old"));
             TEST_ASSERT_NOT_NULL(topic);
 
-            const auto log2 = [](const std::uint64_t x) { return static_cast<std::uint8_t>(std::bit_width(x) - 1); };
             const auto send = [&](const std::uint8_t  type,
                                   const std::uint64_t seqno,
                                   const std::uint8_t  log_backlog,
                                   const bool          expect_arrival,
                                   const bool          expect_ack) {
-                const std::size_t arrivals = capture.count;
-                const std::size_t acks     = platform.unicast_count;
+                const std::uint64_t arrivals = cy_arrival_count(sub);
+                const std::size_t   acks     = platform.unicast_count;
                 dispatch_message_in_session(
                   &platform,
                   topic,
                   type,
                   first + seqno,
-                  { .log_seqno = log2(seqno + 1U), .log_timeout = 0U, .log_backlog = log_backlog });
-                TEST_ASSERT_EQUAL_size_t(arrivals + (expect_arrival ? 1U : 0U), capture.count);
+                  { .log_seqno = log_seqno(seqno), .log_timeout = 0U, .log_backlog = log_backlog });
+                TEST_ASSERT_EQUAL_UINT64(arrivals + (expect_arrival ? 1U : 0U), cy_arrival_count(sub));
                 TEST_ASSERT_EQUAL_size_t(acks + (expect_ack ? 1U : 0U), platform.unicast_count);
             };
             send(header_msg_reliable, 100'000U, 7U, true, true);
@@ -1447,25 +1420,22 @@ void test_api_reliable_finished_is_refused()
             for (std::uint8_t i = 1U; i < 8U; i++) {
                 const std::uint64_t span  = UINT64_C(256) << (2U * i);
                 const std::uint64_t seqno = 100'001U + (UINT64_C(10'000'000) * i);
-                capture.count             = 0U;
                 send(mark_type, seqno, i, true, mark_type == header_msg_reliable);
                 send(header_msg_reliable, seqno - span + 1U, i, true, true);
                 send(header_msg_reliable, seqno - span, i, false, false);
             }
-            // A new session that starts right after the old one.
-            const std::uint64_t restart = first + 80'000'000U;
+            // A new session that starts with a tag that has been accepted in the old one.
+            const std::uint64_t restart = first + 70'100'001U - (UINT64_C(256) << 14U) + 1U;
             for (const bool dup : { false, true }) {
-                capture.count = 0U;
+                const std::uint64_t arrivals = cy_arrival_count(sub);
                 dispatch_message_in_session(&platform, topic, header_msg_reliable, restart, { 0U, 0U, 0U });
                 dispatch_message_in_session(&platform, topic, header_msg_reliable, restart + 1U, { 1U, 0U, 0U });
-                TEST_ASSERT_EQUAL_size_t(dup ? 0U : 2U, capture.count);
+                TEST_ASSERT_EQUAL_UINT64(arrivals + (dup ? 0U : 2U), cy_arrival_count(sub));
             }
 
             cy_future_destroy(sub);
             TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
             platform_deinit(&platform);
-            TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-            TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
         }
     }
 }
@@ -1502,8 +1472,6 @@ void test_api_log_expiration_without_subscribers()
     }
     TEST_ASSERT_TRUE(platform.now > topic_lifetime);
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// A negative acknowledgment tells the publisher to give up, so it is only sent if the node has unsubscribed. An
@@ -1562,8 +1530,6 @@ void test_api_message_nack_conditions()
                 }
                 TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
                 platform_deinit(&platform);
-                TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-                TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
             }
         }
     }
@@ -1617,8 +1583,6 @@ void test_api_ordered_subscriber_created_in_callback()
         cy_future_destroy(context.created);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         platform_deinit(&platform);
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
     }
 }
 
@@ -1645,8 +1609,6 @@ void test_api_ordered_subscriber_created_in_callback_oom()
     cy_future_destroy(context.created);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// If there is no memory for the state of a restarted publisher, that of its previous session has to be released, as it
@@ -1661,8 +1623,8 @@ void test_api_restart_of_publisher_without_memory()
     const cy_topic_t* const topic     = cy_topic_find_by_name(platform.cy, cy_str("rx/restart/oom"));
     const std::size_t       fragments = guarded_heap_allocated_fragments(&platform.core_heap);
     for (std::uint64_t i = 0U; i < 10U; i++) { // Each one takes a block.
-        const auto log_seqno = static_cast<std::uint8_t>(std::bit_width((i * 1024U) + 1U) - 1);
-        dispatch_message_in_session(&platform, topic, header_msg_reliable, i * 1024U, { log_seqno, 15U, 7U });
+        dispatch_message_in_session(
+          &platform, topic, header_msg_reliable, i * 1024U, { log_seqno(i * 1024U), 15U, 7U });
     }
     TEST_ASSERT_EQUAL_UINT64(10U, cy_arrival_count(sub));
     TEST_ASSERT_TRUE(guarded_heap_allocated_fragments(&platform.core_heap) > (fragments + 5U));
@@ -1683,8 +1645,6 @@ void test_api_restart_of_publisher_without_memory()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// If there is only enough memory for a part of the state, then nothing is kept. Otherwise, several publishers could
@@ -1729,8 +1689,6 @@ void test_api_no_state_without_memory()
         cy_future_destroy(sub);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         platform_deinit(&platform);
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
     }
 }
 
@@ -1745,14 +1703,13 @@ void test_api_restart_of_publisher_best_effort()
     const cy_topic_t* const topic     = cy_topic_find_by_name(platform.cy, cy_str("rx/restart/be"));
     const std::size_t       fragments = guarded_heap_allocated_fragments(&platform.core_heap);
     for (std::uint64_t i = 0U; i < 10U; i++) { // Each one takes a block.
-        const auto log_seqno = static_cast<std::uint8_t>(std::bit_width((i * 1024U) + 1U) - 1);
-        dispatch_message_in_session(&platform, topic, header_msg_reliable, i * 1024U, { log_seqno, 15U, 7U });
+        dispatch_message_in_session(
+          &platform, topic, header_msg_reliable, i * 1024U, { log_seqno(i * 1024U), 15U, 7U });
     }
     TEST_ASSERT_TRUE(guarded_heap_allocated_fragments(&platform.core_heap) > (fragments + 5U));
     for (std::uint64_t i = 0U; i < 5U; i++) {
-        const auto log_seqno = static_cast<std::uint8_t>(std::bit_width(i + 1U) - 1);
         dispatch_message_in_session(
-          &platform, topic, header_msg_best_effort, (UINT64_C(1) << 40U) + i, { log_seqno, 0U, 7U });
+          &platform, topic, header_msg_best_effort, (UINT64_C(1) << 40U) + i, { log_seqno(i), 0U, 7U });
     }
     TEST_ASSERT_EQUAL_UINT64(15U, cy_arrival_count(sub));
     TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
@@ -1760,8 +1717,6 @@ void test_api_restart_of_publisher_best_effort()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// The numbers that are unreachable in practice are not accepted because the tags could no longer be compared.
@@ -1785,8 +1740,6 @@ void test_api_invalid_log_seqno()
         cy_future_destroy(sub);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         platform_deinit(&platform);
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
     }
 }
 
@@ -1799,9 +1752,9 @@ void test_api_log_expiration()
         test_platform_t platform{};
         platform_init(&platform);
         cy_test_message_reset_counters();
-        cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("rx/dedup/gc"), 256U);
+        cy_future_t* const sub = cy_subscribe(platform.cy, cy_str("rx/log"), 256U);
         TEST_ASSERT_NOT_NULL(sub);
-        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/dedup/gc"));
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/log"));
         TEST_ASSERT_NOT_NULL(topic);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         const std::size_t fragments = guarded_heap_allocated_fragments(&platform.core_heap);
@@ -1829,16 +1782,15 @@ void test_api_log_expiration()
         cy_future_destroy(sub);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         platform_deinit(&platform);
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
     }
 }
 
 // If a message takes several minutes to receive, its state must not expire earlier because of that.
 void test_api_remote_states_are_kept_since_the_last_reception()
 {
-    constexpr cy_us_t lifetime = 600'000'000;
+    constexpr cy_us_t lifetime = cy_us_t{ 2 + 60 } * 1'000'000; // The announced time and the longest transit time.
     constexpr cy_us_t duration = 180'000'000;
+    constexpr session_fields_t fields = { 3U, 0U, 7U, duration };
     for (const bool ordered : { false, true }) {
         test_platform_t platform{};
         platform_init(&platform);
@@ -1850,20 +1802,20 @@ void test_api_remote_states_are_kept_since_the_last_reception()
         TEST_ASSERT_NOT_NULL(topic);
 
         platform.now = duration;
-        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, 0, 0x11U);
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, 12U, fields);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
         TEST_ASSERT_EQUAL_size_t(1U, platform.unicast_count);
 
         // An older message and a duplicate; the former can only be accepted by the subscriber that is not ordered.
-        platform.now += lifetime - 1;
+        platform.now += lifetime;
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
-        dispatch_message(&platform, topic, header_msg_reliable, 0x1233U, 0xAAU, platform.now - duration, 0x22U);
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, 11U, fields);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         TEST_ASSERT_EQUAL_UINT64(ordered ? 1U : 2U, cy_arrival_count(sub));
         TEST_ASSERT_EQUAL_size_t(ordered ? 1U : 2U, platform.unicast_count);
-        dispatch_message(&platform, topic, header_msg_reliable, 0x1234U, 0xAAU, platform.now - duration, 0x11U);
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, 12U, fields);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         TEST_ASSERT_EQUAL_UINT64(ordered ? 1U : 2U, cy_arrival_count(sub));
         TEST_ASSERT_EQUAL_size_t(ordered ? 2U : 3U, platform.unicast_count);
@@ -1899,8 +1851,6 @@ void test_api_best_effort_messages_prolong_the_state()
         cy_future_destroy(sub);
         TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
         platform_deinit(&platform);
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
     }
 }
 
@@ -1953,8 +1903,6 @@ void test_api_ordered_state_expiration()
             }
             TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
             platform_deinit(&platform);
-            TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-            TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
         }
     }
 }
@@ -1977,6 +1925,7 @@ void test_api_ordered_disposed_subscriber_drops_interned_messages()
     context.ptr[0]            = &capture;
     cy_future_context_set(sub, context);
     cy_future_callback_set(sub, on_arrival_capture_rx);
+    cy_subscriber_timeout_set(sub, 1000); // Must not be restarted by the messages that are dropped.
 
     const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/ord/disposed"));
     TEST_ASSERT_NOT_NULL(topic);
@@ -1994,10 +1943,11 @@ void test_api_ordered_disposed_subscriber_drops_interned_messages()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     TEST_ASSERT_EQUAL_size_t(0U, capture.count);
     assert_message_counters(1U, 0U);
+    platform.now += 1'000'000;
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    TEST_ASSERT_EQUAL_size_t(0U, capture.count);
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// When a large tag gap exceeds the reordering capacity, the subscriber only waits for the most recent messages.
@@ -2042,8 +1992,6 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// OOM during reordering slot allocation.
@@ -2093,8 +2041,6 @@ void test_api_ordered_reordering_slot_alloc_oom()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// Duplicate message in the reordering interned set.
@@ -2143,8 +2089,6 @@ void test_api_ordered_reordering_duplicate_interned()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// H2 regression: topics created locally AFTER a matching pattern subscription (via cy_advertise or a verbatim
