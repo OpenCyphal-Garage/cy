@@ -13,7 +13,6 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | C1c | Future callbacks are invoked while the operation is still pending | Medium | Implement, disputed | Deferred |
 | C2 | Only ordered subscribers report `CY_ERR_MEMORY` through the future | Low | Implement with C1c, disputed | Deferred |
 | C5 | Failed scouts are only retried when subscribing again | Low | Implement, disputed | Deferred |
-| D1 | Late messages from before a restart of the publisher replace the state of the new session | Low | To be discussed | Deferred |
 | D2 | Subscribers that tolerate duplicates cannot do without the log | Low | To be discussed | Deferred |
 | D3 | The memory for the reception states is not bounded explicitly | Low | To be discussed | Deferred |
 
@@ -85,19 +84,6 @@ Costs: the application will not be able to retry by subscribing again. One of th
 flag for this reason.
 
 ## Improvements
-
-### D1. Late messages from before a restart of the publisher replace the state of the new session
-
-If a message is still in transit while its publisher restarts, it may arrive after the first messages of the new session.
-It does not match the new session, so the subscriber mistakes it for another restart and replaces the state. Then, a
-message may be delivered twice, and ordered subscribers may deliver messages in the wrong order; see "Restart of the
-publisher" in `model/LIMITS.md`.
-
-Proposal: remember the range of the first tag of the previous session until its state would have expired, and ignore the
-messages that match it.
-
-Costs: about 24 bytes per publisher, which do not fit into the 64-byte block of `session_t` on 32-bit platforms. Only the
-last restart is covered.
 
 ### D2. Subscribers that tolerate duplicates cannot do without the log
 

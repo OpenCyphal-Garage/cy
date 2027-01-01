@@ -233,8 +233,8 @@ static void test_reliable_reordering_push_eject_self_disposal_no_false_ack(void)
     fixture_teardown(&fix); // sub already destroyed by the callback
 }
 
-// Vector 2c, via the OTHER forced-eject site: a restart of the remote replaces the session, so the interned message is
-// delivered, and that disposes this sub; the current message must not be acked.
+// Vector 2c, via the OTHER forced-eject site: a restart of the remote begins another session, so the interned message
+// is delivered, and that disposes this sub; the current message must not be acked.
 static void test_reliable_restart_self_disposal_no_false_ack(void)
 {
     msg_fixture_t fix;

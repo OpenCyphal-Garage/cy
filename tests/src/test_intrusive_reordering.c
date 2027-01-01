@@ -161,7 +161,7 @@ static bool push_message(reorder_env_t* const self, const uint64_t tag, const cy
     self->fixture.now          = later(self->fixture.now, ts);
     const cy_message_ts_t mts  = { .timestamp = ts, .content = msg };
     const cy_lane_t       lane = { .ctx = { { payload } }, .prio = cy_prio_nominal };
-    const bool            out  = reordering_push(&self->rr, tag, lane, mts);
+    const bool            out  = reordering_push(&self->rr, tag, lane, mts) == CY_OK;
     cy_message_refcount_dec(msg); // Simulate the caller dropping ownership after reordering_push().
     TEST_ASSERT_EQUAL_MEMORY(&lane.ctx, &self->rr.unicast_ctx, sizeof(lane.ctx)); // The latest one is used for all.
     return out;
@@ -737,9 +737,8 @@ static void test_reordering_state_out_of_memory(void)
     reorder_env_cleanup(&env);
 }
 
-// Reordering push OOM during slot allocation: variation with async error and
-// subscriber error notification. Verifies the subscriber is notified of the memory error.
-static void test_reordering_push_oom_notifies_subscriber_error(void)
+// If the slot cannot be allocated, the message is refused. The caller reports the error.
+static void test_reordering_push_out_of_memory(void)
 {
     reorder_env_t env;
     reorder_env_init(&env);
@@ -751,11 +750,6 @@ static void test_reordering_push_oom_notifies_subscriber_error(void)
     TEST_ASSERT_FALSE(push_message(&env, 7U, 100, 0x70U));
     TEST_ASSERT_EQUAL_size_t(0, env.capture.count);
     TEST_ASSERT_EQUAL_size_t(0, cavl_count(env.rr.interned_by_tag));
-    // Async error must have been reported.
-    TEST_ASSERT_EQUAL_size_t(1, env.fixture.async_error_count);
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, env.fixture.last_async_error);
-    // Subscriber error must also have been reported.
-    TEST_ASSERT_EQUAL_INT(CY_ERR_MEMORY, env.sub.error);
     TEST_ASSERT_FALSE(olga_is_pending(&env.fixture.cy.olga, &env.rr.timeout));
 
     // Recovery: subsequent in-order message should still work.
@@ -797,6 +791,6 @@ int main(void)
     RUN_TEST(test_reordering_resequence_oldest_older_sibling_accepted);
     RUN_TEST(test_reordering_continuous_in_order_after_gap);
     RUN_TEST(test_reordering_state_out_of_memory);
-    RUN_TEST(test_reordering_push_oom_notifies_subscriber_error);
+    RUN_TEST(test_reordering_push_out_of_memory);
     return UNITY_END();
 }

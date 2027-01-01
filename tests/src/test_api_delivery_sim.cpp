@@ -113,6 +113,7 @@ struct stream_t
 struct frame_t
 {
     cy_us_t                    at          = 0;
+    cy_us_t                    sent        = 0; ///< When it leaves the transmission queue.
     std::uint64_t              order       = 0U;
     std::size_t                source      = 0U;
     std::size_t                destination = 0U;
@@ -129,12 +130,13 @@ struct node_t : cy_platform_t
     simulator_t*                             sim   = nullptr;
     std::size_t                              index = 0U;
     guarded_heap_t                           heap{};
-    cy_us_t                                  transit_max = 0;
-    cy_us_t                                  offset      = 0;     ///< Of the clock.
-    double                                   rate        = 1;     ///< Of the clock.
-    double                                   oom         = 0;     ///< The probability of an allocation failure.
-    bool                                     scarce      = false; ///< True if allocations may fail.
-    std::uint64_t                            session     = 0U;
+    cy_us_t                                  transit_max  = 0;
+    cy_us_t                                  offset       = 0;     ///< Of the clock.
+    double                                   rate         = 1;     ///< Of the clock.
+    double                                   oom          = 0;     ///< The probability of an allocation failure.
+    bool                                     scarce       = false; ///< True if allocations may fail.
+    std::uint64_t                            session      = 0U;
+    cy_us_t                                  restarted_at = -hour;
     std::set<std::uint32_t>                  readers{};
     std::vector<subscriber_t*>               subscribers{};
     std::map<std::string, cy_publisher_t*>   publishers{};
@@ -240,12 +242,13 @@ void transmit(node_t& self, const std::size_t destination, frame_t frame, const 
         return;
     }
     if (is_connected(self) && !(sim.drop ? sim.drop(frame) : sim.chance(loss))) {
-        frame.at = sim.now + 1000;
+        frame.sent = sim.now;
         // Some of the frames are stuck in the transmission queue, but not longer than allowed, or in the network.
         if (sim.chance(sim.stuck)) {
             const cy_us_t budget = std::clamp<cy_us_t>(deadline - local_time(self, sim.now), 0, 20 * second);
-            frame.at += static_cast<cy_us_t>(sim.uniform() * static_cast<double>(budget));
+            frame.sent += static_cast<cy_us_t>(sim.uniform() * static_cast<double>(budget));
         }
+        frame.at = frame.sent + 1000;
         if (sim.chance(sim.slow)) {
             frame.at += static_cast<cy_us_t>(sim.uniform() * static_cast<double>(sim.transit_max));
         }
@@ -682,18 +685,25 @@ void receive(node_t& self, const frame_t& frame)
                   cy_message_ts_t{ .timestamp = cy_now(self.cy), .content = message });
 }
 
-/// Messages in transit when their publisher restarts are not covered by the guarantees, so there are none.
+/// Whatever is in the transmission queue is lost. The messages that are already in transit are not, unless the
+/// subscribers may have forgotten the session: they remember only one previous session, and only if there is enough
+/// memory.
 void restart(node_t& self)
 {
+    constexpr cy_us_t lifetime = 600 * second; // Of the state of a session at the subscribers, given the deadlines.
     stop(self);
+    const bool in_transit = ((self.sim->now - self.restarted_at) > lifetime) &&
+                            std::ranges::none_of(self.sim->nodes, [](const auto& x) { return x->scarce; });
     std::priority_queue<frame_t> remaining{};
     for (; !self.sim->network.empty(); self.sim->network.pop()) {
         const frame_t& frame = self.sim->network.top();
-        if ((frame.source != self.index) && (frame.destination != self.index)) {
+        const bool     keep  = (frame.source != self.index) || (in_transit && (frame.sent <= self.sim->now));
+        if (keep && (frame.destination != self.index)) {
             remaining.push(frame);
         }
     }
     self.sim->network = std::move(remaining);
+    self.restarted_at = self.sim->now;
     start(self);
 }
 
