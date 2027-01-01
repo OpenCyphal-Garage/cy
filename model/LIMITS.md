@@ -1,6 +1,6 @@
 # Known limits
 
-This is a catalog of the known scenarios where the delivery guarantees of the session layer do not hold and which are not considered defects. Each entry explains why there is no attempt to rectify it. The mechanisms involved are described in `DESIGN.md`. The numbers are only given in the examples; they depend on the implementation and its configuration.
+This is a catalog of the known scenarios where the delivery guarantees of the session layer do not hold and which are not considered defects. Each entry explains why there is no attempt to rectify it. The mechanisms involved are described in `DESIGN.md`. The numbers are only given in the examples; they depend on the implementation and its configuration. What is said about messages also applies to responses unless noted otherwise.
 
 A scenario does not belong here merely because it is pathological. There must be a reason to accept it:
 
@@ -14,21 +14,39 @@ Anything that is neither listed here nor documented in the API is a defect and s
 
 Unless noted otherwise, the publisher finds out because the message is not acknowledged. If there are several subscribers, it only finds out if none of them has acknowledged the message.
 
-### ⚖️ Retry older than the log
+### ⛔ Lack of memory
 
-A lost message or response cannot be recovered once the receiver has seen a reliable one from the same sender that is newer by the length of the log or more, even if that one had to be dropped due to lack of memory. Best-effort messages on the same topic count towards the difference.
+A message is lost if the subscriber does not have enough memory to remember that it has accepted it at any time until the deadline.
 
-_Example_: 10 messages per second are published with a deadline of 10 minutes, and the connection is lost for 5 minutes. When it is restored, some of the retries arrive after much newer messages, so they are refused.
+_Example_: all memory is used by the application, and the deadline is one second.
 
-_Why accepted_: the receiver no longer knows if it has already accepted the message, and delivering it twice is worse than losing it. A longer log takes more memory for every remote.
+_Why accepted_: otherwise, the message could be delivered again when it is retransmitted.
 
-### 🪐 Too many newer messages
+### 🪐 Overtaken message to an unknown subscriber
 
-The publisher gives up on a message before its deadline if too many newer ones have been published on the topic, including best-effort ones.
+If a message has been acknowledged by all subscribers that the publisher knows, it tells everyone that the message is finished. A subscriber that the publisher does not know yet ignores the message if it arrives after many newer ones.
 
-_Example_: a reliable message with a deadline of 10 minutes is published on a topic that also carries 2000 best-effort messages per second, and the subscriber is not reachable for the first 5 minutes.
+_Example_: 2000 messages per second are published. One of them is delayed by 200 ms on its way to a subscriber that has just joined, whereas the other subscriber has already acknowledged it.
 
-_Why accepted_: subscribers could mistake even later retries for a restart of the publisher and deliver the message again every time.
+_Why accepted_: the publisher does not wait for unknown subscribers anyway. If the message had been lost instead of delayed, it would not have been retransmitted. Responses are not affected.
+
+### ⚖️ Subscriber that has been unreachable for a while
+
+If a subscriber misses several messages in a row, the publisher stops waiting for it until it is heard again. In the meantime, a message is complete as soon as another subscriber acknowledges it, so it is not retransmitted for the one that is not reachable, regardless of the deadline.
+
+_Example_: one of two subscribers is not reachable for a minute, and the messages have a deadline of 10 seconds. Those that are published a few seconds before the connection is restored are not delivered to this subscriber, although there is enough time left.
+
+_Why accepted_: this is intended, as reliable delivery only applies to the subscribers that the publisher knows at the moment. It cannot tell this case from a subscriber that is gone for good. If it waited for those, every message would remain pending until its deadline. DDS has fundamentally the same limitation, but the details differ; e.g., it relies on timeouts rather than on the number of missed messages. Responses are not affected.
+
+_Possible solution_: let the application adjust how many messages a subscriber may miss before the publisher stops waiting for it; see `assoc_slack_limit` in `cy.c`. To be effective, this has to be more than the number of messages whose deadlines pass while the subscriber is not reachable, so it depends on the message rate. This is left as future work until it is needed.
+
+### 🪐 Millions of newer messages
+
+A message can only be recovered until a very large number of newer messages have been published on the topic, because the publisher cannot express larger distances.
+
+_Example_: 10000 messages per second are published with a deadline of 10 minutes, and the connection is lost for 8 minutes. The first messages that are published after the loss of the connection are not delivered.
+
+_Why accepted_: it takes a high message rate throughout a long loss of connectivity. Responses are not affected.
 
 ### ⛔ Change of the CAN node-ID of a client
 
@@ -48,13 +66,31 @@ _Why accepted_: the copies sent via the redundant interfaces may be delayed rela
 
 ## Message duplication
 
-### ⚖️ Long loss of connectivity
+### ⛔ Transit longer than expected
 
-A message is delivered twice if its acknowledgment is lost and the next retry arrives after a long silence, because the log has been discarded by then.
+A message may be delivered twice if one of its copies arrives after a delay that is longer than the configured maximum. Ordered subscribers may deliver it after a newer one.
 
-_Example_: the connection is lost right after a message with a deadline of 15 minutes is delivered, and is restored 11 minutes later.
+_Example_: a node has a redundant interface that is disconnected. The driver keeps a message for 10 minutes until the interface is connected again, although the deadline has passed. In the meantime, the message is delivered via the other interface, and the publisher goes silent.
 
-_Why accepted_: the logs of the remotes that are gone for good have to be discarded at some point to keep the memory usage bounded.
+_Why accepted_: the subscriber has to forget the message at some point. The maximum can be configured.
+
+_Recommendation_: drivers should keep track of the deadline of each frame, and drop the frame when it is over. Otherwise, stale frames are sent as soon as the connection is restored. This is usually possible on microcontrollers. SocketCAN is a notable exception, as the frames that have been passed to the kernel do not normally expire. ARINC 664 Part 7 has similar provisions for the case of a link failure: end systems continue to transmit, and switches discard the buffered frames.
+
+### 🪐 Extremely long deadline
+
+The publisher cannot announce more than several hours. If the deadline is later than that, the acknowledgment of a message is lost, and no copy of it is received for that long, then it is delivered again. If nothing at all is received from the publisher for that long, then ordered subscribers may also deliver a message after a newer one.
+
+_Example_: the deadline is 2 days, and the connection is lost for 20 hours right after the message is delivered.
+
+_Why accepted_: the announced time could be longer, but then a publisher that is gone for good would be remembered for days.
+
+### 🪐 Restart of the publisher
+
+If a message from before the restart of the publisher arrives after the first messages from after the restart, then either of them may be delivered twice if their acknowledgments are lost. Ordered subscribers may deliver them in the wrong order.
+
+_Example_: a publisher restarts within a second. One of its last messages is delayed in a redundant network by two seconds.
+
+_Why accepted_: it takes an unusual delay in addition to a very fast restart. The subscribers could remember the previous session as well, but this would add complexity to the reception of every message. Responses are not affected.
 
 ### ⛔ Change of the CAN node-ID
 
@@ -63,16 +99,6 @@ A message is delivered twice if its acknowledgment is lost and the publisher cha
 _Example_: a new node joins the bus with the node-ID that is already used by the publisher, so the publisher chooses another one.
 
 _Why accepted_: the node-ID is the only identity that a CAN transfer carries, so the publisher appears to be a new node. Cyphal/UDP is not affected.
-
-## Message reordering
-
-### 🪐 Expiration of the ordering state
-
-An ordered subscriber may deliver a message after a newer one if no new messages arrive from the publisher for a long time, because it no longer remembers which message was delivered last.
-
-_Example_: message 2 is delivered while message 1 is lost, and then the publisher goes silent. All retries of message 1 are lost for 10 minutes, and the next one gets through.
-
-_Why accepted_: same as for duplication after a long loss of connectivity. Retries of other messages only prolong the state if they reach the ordered subscriber; the ones that are behind the log or recognized as duplicates are dropped before that. Changing that would complicate the reception of every message to cover only a small part of such cases.
 
 ## False success
 
@@ -98,6 +124,37 @@ _Example_: a message is delivered at the last attempt before the deadline, and t
 
 _Why accepted_: this is the two generals' problem.
 
+### ⚖️ Subscriber destroyed right after the delivery
+
+When its last subscriber is destroyed, a node stops listening to the topic, so it only receives the next copy of a message if the publisher sends it directly to this node instead of everyone. This requires that the publisher already knows the subscriber, and that it is not waiting for any others. Otherwise, a lost acknowledgment cannot be repeated, and the message is considered lost unless another subscriber has acknowledged it.
+
+_Example_: an application subscribes, waits for a single message, and destroys the subscriber. The acknowledgment is lost.
+
+_Why accepted_: the node would have to keep receiving messages that nobody needs for a while after each unsubscription. Applications can avoid this by keeping the subscriber for a little longer. Responses are not affected.
+
+_Possible solution_: keep listening until the announced time of the accepted messages is over. This is not complete because the topic may move to another subject in the meantime. The changes in `cy.c`:
+
+```diff
+ // cy_topic_t
++    cy_us_t sub_awaited_until; // The publishers may still wait for the acks of what is in the log.
+
+ // topic_sync_subject_reader()
+-    if ((topic->couplings == NULL) && (topic->sub_reader != NULL)) {
++    if ((topic->couplings == NULL) && (topic->sub_reader != NULL) && (topic->sub_awaited_until < cy_now(cy))) {
+
+ // topic_allocate(): the topic may have a subject reader without couplings
+-            CY_ASSERT(topic->couplings != NULL);
+
+ // on_message(), when a reliable message is accepted
++            topic->sub_awaited_until =
++              later(topic->sub_awaited_until, rxlog_expiration(now, log_timeout) - CY_CONFIG_TRANSIT_MAX_us);
+
+ // poll()
++        if (topic->couplings == NULL) {
++            topic_sync_subject_reader(topic);
++        }
+```
+
 ### ⚖️ Backlog of acknowledgments
 
 If a node receives messages but cannot send anything for a while, the outgoing acknowledgments are accumulated, one per retry. When it can send again, the new ones have to wait until the old ones are sent.
@@ -112,15 +169,7 @@ While a redundant interface is not working, the outgoing acknowledgments are acc
 
 _Example_: a node acknowledges hundreds of messages while one of its two interfaces is disconnected, and then sends nothing for several seconds until it is reconnected. The acknowledgment of a message with a deadline of 1 second that is published right after that is ignored.
 
-_Why accepted_: it takes a burst of traffic that is followed by silence and by the reconnection shortly afterward, and it only affects short deadlines until the old acknowledgments are sent.
-
-### ⚖️ Response forgotten by the client
-
-A server may receive a NACK for a response that the client has accepted, if the acknowledgment is lost and the client no longer remembers the response when the retry arrives.
-
-_Example_: the client accepts a response, destroys the request, and the connection is lost for 11 minutes.
-
-_Why accepted_: the records of completed requests have to be discarded at some point to keep the memory usage bounded. The client is no longer listening anyway.
+_Why accepted_: it takes a burst of traffic that is followed by silence and by the reconnection shortly afterward, and it only affects short deadlines until the old acknowledgments are sent. Those whose deadline is over are not sent, provided that the driver drops them as well; see "Transit longer than expected".
 
 ## Harmless deviations
 
