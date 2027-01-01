@@ -262,6 +262,10 @@ cy_gen_test_api_matrix(test_api_gossip_sim "CY_CONFIG_TRACE=1"
         "src/test_api_gossip_sim.cpp"
         "${cy_api_shared_c_sources}" ""
 )
+cy_gen_test_api_matrix(test_api_delivery_sim "CY_CONFIG_TRACE=1;CY_CONFIG_HEADER=\"delivery_sim_config.h\""
+        "src/test_api_delivery_sim.cpp"
+        "${cy_api_shared_c_sources}" ""
+)
 
 # --------------------------------------------------------------------------------------------------
 # END-TO-END API TESTS.
