@@ -112,4 +112,4 @@ Proposal: a configurable limit, expressed either as the amount of memory or as t
 - The behavior should be the same as if there was no memory: new messages are refused until there is enough room again,
   so that they can be retransmitted, and the error is reported via the diagnostics. Old entries must not be removed,
   otherwise the messages that are accepted already could be delivered twice; see "Rejected alternatives" in
-  `model/DESIGN.md`.
+  `model/DESIGN.md`. The only exception is the other session of a publisher that has restarted.
