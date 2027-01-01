@@ -1,6 +1,7 @@
 # TODO
 
-Findings of the harmful complexity audit of the library at commit `7c88153`, vetted by a second independent crew.
+Findings of the harmful complexity audit of the library at commit `7c88153`, vetted by a second independent crew, and
+other deferred work.
 Nothing here is approved for implementation until it is marked as such. Items that are done or rejected are removed.
 
 *Harmful complexity* is logic that makes the implementation more complex and the behavior more perplexing or
@@ -12,6 +13,8 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | C1c | Future callbacks are invoked while the operation is still pending | Medium | Implement, disputed | Deferred |
 | C2 | Only ordered subscribers report `CY_ERR_MEMORY` through the future | Low | Implement with C1c, disputed | Deferred |
 | C5 | Failed scouts are only retried when subscribing again | Low | Implement, disputed | Deferred |
+| D1 | Late messages from before a restart of the publisher replace the state of the new session | Low | To be discussed | Deferred |
+| D2 | Subscribers that tolerate duplicates cannot do without the log | Low | To be discussed | Deferred |
 
 Dependencies: C1c together with C2. C5 also applies to PyCyphal.
 
@@ -79,3 +82,31 @@ Proposal: send one scout per new pattern after the subscription has succeeded, a
 
 Costs: the application will not be able to retry by subscribing again. One of the two reviewers recommends keeping the
 flag for this reason.
+
+## Improvements
+
+### D1. Late messages from before a restart of the publisher replace the state of the new session
+
+If a message is still in transit while its publisher restarts, it may arrive after the first messages of the new session.
+It does not match the new session, so the subscriber mistakes it for another restart and replaces the state. Then, a
+message may be delivered twice, and ordered subscribers may deliver messages in the wrong order; see "Restart of the
+publisher" in `model/LIMITS.md`.
+
+Proposal: remember the range of the first tag of the previous session until its state would have expired, and ignore the
+messages that match it.
+
+Costs: about 24 bytes per publisher, which do not fit into the 64-byte block of `session_t` on 32-bit platforms. Only the
+last restart is covered.
+
+### D2. Subscribers that tolerate duplicates cannot do without the log
+
+Every publisher of reliable messages takes memory at the subscriber, and if there is none, its messages are refused. This
+is unnecessary if the application can tolerate duplicates, e.g., because its operations are idempotent.
+
+Proposal: let the application opt out when subscribing. Every reliable message is then delivered and acknowledged when it
+arrives, including the repeated ones, and no state is kept.
+
+- The state is shared by all subscribers on the topic, so it can only be omitted if all of them have opted out.
+- Ordered subscribers always need the state.
+- If the application unsubscribes, the messages that it has accepted before can no longer be acknowledged again, so the
+  publisher may be told that they are not delivered.

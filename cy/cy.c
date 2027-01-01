@@ -3492,6 +3492,7 @@ static bool on_message(cy_t* const           cy,
 
     // Go over the matching subscribers and invoke the handlers.
     // Remember that one topic may match many subscribers, and a single pattern subscriber may match many topics.
+    // The callbacks cannot invalidate the lists: subscribers are destroyed later, and new ones are added at the front.
     bool acknowledge = false;
     for (const cy_topic_coupling_t* cpl = topic->couplings; cpl != NULL; cpl = cpl->next) {
         CY_ASSERT(cpl->root->head != NULL); // Otherwise it should have been removed from the coupling list.

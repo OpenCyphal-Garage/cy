@@ -174,7 +174,7 @@ Sent in response to a reliable message publication. The priority level must matc
 
 Acknowledgements are sent in response to successfully receiving a reliable message such that it is either passed to the application, or scheduled to be passed soon.
 
-A negative acknowledgement is sent if a reliable message is unicast to a node that knows the topic but has no subscribers on it, i.e., after they are destroyed. This informs the publisher that the node is no longer interested, such that it can cease the delivery attempts early instead of waiting for the deadline.
+A negative acknowledgement is sent if a reliable message is unicast to a node that knows the topic but has no subscribers on it, i.e., after they are destroyed, unless the message was accepted before that. This informs the publisher that the node is no longer interested, such that it can cease the delivery attempts early instead of waiting for the deadline.
 
 There is no reply if the topic is not known, because it might be about to be discovered by a pattern subscriber, so the next attempt may be successful. There is no reply either if a subscriber exists but does not accept the message for any reason, such as lack of memory or an ordering violation, because a negative acknowledgement would tell the publisher that the node is no longer interested in the topic.
 
@@ -272,17 +272,21 @@ There is no limit on the size of the log because it is known when each block can
 
 If there is no memory for another block, the message is ignored, so it will be retransmitted, and there may be enough memory by then.
 
+The number of remotes and the gaps in the log are controlled by the network, so the processing time of a message must not depend on them more than logarithmically. Therefore, the logs and their blocks are kept in search trees, and the cleanup is spread over many messages, each of which only releases a few blocks. Linear complexity is only acceptable in what the local application controls, such as the number of its subscribers.
+
 #### Messages
 
 A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, the time when it expires, and what is known about the first tag of the publisher. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new. They leave gaps in the log between the reliable ones, but these are closed if there is a block for them already.
+
+The state is only created once there is something to remember, which is when the first reliable message arrives, unless there are ordered subscribers. Hence, topics that are only used for best-effort messages do not need any. It does not matter if reliable messages appear later: whatever preceded them was either best-effort or not accepted, so none of it can be a duplicate. If there are no more reliable messages, the blocks of the log expire.
 
 A publisher that has restarted starts with an unrelated tag, because the tags are initialized randomly. Each message tells approximately how many others precede it, which gives a range for the first tag. Every message narrows this range down. If there is no overlap, the message belongs to another session, so the state is replaced with a new one. No timeouts are involved, and since the tags are 64 bits wide, a restart practically cannot go unnoticed.
 
 Ordered subscribers depend on the same state. Each of them only adds a buffer for the messages that have arrived too early, and the last tag that it has delivered. The state is kept for longer by the reordering window because messages may be held for that long. If the state is replaced, the messages in the buffer are delivered before those of the new session. If the range shows that nothing precedes a message, it is delivered at once; otherwise, a subscriber that has just joined cannot know if the first message that it receives has overtaken others.
 
-A message that is still in transit while its publisher restarts may arrive after those of the new session, so it replaces their state. A potential improvement is to remember the range of the previous session and its expiration, and ignore the messages from there.
+A message that is still in transit while its publisher restarts may arrive after those of the new session, so it replaces their state.
 
-If there are no subscribers anymore, the log is only used to acknowledge the retransmissions of the messages that were accepted earlier. The messages that arrive then do not affect its expiration, because the topic cannot be removed until then.
+If there are no subscribers anymore, the log is only used to acknowledge the retransmissions of the messages that were accepted earlier, because a publisher that is still waiting must not be told that they were rejected. The messages that arrive then do not affect its expiration, because the topic cannot be removed until then.
 
 The publisher does not give up on a message until the deadline because it does not know if it can still be delivered. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes losses.
 

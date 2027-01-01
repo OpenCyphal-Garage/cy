@@ -112,6 +112,14 @@ _Example_: a message is delivered at the last attempt before the deadline, and t
 
 _Why accepted_: this is the two generals' problem.
 
+### ⚖️ Subscriber destroyed right after the delivery
+
+When its last subscriber is destroyed, a node stops listening to the topic. If the acknowledgment of a message is lost right before that, the node can only repeat it if the publisher sends the next copy directly to this node instead of everyone. This requires that the publisher already knows the subscriber, and that it is not waiting for any others.
+
+_Example_: an application subscribes, waits for a single message, and destroys the subscriber. The acknowledgment is lost.
+
+_Why accepted_: the node would have to keep receiving messages that nobody needs for a while after each unsubscription. Responses are not affected.
+
 ### ⚖️ Backlog of acknowledgments
 
 If a node receives messages but cannot send anything for a while, the outgoing acknowledgments are accumulated, one per retry. When it can send again, the new ones have to wait until the old ones are sent.
