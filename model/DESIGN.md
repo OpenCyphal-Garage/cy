@@ -157,10 +157,6 @@ typedef enum
 
 DSDL notation is used to define the headers. Void fields are sent zero and ignored on reception. Incompatibility fields are sent zero; on reception, messages must be discarded if nonzero.
 
-Potential future extensions:
-
-- Make scouts with an empty name valid, requiring all nodes to respond with a condensed node status and diagnostic message. It would carry basic operational information such as the set of epidemic gossip peers, perfcounters, topic count, etc.
-
 #### Types 0 (best-effort message publication), 1 (reliable message publication)
 
 Each message carries its own _inline_ CRDT gossip state, which allows instant consensus update without waiting for the next normal gossip. Such inline gossips are not essential for protocol correctness (CRDT convergence), but it does improve its performance.
@@ -179,7 +175,7 @@ All of these values are rounded, so the subscribers have to assume the worst cas
 
 ```bash
 uint8  type
-uint6  log_seqno        # floor(log2(seqno+1)), at most 48.
+uint6  log_seqno        # floor(log2(seqno+1)). log_seqno>48 is unreachable and reserved for future use; discard.
 uint4  log_timeout      # floor(log2(remaining time in seconds, rounded up, at least 1)), saturated.
 uint3  log_backlog      # min(7, max(0, floor(log2(distance))-6)/2) with integer division; 0 if the distance is 0.
 void3
@@ -282,7 +278,7 @@ Currently, the name has to be non-empty. Empty-name scouts are reserved for futu
 
 A reliable message or response is retransmitted until it is acknowledged, or until there is no time left for another attempt before the deadline. The acknowledgement may be lost as well, so the receiver has to keep a log of what it has accepted in order to recognize duplicates.
 
-Retransmissions are not an exception, even if the network is perfect: the first transmission is often lost because the subscriber has not joined the topic yet, or because it takes longer than the first interval between the attempts. This is also why it is acceptable that the allocation of topics takes a while to converge: a topic can be used at once, and whatever must be delivered can be sent reliably.
+Retransmissions are also why it is acceptable that the allocation of topics takes a while to converge: a topic can be used at once, and whatever must be delivered can be sent reliably.
 
 A receiver cannot know for how long a retransmission may still arrive. If it guesses, it either forgets too early, so the same message is delivered twice, or it has to refuse whatever it is not sure about, so messages are lost. Therefore, publishers state what their subscribers would otherwise have to guess: how many messages they have published, for how long they may still transmit them, and which ones are finished; see the headers above. With this information, nothing is forgotten before it is safe, so a message that is neither finished nor in the log is always new. A message is delivered once, or it is not acknowledged.
 
@@ -304,7 +300,7 @@ The number of remotes and the gaps in the log are controlled by the network. The
 
 A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, which messages are finished, what is known about the first tag of the publisher, and the time when the state expires, which is the latest of all announced times. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new. They leave gaps in the log between the reliable ones, but these are closed if there is a block for them already.
 
-A reliable message is acknowledged as soon as one of the subscribers of the node has accepted it. The others do not get another chance.
+If a node has several local subscribers on the topic, they share one acknowledgement, because publishers do not know how many there are. It is sent if at least one of them has accepted the message. Ordered subscribers may refuse a message that others accept, usually because it has arrived too late for them, or because there is no memory to hold it. They do not get it again, because retransmissions are recognized as duplicates for all local subscribers. This does not affect other nodes, each of which has to acknowledge the message on its own.
 
 Finished messages are refused even if they are not in the log, because it may no longer cover them, so a late copy could not be told from a new message. This does not defeat any guarantee because the publisher no longer waits for them. It is also why the state is kept for longer than the blocks of the log.
 
@@ -338,7 +334,7 @@ Reliable delivery applies to the subscribers that the publisher knows when it pu
 
 A message is complete once every subscriber that was known when it was published has replied, and at least one of them has accepted it. If none was known, then the first acknowledgement is enough. At the deadline, one acknowledgement is enough as well, because the message has been delivered to someone.
 
-Retransmissions are sent to everyone because there may be new subscribers. Only if a single known subscriber is left, they are sent directly to it, in order not to bother the others.
+Retransmissions are sent to everyone because there may be new subscribers. Publishers may rely on node- or application-specific heuristics to decide when to resort to unicast delivery instead of multicast so as not to bother other subscribers. One simple rule implemented in Cy is to switch to unicast when only a single known subscriber is left with a pending ack. Such heuristics may differ because this does not affect wire compatibility; note though that switching to unicast early undermines the subscriber discovery mechanism.
 
 A subscriber that misses several messages in a row, or that sends a negative acknowledgement, is forgotten until it acknowledges something again. Otherwise, every message would remain pending until its deadline because of subscribers that are gone. Counting the missed messages is similar to the _suspicion_ known from failure detectors such as SWIM: a single loss does not mean that the remote is gone for good.
 
@@ -346,7 +342,7 @@ The publisher does not give up on a message until the deadline because it does n
 
 #### Responses
 
-Each response is announced on its own, so there is nothing else to know about the server. Therefore, the log of responses has no sessions. Servers do not tell which responses are finished either, so a block is only released when its announced time is over. This is why each block expires on its own; otherwise, the log of a long stream would grow for as long as some of the responses are missing. Most requests have only one response per server, so the first responses to the requests that were sent one after another share a block.
+Each response is announced on its own, so there is nothing else to know about the server. Therefore, the log of responses has no sessions. Servers do not tell which responses are finished either, as they would need a state per stream to know that, so a block is only released when its announced time is over. This only takes more memory if some of the responses are never received. This is why each block expires on its own; otherwise, the log of a long stream would grow for as long as some of the responses are missing. Most requests have only one response per server, so the first responses to the requests that were sent one after another share a block.
 
 A client replies to a reliable response as follows:
 
@@ -363,7 +359,7 @@ The log does not depend on the request. If the client leaves right after it has 
 - **A log that forgets its oldest entries to make room for new ones.** What has been removed cannot be told from what has never arrived, so messages are either lost or delivered twice, depending on how many newer ones there are. After a loss of connectivity, this affects most of the pending messages. If the log has to be bounded, e.g., on safety-critical nodes, then reaching the limit is the same kind of fault as the lack of memory, so new messages have to be refused.
 - **A fixed lifetime of the log, or a small record of the discarded ones that is kept for longer.** Any time that does not follow from what the publisher has announced is too short for some deadlines.
 - **Ranges of accepted numbers instead of bitmaps.** After a loss of connectivity, the pending messages arrive in a random order, so there would be almost as many ranges as messages.
-- **A flag that tells retransmissions from first transmissions.** It does not tell if the message has been received before, as the first transmission is often lost.
+- **A flag that tells retransmissions from first transmissions.** It does not tell if the message has been received before, as the first transmission may have been lost.
 - **Delivery policies** that let the subscriber choose between _at most once_ and _at least once_, and a mark for potential duplicates. The former drops messages that are not duplicates, e.g., the first ones on a new topic, so there is no point in reliable delivery. The latter burdens the application: if it ignores a marked message, then the publisher has been told that the message is delivered although it is not. This does not concern subscribers that tolerate duplicates and could do without the log.
 - **Recognizing a restart of the publisher by the distance between the tags.** An old retransmission looks the same. A threshold limits either the message rate or the deadline.
 - **Session identifiers.** There is only room for a few bits in the header, so a restart would go unnoticed too often. The number of preceding messages serves the same purpose, it is much more reliable, and it also tells a new subscriber if it has missed any messages.
