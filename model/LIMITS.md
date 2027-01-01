@@ -64,6 +64,8 @@ _Example_: a node has a redundant interface that is disconnected. The driver kee
 
 _Why accepted_: the subscriber has to forget the message at some point. The maximum can be configured.
 
+_Recommendation_: drivers should keep track of the deadline of each frame, and drop the frame when it is over. Otherwise, stale frames are sent as soon as the connection is restored. This is usually possible on microcontrollers. SocketCAN is a notable exception, as the frames that have been passed to the kernel do not normally expire. ARINC 664 Part 7 has similar provisions for the case of a link failure: end systems continue to transmit, and switches discard the buffered frames.
+
 ### 🪐 Extremely long deadline
 
 The publisher cannot announce more than several hours. If the deadline is later than that, the acknowledgment of a message is lost, and no copy of it is received for that long, then it is delivered again. If nothing at all is received from the publisher for that long, then ordered subscribers may also deliver a message after a newer one.
@@ -157,7 +159,7 @@ While a redundant interface is not working, the outgoing acknowledgments are acc
 
 _Example_: a node acknowledges hundreds of messages while one of its two interfaces is disconnected, and then sends nothing for several seconds until it is reconnected. The acknowledgment of a message with a deadline of 1 second that is published right after that is ignored.
 
-_Why accepted_: it takes a burst of traffic that is followed by silence and by the reconnection shortly afterward, and it only affects short deadlines until the old acknowledgments are sent.
+_Why accepted_: it takes a burst of traffic that is followed by silence and by the reconnection shortly afterward, and it only affects short deadlines until the old acknowledgments are sent. Those whose deadline is over are not sent, provided that the driver drops them as well; see "Transit longer than expected".
 
 ## Harmless deviations
 
