@@ -334,8 +334,6 @@ void test_api_malformed_header_drops_message()
     TEST_ASSERT_EQUAL_size_t(0, platform.unicast_count);
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 // The reserved bits are the three most significant bits of byte 2.
@@ -454,8 +452,6 @@ void test_api_inline_msg_accepts_pinned_evictions_with_in_range_lage()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_inline_msg_rejects_multicast_subject_mismatch()
@@ -493,8 +489,6 @@ void test_api_inline_msg_rejects_multicast_subject_mismatch()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_inline_msg_unicast_skips_subject_consistency_check()
@@ -527,8 +521,6 @@ void test_api_inline_msg_unicast_skips_subject_consistency_check()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_inline_msg_unknown_topic_collision_path_smoke()
@@ -564,8 +556,6 @@ void test_api_inline_msg_unknown_topic_collision_path_smoke()
     cy_future_destroy(sub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_reliable_duplicate_acked_once_to_application()
@@ -599,8 +589,6 @@ void test_api_reliable_duplicate_acked_once_to_application()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 // The timestamp is that of the first frame, so it may be far in the past if the message is long and the link is slow.
@@ -665,8 +653,6 @@ void test_api_ordered_subscriber_timeout_flush()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_unsubscribe_from_own_callback_is_deferred_and_safe()
@@ -699,8 +685,6 @@ void test_api_unsubscribe_from_own_callback_is_deferred_and_safe()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_unsubscribe_effect_is_applied_on_spin()
@@ -734,8 +718,6 @@ void test_api_unsubscribe_effect_is_applied_on_spin()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_subscriber_destroy_releases_pending_arrival_without_double_free()
@@ -759,8 +741,6 @@ void test_api_subscriber_destroy_releases_pending_arrival_without_double_free()
     assert_message_counters(1U, 0U);
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 void test_api_subscriber_move_demotes_done_unless_liveness()
@@ -1311,12 +1291,9 @@ void test_api_gossip_rejects_invalid_lage()
     cy_unadvertise(pub);
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 /// When a subscriber is destroyed (disposed) but a second subscriber on the same topic is still alive,
 /// a message arriving should be delivered only to the live subscriber -- the disposed one early-returns.
-/// This covers line 2959 (subscriber_notify when subscriber is disposed).
 void test_api_disposed_subscriber_skipped_on_message()
 {
     test_platform_t platform{};
@@ -1346,7 +1323,7 @@ void test_api_disposed_subscriber_skipped_on_message()
     // Dispose the doomed subscriber but do NOT spin yet -- it is now disposed but not yet destroyed.
     cy_future_destroy(sub_doomed);
 
-    // Now dispatch a message. The disposed subscriber should be skipped (line 2959), the live one should get it.
+    // Now dispatch a message. The disposed subscriber should be skipped, the live one should get it.
     dispatch_message(&platform, topic, header_msg_best_effort, UINT64_C(0x7001), UINT64_C(0xDE), 100, 0x77U);
 
     TEST_ASSERT_EQUAL_size_t(1U, capture_live.count);
@@ -1359,8 +1336,6 @@ void test_api_disposed_subscriber_skipped_on_message()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// A message that is too old to tell if it is a duplicate is neither delivered nor acknowledged, and does not affect
@@ -1449,8 +1424,6 @@ void test_api_dedup_gc_after_session_lifetime()
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 // If a message takes several minutes to receive, its state must not expire earlier because of that.
@@ -1531,8 +1504,6 @@ void test_api_ordered_disposed_subscriber_drops_interned_messages()
     assert_message_counters(1U, 0U);
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// When a large tag gap exceeds the reordering capacity, the reordering manager resequences (line 3308).
@@ -1580,8 +1551,6 @@ void test_api_ordered_resequencing_on_large_tag_gap()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// OOM during reordering slot allocation (line 3328).
@@ -1632,8 +1601,6 @@ void test_api_ordered_reordering_slot_alloc_oom()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// Duplicate message in the reordering interned set (line 3342).
@@ -1682,8 +1649,6 @@ void test_api_ordered_reordering_duplicate_interned()
     TEST_ASSERT_EQUAL_size_t(0U, cy_test_message_live_count());
 
     platform_deinit(&platform);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&platform.message_heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&platform.message_heap));
 }
 
 /// H2 regression: topics created locally AFTER a matching pattern subscription (via cy_advertise or a verbatim

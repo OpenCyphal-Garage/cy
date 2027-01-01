@@ -1330,7 +1330,6 @@ void test_api_core_advertise_client_oom()
 void test_api_core_do_publish_oom_subject_writer()
 {
     // When the subject writer cannot be created lazily during cy_publish, the publish should fail.
-    // This covers lines 2169-2170 (topic_sync_subject_writer failure in do_publish_impl).
     test_platform_t platform{};
     platform_init(&platform);
 
