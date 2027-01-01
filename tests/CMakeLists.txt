@@ -161,6 +161,10 @@ endfunction()
 # They should only be used for behaviors that cannot be efficiently tested through the public API,
 # and should be kept to a minimum.
 # --------------------------------------------------------------------------------------------------
+cy_gen_test_intrusive_matrix(test_intrusive_rxlog
+        "src/test_intrusive_rxlog.c"
+        "src/helpers.c;platform_stubs/guarded_heap.c"
+)
 cy_gen_test_intrusive_matrix(test_intrusive_dedup
         "src/test_intrusive_dedup.c"
         "src/helpers.c;platform_stubs/guarded_heap.c"

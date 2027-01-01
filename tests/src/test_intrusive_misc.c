@@ -484,7 +484,6 @@ static void test_internal_helpers_branch_matrix(void)
     bitmap_reset(NULL, 1U);
     bitmap_reset(bm, 1U);
     TEST_ASSERT_EQUAL_UINT64(0U, bm[0]);
-    TEST_ASSERT_FALSE(bitmap_test_bounded(bm, 1U, 1U));
 
     TEST_ASSERT_FALSE(is_prime_u32(1U));
     TEST_ASSERT_TRUE(is_prime_u32(2U));

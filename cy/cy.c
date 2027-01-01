@@ -74,9 +74,9 @@ struct cy_tree_t
 
 // What we remember about past messages, and about the topics that are not used locally, is discarded after this time.
 //
-// - The logs of the messages and responses received from a remote are needed to recognize duplicates.
+// - The logs of the messages received from a remote are needed to recognize duplicates.
 //   If the connectivity is lost for longer than this, a message received shortly before that may be delivered again.
-//   Larger values mean that the logs of the remotes that are gone, and of the completed requests, are kept for longer.
+//   Larger values mean that the logs of the remotes that are gone are kept for longer.
 //   The same applies to the states of the ordered subscribers, so this also limits the reordering window.
 //
 // - A topic will be deleted after it's been idle for this long. Here, "idle" means no local publishers or verbatim
@@ -84,6 +84,16 @@ struct cy_tree_t
 //   on the network. The logs belong to the topic, so they cannot outlive it.
 #ifndef SESSION_LIFETIME_us
 #define SESSION_LIFETIME_us (600 * MEGA)
+#endif
+
+// The longest time that a message may take from its transmission until the receiver processes it, including the time in
+// the queues of the drivers and of the network equipment. It should have some margin for the drift of the clocks.
+//
+// What a node remembers about the messages and responses that it has accepted is kept for at least this long after the
+// end of the time that the sender has announced. If this is too small, a very late copy may be accepted again. Larger
+// values take more memory.
+#ifndef CY_CONFIG_TRANSIT_MAX_us
+#define CY_CONFIG_TRANSIT_MAX_us (60 * MEGA)
 #endif
 
 // Used to derive the actual ack timeout; see the publisher. The user can change it at runtime.
@@ -114,22 +124,6 @@ struct cy_tree_t
 #endif
 // NOLINTNEXTLINE(*redundant*)
 static_assert((CY_CONFIG_DEDUP_RETENTION_us) <= SESSION_LIFETIME_us, "state is destroyed along with its topic");
-
-// How long completed reliable-request ACK state is retained to answer retransmits.
-//
-// Each completed request keeps a small record if it received a reliable response, plus a log per responding remote if
-// there was more than one such response.
-//
-// Applications that are memory-constrained, request-intensive, and receive reliable responses may choose to downsize
-// this to reduce the memory pressure from retained ACK markers in case an ACK transmission has failed.
-// Small values introduce the risk of the server reading a NACK for a retried reliable response where the original
-// response was an ACK; some applications, in particular those that don't use streaming, are tolerant to this which
-// enables memory savings.
-#ifndef CY_CONFIG_REQUEST_ACK_RETENTION_us
-#define CY_CONFIG_REQUEST_ACK_RETENTION_us SESSION_LIFETIME_us
-#endif
-// NOLINTNEXTLINE(*redundant*)
-static_assert((CY_CONFIG_REQUEST_ACK_RETENTION_us) <= SESSION_LIFETIME_us, "state is destroyed along with its topic");
 
 // Largest backward monotonic-counter jump still treated as delayed traffic from the current session.
 // Anything beyond that is considered a restart of the remote, which chooses a new random 64-bit starting point.
@@ -518,10 +512,6 @@ static void bitmap_reset(bitmap_t* const bitmap, const size_t bit_count)
 static bool bitmap_test(const bitmap_t* const bitmap, const size_t bit)
 {
     return (bitmap[bit / 64U] & (1ULL << (bit % 64U))) != 0;
-}
-static bool bitmap_test_bounded(const bitmap_t* const bitmap, const size_t bit_count, const uintmax_t bit)
-{
-    return (bit < bit_count) && bitmap_test(bitmap, (size_t)bit);
 }
 
 // Find the index of the first set bit. Returns `count` if no bits are set.
@@ -958,7 +948,234 @@ static void unicast_grow_extent(cy_t* const cy, const size_t new_extent)
     }
 }
 
+// =====================================================================================================================
+//                                                     RECEPTION LOG
+// =====================================================================================================================
+
+// Keeps the numbers of the accepted items (e.g., the tags of messages) to recognize retransmissions, see DESIGN.md.
+// The numbers wrap around, but those in the same log are much closer to each other than half of the range.
+
 static bool is_before(const uint64_t a, const uint64_t b) { return (a - b) > INT64_MAX; }
+
+// A discarded log is not in the index anymore; it is freed along with its last block.
+typedef struct
+{
+    cy_tree_t index; // Among the logs of the same set.
+    uint64_t  remote_id;
+    uint64_t  mark;    // Whatever is older is finished: it will not be retransmitted. Never moves back.
+    cy_us_t   dead_at; // The latest of all announced times, not just those of the blocks. BIG_BANG if discarded.
+} rxlog_t;
+
+// The bitmap of a group of adjacent numbers. The complete groups right before it do not need their own bitmaps.
+#define RXLOG_BLOCK_BITS 128U
+typedef struct
+{
+    cy_tree_t index; // By the log and the first number.
+    rxlog_t*  log;
+    uint32_t  run;     // How many complete groups right before this one are covered as well.
+    uint64_t  first;   // Always a multiple of the group size.
+    cy_us_t   dead_at; // BIG_BANG if new, i.e., nothing is accepted yet.
+    bitmap_t  bitmap[BITMAP_WORDS(RXLOG_BLOCK_BITS)];
+} rxlog_block_t;
+static_assert((sizeof(void*) > 4) || (sizeof(rxlog_block_t) <= (64 - 8)), "o1heap block spill");
+static_assert(BITMAP_WORDS(RXLOG_BLOCK_BITS) == 2, "see rxlog_accept()");
+
+// The cleanup visits a few items per call, starting from the cursors, or from the beginning if they are NULL.
+typedef struct
+{
+    cy_tree_t* logs;
+    cy_tree_t* blocks; // Of all logs, incl. the discarded ones.
+    cy_tree_t* log_cursor;
+    cy_tree_t* block_cursor;
+} rxlog_set_t;
+
+// Each new block may take a visit of more than one old block, otherwise the cleanup could not keep up with the traffic.
+#define RXLOG_CLEANUP_VISITS 4U
+
+typedef struct
+{
+    const rxlog_t* log;
+    uint64_t       first;
+} rxlog_block_key_t;
+
+static int32_t rxlog_block_cavl_compare(const void* const user, const cy_tree_t* const node)
+{
+    const rxlog_block_key_t* const outer = (const rxlog_block_key_t*)user;
+    const rxlog_block_t* const     inner = (const rxlog_block_t*)node;
+    if (outer->log != inner->log) {
+        return (((uintptr_t)outer->log) > ((uintptr_t)inner->log)) ? +1 : -1;
+    }
+    return (outer->first == inner->first) ? 0 : (is_before(inner->first, outer->first) ? +1 : -1);
+}
+
+// Finds any block of the log.
+static int32_t rxlog_block_cavl_compare_log(const void* const user, const cy_tree_t* const node)
+{
+    const uintptr_t outer = (uintptr_t)user;
+    const uintptr_t inner = (uintptr_t)((const rxlog_block_t*)node)->log;
+    return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
+}
+
+static bool rxlog_is_empty(const rxlog_set_t* const set) { return (set->logs == NULL) && (set->blocks == NULL); }
+
+static rxlog_block_key_t rxlog_block_key(const rxlog_t* const log, const uint64_t number)
+{
+    return (rxlog_block_key_t){ .log = log, .first = number - (number % RXLOG_BLOCK_BITS) };
+}
+
+// The block that covers the number, NULL if there is none. The log may be NULL.
+static rxlog_block_t* rxlog_find(const rxlog_set_t* const set, const rxlog_t* const log, const uint64_t number)
+{
+    const rxlog_block_key_t key = rxlog_block_key(log, number);
+    rxlog_block_t* const    out = (rxlog_block_t*)cavl2_lower_bound(set->blocks, &key, rxlog_block_cavl_compare);
+    const bool hit = (out != NULL) && (out->log == log) && (((out->first - key.first) / RXLOG_BLOCK_BITS) <= out->run);
+    return hit ? out : NULL;
+}
+
+// True if the number is accepted, given the block that covers it, if any.
+static bool rxlog_test(const rxlog_block_t* const block, const uint64_t number)
+{
+    return (block != NULL) &&
+           (is_before(number, block->first) || bitmap_test(block->bitmap, (size_t)(number % RXLOG_BLOCK_BITS)));
+}
+
+// There must be no block that covers the number. NULL if out of memory.
+// The block has to be either used via rxlog_accept() or destroyed afterward.
+static rxlog_block_t* rxlog_block_new(const cy_t* const  cy,
+                                      rxlog_set_t* const set,
+                                      rxlog_t* const     log,
+                                      const uint64_t     number)
+{
+    rxlog_block_t* const block = (rxlog_block_t*)mem_alloc_zero(cy, sizeof(rxlog_block_t));
+    if (block != NULL) {
+        const rxlog_block_key_t key = rxlog_block_key(log, number);
+        block->log                  = log;
+        block->first                = key.first;
+        block->dead_at              = BIG_BANG;
+        const cy_tree_t* const ins =
+          cavl2_find_or_insert(&set->blocks, &key, rxlog_block_cavl_compare, &block->index, cavl2_trivial_factory);
+        CY_ASSERT(ins == &block->index);
+        (void)ins;
+    }
+    return block;
+}
+
+static void rxlog_free_if_discarded(const cy_t* const cy, const rxlog_set_t* const set, rxlog_t* const log)
+{
+    if ((log->dead_at == BIG_BANG) && (cavl2_find(set->blocks, log, rxlog_block_cavl_compare_log) == NULL)) {
+        mem_free(cy, log);
+    }
+}
+
+static void rxlog_block_destroy(const cy_t* const cy, rxlog_set_t* const set, rxlog_block_t* const block)
+{
+    rxlog_t* const log = block->log;
+    if (set->block_cursor == &block->index) {
+        set->block_cursor = cavl2_next_greater(&block->index);
+    }
+    cavl2_remove(&set->blocks, &block->index);
+    mem_free(cy, block);
+    rxlog_free_if_discarded(cy, set, log);
+}
+
+// Every copy of an accepted item prolongs the block because there may be more of them. Has no effect if BIG_BANG.
+static void rxlog_block_prolong(rxlog_block_t* const block, const cy_us_t dead_at)
+{
+    block->dead_at      = later(block->dead_at, dead_at);
+    block->log->dead_at = later(block->log->dead_at, dead_at);
+}
+
+// The block must cover the number, which must not be accepted yet. Invalidates the block.
+static void rxlog_accept(const cy_t* const    cy,
+                         rxlog_set_t* const   set,
+                         rxlog_block_t* const block,
+                         const uint64_t       number,
+                         const cy_us_t        dead_at)
+{
+    CY_ASSERT(!rxlog_test(block, number));
+    bitmap_set(block->bitmap, (size_t)(number % RXLOG_BLOCK_BITS));
+    rxlog_block_prolong(block, dead_at);
+    if ((block->bitmap[0] & block->bitmap[1]) == UINT64_MAX) { // Complete, so the next group takes over.
+        rxlog_block_t* const next = rxlog_find(set, block->log, block->first + RXLOG_BLOCK_BITS);
+        if (next != NULL) {
+            next->run += block->run + 1U;
+            next->dead_at = later(next->dead_at, block->dead_at);
+            rxlog_block_destroy(cy, set, block);
+        } else { // The position in the index remains the same.
+            block->first += RXLOG_BLOCK_BITS;
+            block->run++;
+            memset(block->bitmap, 0, sizeof(block->bitmap));
+        }
+    }
+}
+
+// Best-effort items are not retransmitted, so they are only recorded to complete the block sooner, if there is one.
+static void rxlog_fill(const cy_t* const cy, rxlog_set_t* const set, rxlog_block_t* const block, const uint64_t number)
+{
+    if ((block != NULL) && !rxlog_test(block, number)) {
+        rxlog_accept(cy, set, block, number, BIG_BANG);
+    }
+}
+
+// The log cannot be found anymore. Its blocks are left to the cleanup.
+static void rxlog_discard(const cy_t* const cy, rxlog_set_t* const set, rxlog_t* const log)
+{
+    if (set->log_cursor == &log->index) {
+        set->log_cursor = cavl2_next_greater(&log->index);
+    }
+    cavl2_remove(&set->logs, &log->index);
+    log->dead_at = BIG_BANG;
+    rxlog_free_if_discarded(cy, set, log);
+}
+
+static void rxlog_clean_blocks(const cy_t* const cy, rxlog_set_t* const set, const cy_us_t now)
+{
+    for (size_t i = 0; (i < RXLOG_CLEANUP_VISITS) && (set->blocks != NULL); i++) {
+        rxlog_block_t* const block =
+          (rxlog_block_t*)((set->block_cursor != NULL) ? set->block_cursor : cavl2_min(set->blocks));
+        set->block_cursor = cavl2_next_greater(&block->index);
+        if ((block->dead_at < now) || (block->log->dead_at == BIG_BANG) ||
+            is_before(block->first + (RXLOG_BLOCK_BITS - 1U), block->log->mark)) {
+            rxlog_block_destroy(cy, set, block);
+        }
+    }
+}
+
+// Returns the next log if it has expired, otherwise NULL.
+static rxlog_t* rxlog_next_expired(rxlog_set_t* const set, const cy_us_t now)
+{
+    rxlog_t* const log = (rxlog_t*)((set->log_cursor != NULL) ? set->log_cursor : cavl2_min(set->logs));
+    set->log_cursor    = cavl2_next_greater((cy_tree_t*)log); // NULL-safe
+    return ((log != NULL) && (log->dead_at < now)) ? log : NULL;
+}
+
+// Must be done before a lookup because it may release the log in question.
+static void rxlog_clean(const cy_t* const cy, rxlog_set_t* const set, const cy_us_t now)
+{
+    for (size_t i = 0; i < RXLOG_CLEANUP_VISITS; i++) {
+        rxlog_t* const log = rxlog_next_expired(set, now);
+        if (log != NULL) {
+            rxlog_discard(cy, set, log);
+        }
+    }
+    rxlog_clean_blocks(cy, set, now);
+}
+
+// The time when it is safe to forget an item given the announced time, which is rounded up because it is imprecise.
+static cy_us_t rxlog_expiration(const cy_us_t now, const byte_t log_timeout)
+{
+    return now + lage_to_us((int_fast8_t)(log_timeout + 1)) + CY_CONFIG_TRANSIT_MAX_us;
+}
+
+static void rxlog_destroy_all(const cy_t* const cy, rxlog_set_t* const set)
+{
+    while (set->logs != NULL) {
+        rxlog_discard(cy, set, (rxlog_t*)set->logs);
+    }
+    while (set->blocks != NULL) {
+        rxlog_block_destroy(cy, set, (rxlog_block_t*)set->blocks);
+    }
+}
 
 // =====================================================================================================================
 //                                                      TOPICS
@@ -1043,10 +1260,8 @@ struct cy_topic_t
     // Similar to publish futures but referencing request_future_t.
     cy_tree_t* request_futures_by_tag;
 
-    // Ack records left behind by destroyed request futures to answer retransmitted reliable responses.
-    // Ordered by dead_at: re-headed only at handoff and never touched afterward, so a tail sweep is exact.
-    cy_tree_t* request_acks_by_tag;
-    cy_list_t  request_acks_by_expiry;
+    // The responses received recently, incl. those to the completed requests. Of response_log_t.
+    rxlog_set_t request_log;
 
     // Subscriber-related states.
     //
@@ -1316,9 +1531,11 @@ static void implicit_animate(cy_topic_t* const topic)
     }
 }
 
+// The logs belong to the topic, so it cannot be retired while they are needed.
 static void topic_retire_if_expired(cy_topic_t* const topic, const cy_us_t now)
 {
-    if (topic->implicit && ((topic->ts_animated + SESSION_LIFETIME_us) < now)) {
+    const bool used = !rxlog_is_empty(&topic->request_log);
+    if (topic->implicit && !used && ((topic->ts_animated + SESSION_LIFETIME_us) < now)) {
         CY_ASSERT(topic_validate_is_implicit(topic));
         CY_TRACE(topic->cy, "⚰️ %s", topic_repr(topic).str);
         // Expiration may occur while pattern subscribers are still alive, so we have to detach
@@ -1621,8 +1838,7 @@ static cy_err_t topic_new(cy_t* const        cy,
     topic->pub_futures_by_tag = NULL;
 
     topic->request_futures_by_tag = NULL;
-    topic->request_acks_by_tag    = NULL;
-    topic->request_acks_by_expiry = LIST_EMPTY;
+    topic->request_log            = (rxlog_set_t){ 0 };
 
     topic->user_context = CY_USER_CONTEXT_EMPTY;
 
@@ -2554,51 +2770,6 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
     return &fut->base;
 }
 
-// How many most recently received seqnos to keep in the bitmap; older responses are ignored, see DESIGN.md.
-// A lost response can be recovered until a response that is newer by this many is received. The server must not make
-// assumptions about this value.
-#define REQUEST_FUTURE_HISTORY 1536
-
-// An instance is stored per remote node that replied to a request using reliable delivery.
-// We use it to keep track of which responses have been seen and acknowledged in case our ack gets lost
-// and the remote retransmits it again -- we need to make sure we don't eject duplicate responses to the app.
-typedef struct
-{
-    cy_tree_t index_by_remote_id;
-    uint64_t  remote_id;
-    uint64_t  seqno_top;
-    bitmap_t  seqno_acked[BITMAP_WORDS(REQUEST_FUTURE_HISTORY)]; // bit 0 = seqno_top, bit 1 = seqno_top-1, ...
-} request_future_remote_t;
-static_assert((sizeof(void*) > 4) || (sizeof(request_future_remote_t) <= (256 - 8)), "o1heap block spill");
-
-typedef struct
-{
-    cy_t*    cy;
-    uint64_t remote_id;
-} request_future_remote_factory_context_t;
-
-// Answers retransmitted reliable responses after the application has destroyed the request future.
-// It holds only the fields the ack decision consults, so the future is handed over at disposal and freed.
-// Per-remote states are never removed while the future lives, assuming futures are short-lived and/or the
-// responder set is mostly constant; after handoff the record is query-only and can no longer grow. States:
-//   solo         -- remote solo_remote_id acked seqno 0; the common single-responder shape, no tree, no second alloc
-//   !solo, tree  -- promoted: per-remote bitmaps, answers NACK to everything that is not there
-//   !solo, NULL  -- nothing acked, answers NACK to everything
-typedef struct
-{
-    cy_tree_t        index;  // Keyed by tag. MUST be the first field for ptr equivalence.
-    cy_list_member_t expiry; // Ordered by dead_at; head is newest. Enlisted only at handoff.
-    uint64_t         tag;
-    cy_us_t          dead_at;
-    union
-    {
-        uint64_t   solo_remote_id; // iff solo
-        cy_tree_t* tree;           // iff !solo; NULL means NONE
-    } u;
-    bool solo;
-} request_ack_t;
-static_assert((sizeof(void*) > 4) || (sizeof(request_ack_t) <= (64 - 8)), "o1heap block spill");
-
 typedef struct
 {
     cy_future_t base; // The key is the tag.
@@ -2610,169 +2781,7 @@ typedef struct
 
     uint64_t      response_count; // Unique responses after deduplication from all remotes combined.
     cy_response_t last_response;  // Overwritten when new responses arrive.
-
-    // Deduplication state for remotes responding with reliable delivery; created on the first such response.
-    // Handed over to the topic at disposal so it can keep answering retransmits after the future is gone.
-    // NULL until the first reliable response arrives.
-    request_ack_t* ack;
 } request_future_t;
-
-static int32_t request_future_remote_cavl_compare(const void* const user, const cy_tree_t* const node)
-{
-    const uint64_t outer = *(const uint64_t*)user;
-    const uint64_t inner = ((const request_future_remote_t*)node)->remote_id;
-    return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
-}
-
-static cy_tree_t* request_future_remote_cavl_factory(void* const user)
-{
-    const request_future_remote_factory_context_t* const ctx = (const request_future_remote_factory_context_t*)user;
-    request_future_remote_t* const node = mem_alloc_zero(ctx->cy, sizeof(request_future_remote_t)); //
-    if (node != NULL) {
-        node->remote_id = ctx->remote_id;
-    }
-    return (cy_tree_t*)node;
-}
-
-static int32_t request_ack_cavl_compare(const void* const user, const cy_tree_t* const node)
-{
-    const uint64_t outer = *(const uint64_t*)user;
-    const uint64_t inner = ((const request_ack_t*)node)->tag;
-    return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
-}
-
-static request_ack_t* request_ack_new(const cy_t* const cy, const uint64_t tag)
-{
-    request_ack_t* const self = (request_ack_t*)mem_alloc_zero(cy, sizeof(request_ack_t));
-    if (self != NULL) {
-        self->index   = TREE_NULL;
-        self->expiry  = LIST_MEMBER_NULL;
-        self->tag     = tag;
-        self->dead_at = BIG_BANG; // No deadline while the future owns it; request_ack_retain() sets the real one.
-        self->u.tree  = NULL;     // Names the active union member; do not infer it from the zeroed storage.
-        self->solo    = false;
-    }
-    return self;
-}
-
-// Serves detached (future-owned), swept, and torn-down records alike.
-static void request_ack_destroy(cy_topic_t* const owner, request_ack_t* const self)
-{
-    const cy_t* const cy = owner->cy;
-    delist(&owner->request_acks_by_expiry, &self->expiry);
-    cavl2_remove_if(&owner->request_acks_by_tag, &self->index);
-    if (!self->solo) {
-        while (self->u.tree != NULL) {
-            request_future_remote_t* const remote = (request_future_remote_t*)self->u.tree;
-            cavl2_remove(&self->u.tree, self->u.tree);
-            mem_free(cy, remote);
-        }
-    }
-    mem_free(cy, self);
-}
-
-static void request_ack_drop_stale(cy_topic_t* const owner, const cy_us_t now)
-{
-    while (true) {
-        request_ack_t* const ack = LIST_TAIL(owner->request_acks_by_expiry, request_ack_t, expiry);
-        if ((ack == NULL) || (ack->dead_at >= now)) {
-            break;
-        }
-        CY_TRACE(owner->cy, "🧹 T%016jx tag=%016jx", (uintmax_t)owner->hash, (uintmax_t)ack->tag);
-        request_ack_destroy(owner, ack);
-    }
-}
-
-static bool request_ack_test(const request_ack_t* const self, const uint64_t remote_id, const uint64_t seqno)
-{
-    if (self == NULL) {
-        return false;
-    }
-    if (self->solo) {
-        return (self->u.solo_remote_id == remote_id) && (seqno == 0);
-    }
-    const request_future_remote_t* const remote =
-      (request_future_remote_t*)cavl2_find(self->u.tree, &remote_id, request_future_remote_cavl_compare);
-    return (remote != NULL) && (seqno <= remote->seqno_top) &&
-           bitmap_test_bounded(remote->seqno_acked, REQUEST_FUTURE_HISTORY, remote->seqno_top - seqno);
-}
-
-// Returns true if the response should be acknowledged, false if we should stay silent.
-// Sets out_fresh iff the response is genuinely new and must reach the app.
-// The solo slot encodes exactly "R acked seqno 0", so it can only be claimed while the record is still empty.
-static bool request_ack_admit(request_ack_t* const self,
-                              cy_topic_t* const    topic,
-                              const uint64_t       remote_id,
-                              const uint64_t       seqno,
-                              bool* const          out_fresh)
-{
-    cy_t* const cy = topic->cy;
-    *out_fresh     = false;
-    if (self->solo) {
-        if ((self->u.solo_remote_id == remote_id) && (seqno == 0)) {
-            return true; // Duplicate of the inlined ack; no promotion needed.
-        }
-        cy_tree_t*                              promoted = NULL;
-        request_future_remote_factory_context_t solo_ctx = { .cy = cy, .remote_id = self->u.solo_remote_id };
-        request_future_remote_t* const          node =
-          (request_future_remote_t*)cavl2_find_or_insert(&promoted,
-                                                         &solo_ctx.remote_id,
-                                                         request_future_remote_cavl_compare,
-                                                         &solo_ctx,
-                                                         request_future_remote_cavl_factory);
-        if (node == NULL) {
-            ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-            return false; // Still solo, nothing lost.
-        }
-        // A zero-allocated node means "known, nothing acked", so the inlined ack must be re-stated explicitly.
-        bitmap_set(node->seqno_acked, 0); // seqno_top is already zero, and the inlined ack was for seqno 0.
-        self->solo   = false;
-        self->u.tree = promoted;
-    } else if ((self->u.tree == NULL) && (seqno == 0)) {
-        self->solo             = true;
-        self->u.solo_remote_id = remote_id;
-        *out_fresh             = true;
-        return true;
-    }
-    // Generic per-remote path: find or create the remote state, then update its seqno frontier bitmap.
-    request_future_remote_factory_context_t factory_ctx = { .cy = cy, .remote_id = remote_id };
-    request_future_remote_t* const          remote      = (request_future_remote_t*)cavl2_find_or_insert(
-      &self->u.tree, &remote_id, request_future_remote_cavl_compare, &factory_ctx, request_future_remote_cavl_factory);
-    if (remote == NULL) {
-        ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
-        return false;
-    }
-    if (seqno > remote->seqno_top) { // Pushes the frontier, need to shift the bitmap.
-        bitmap_shift(remote->seqno_acked, REQUEST_FUTURE_HISTORY, seqno - remote->seqno_top);
-        bitmap_set(remote->seqno_acked, 0); // 0th bit is always set, redundant but simple
-        remote->seqno_top = seqno;
-    } else { // earlier seqno below the frontier, which might be new if delivered out of order
-        const uint64_t dist = remote->seqno_top - seqno;
-        if (dist >= REQUEST_FUTURE_HISTORY) {
-            // Too old, we don't know if it was accepted. An ACK could confirm a lost response; a NACK could end a live
-            // stream because it means that we are no longer listening. Silence only costs a few useless retries.
-            return false;
-        }
-        if (bitmap_test(remote->seqno_acked, (size_t)dist)) {
-            return true; // duplicate, probably lost ack
-        }
-        bitmap_set(remote->seqno_acked, (size_t)dist); // genuinely new response just arrived out of order
-    }
-    CY_ASSERT(remote->seqno_top >= seqno);
-    *out_fresh = true;
-    return true;
-}
-
-// Hand over to the topic to answer retransmits after the future is gone. Allocation-free: dispose must be infallible.
-static void request_ack_retain(cy_topic_t* const owner, request_ack_t* const self, const cy_us_t now)
-{
-    self->dead_at              = now + (CY_CONFIG_REQUEST_ACK_RETENTION_us);
-    const cy_tree_t* const ins = cavl2_find_or_insert(
-      &owner->request_acks_by_tag, &self->tag, request_ack_cavl_compare, self, cavl2_trivial_factory);
-    CY_ASSERT(ins == &self->index); // Tags are unique per topic.
-    (void)ins;
-    enlist_head(&owner->request_acks_by_expiry, &self->expiry);
-}
 
 static void request_publish_callback(cy_future_t* const fut)
 {
@@ -2793,39 +2802,16 @@ static void request_publish_callback(cy_future_t* const fut)
     }
 }
 
-// Returns true if the response is accepted, now or earlier; otherwise, it should not be replied to: we may be unable to
-// accept it, but we are still listening, so a NACK would be wrong.
-// Invalidates the future because it may be destroyed.
-static bool request_on_response(request_future_t* const self,
+// The response must be unique. Invalidates the future because it may be destroyed.
+static void request_on_response(request_future_t* const self,
                                 const uint64_t          seqno,
                                 const cy_message_ts_t   message,
-                                const bool              reliable,
                                 const cy_lane_t         lane)
 {
-    CY_ASSERT(seqno <= SEQNO40_MASK);
     CY_ASSERT(message.timestamp >= 0);
     CY_ASSERT(message.content != NULL);
-    cy_t* const cy = self->base.cy;
 
-    // The transport deduplicates messages, meaning that at this level only reliable responses require deduplication,
-    // because the remote would retransmit if our acks are lost. We need to shield the application from that.
-    if (reliable) {
-        if (self->ack == NULL) {
-            self->ack = request_ack_new(cy, self->base.key);
-            if (self->ack == NULL) {
-                ON_ASYNC_ERROR(cy, self->topic, CY_ERR_MEMORY);
-                return false;
-            }
-        }
-        bool       fresh       = false;
-        const bool acknowledge = request_ack_admit(self->ack, self->topic, lane.id, seqno, &fresh);
-        if (!fresh) {
-            return acknowledge; // Duplicate, too old, or transient failure; the application must not see it.
-        }
-        CY_ASSERT(acknowledge); // A fresh response is always acked; the fall-through relies on it.
-    }
-
-    // At this point, the response is known to be unique. Rewrite the last stored response.
+    // Rewrite the last stored response.
     self->response_count++;
     cy_message_refcount_dec(self->last_response.message.content); // NULL-safe
     self->last_response.remote_id = lane.id;
@@ -2835,12 +2821,11 @@ static bool request_on_response(request_future_t* const self,
 
     // Refresh the liveness monitor: alert the application if responses cease to arrive regularly.
     // The message timestamp is not used because it is that of the first frame, which may be old.
-    future_deadline_arm(&self->base, cy_now(cy) + self->liveness_timeout);
+    future_deadline_arm(&self->base, cy_now(self->base.cy) + self->liveness_timeout);
 
     // Notify the application that a new response is available.
     self->error = CY_OK;
     future_notify(&self->base); // Invalidates self; expect disposal.
-    return true;
 }
 
 static bool request_future_done(const cy_future_t* const base)
@@ -2870,20 +2855,8 @@ static void request_future_dispose(cy_future_t* const base)
         self->publish = NULL;
     }
     future_deadline_disarm(base);
-    const cy_us_t now = cy_now(cy); // sampled before deindexing to avoid vtable access during teardown
     future_index_remove(base, &topic->request_futures_by_tag);
-    // A message destructor re-entering the RX path here would find no record yet; no sane transport does that.
     cy_message_refcount_dec(self->last_response.message.content); // NULL-safe
-    // The acks that we sent for reliable responses may have been lost, in which case the remote would retransmit.
-    // In that case we will need to respond the same way we did the first time without involving the application.
-    // A record that acked nothing can only ever answer NACK, so it is freed rather than retained.
-    if (self->ack != NULL) {
-        if (self->ack->solo || (self->ack->u.tree != NULL)) {
-            request_ack_retain(topic, self->ack, now);
-        } else {
-            request_ack_destroy(topic, self->ack);
-        }
-    }
     mem_free(cy, self);
 }
 
@@ -2891,6 +2864,93 @@ static const cy_future_vtable_t request_future_vtable = { .done    = request_fut
                                                           .error   = request_future_error,
                                                           .timeout = request_future_timeout,
                                                           .dispose = request_future_dispose };
+
+// The accepted responses are remembered regardless of whether the request is still pending: if the ack is lost, the
+// remote has to receive the same reply again.
+//
+// Most requests have no more than one response per remote, so it would be wasteful to have a log for each one of them.
+// Hence, the first responses to all requests are kept in one log per remote, where they are numbered like the requests.
+// The other ones, if any, are kept in one log per remote and request.
+typedef struct
+{
+    rxlog_t  log;         // There is no mark because servers do not tell which responses are finished.
+    uint64_t message_tag; // For the first responses, this is the tag right before the first one, which is not used.
+} response_log_t;
+static_assert((sizeof(void*) > 4) || (sizeof(response_log_t) <= (64 - 8)), "o1heap block spill");
+
+typedef struct
+{
+    uint64_t remote_id;
+    uint64_t message_tag;
+} response_log_key_t;
+
+static int32_t response_log_cavl_compare(const void* const user, const cy_tree_t* const node)
+{
+    const response_log_key_t* const outer = (const response_log_key_t*)user;
+    const response_log_t* const     inner = (const response_log_t*)node;
+    if (outer->remote_id == inner->log.remote_id) {
+        return (outer->message_tag == inner->message_tag) ? 0 : ((outer->message_tag > inner->message_tag) ? +1 : -1);
+    }
+    return (outer->remote_id > inner->log.remote_id) ? +1 : -1;
+}
+
+// Returns true if the response is accepted, now or earlier. The future is NULL if the request is gone.
+// Invalidates the future because it may be destroyed.
+static bool on_response(cy_topic_t* const       topic,
+                        request_future_t* const future,
+                        const uint64_t          message_tag,
+                        const uint64_t          seqno,
+                        const byte_t            log_timeout,
+                        const cy_message_ts_t   message,
+                        const bool              reliable,
+                        const cy_lane_t         lane)
+{
+    CY_ASSERT(seqno <= SEQNO40_MASK);
+    cy_t* const        cy  = topic->cy;
+    const cy_us_t      now = cy_now(cy);
+    rxlog_set_t* const set = &topic->request_log;
+    rxlog_clean(cy, set, now);
+
+    const bool               first   = seqno == 0;
+    const uint64_t           number  = first ? (message_tag - topic->pub_tag_baseline) : (seqno - 1U);
+    const response_log_key_t key     = { .remote_id   = lane.id,
+                                         .message_tag = first ? (topic->pub_tag_baseline - 1U) : message_tag };
+    response_log_t*          log     = (response_log_t*)cavl2_find(set->logs, &key, response_log_cavl_compare);
+    rxlog_block_t*           block   = rxlog_find(set, (rxlog_t*)log, number);
+    const cy_us_t            dead_at = rxlog_expiration(now, log_timeout);
+
+    // The transport deduplicates messages, so best-effort responses are always new.
+    if (reliable && rxlog_test(block, number)) {
+        rxlog_block_prolong(block, dead_at);
+        return true;
+    }
+    if (future == NULL) {
+        return false;
+    }
+    if (reliable) {
+        if (log == NULL) {
+            log = (response_log_t*)mem_alloc_zero(cy, sizeof(response_log_t)); // Expired unless it is used below.
+            if (log != NULL) {
+                log->log.remote_id = key.remote_id;
+                log->message_tag   = key.message_tag;
+                (void)cavl2_find_or_insert(
+                  &set->logs, &key, response_log_cavl_compare, &log->log.index, cavl2_trivial_factory);
+            }
+        }
+        if ((log != NULL) && (block == NULL)) {
+            block = rxlog_block_new(cy, set, &log->log, number);
+        }
+        if (block == NULL) { // The remote will retransmit and we might be able to accept it then.
+            ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
+            return false;
+        }
+        rxlog_accept(cy, set, block, number, dead_at);
+    } else {
+        rxlog_fill(cy, set, block, number);
+    }
+    request_on_response(future, seqno, message, lane);
+    return true;
+}
 
 cy_future_t* cy_request(cy_publisher_t* const pub,
                         const cy_us_t         delivery_deadline,
@@ -2913,7 +2973,6 @@ cy_future_t* cy_request(cy_publisher_t* const pub,
     fut->liveness_timeout                = response_timeout;
     fut->last_response.message.timestamp = BIG_BANG;
     fut->last_response.message.content   = NULL;
-    fut->ack                             = NULL;
 
     // Once fallible preparations are done, send the request.
     // Reliable publication is quite a can of worms but we use it as a black box here.
@@ -4340,12 +4399,7 @@ static void topic_destroy(cy_topic_t* const topic)
     // destroyed while it has a live publisher; so a non-empty index here means the application forgot.
     CY_ASSERT(topic->request_futures_by_tag == NULL);
 
-    // Remove the ack records left behind by destroyed request futures to manage retransmissions.
-    while (topic->request_acks_by_expiry.head != NULL) {
-        request_ack_destroy(topic, LIST_MEMBER(topic->request_acks_by_expiry.head, request_ack_t, expiry));
-    }
-    CY_ASSERT(topic->request_acks_by_expiry.tail == NULL);
-    CY_ASSERT(topic->request_acks_by_tag == NULL);
+    rxlog_destroy_all(cy, &topic->request_log);
 
     // Release gossip shard reader/writer from registry.
     if (topic->gossip_writer != NULL) {
@@ -4644,7 +4698,7 @@ static cy_us_t poll(cy_t* const cy, cy_us_t* const out_now)
     if (topic != NULL) {
         cy->topic_iter = cy_topic_iter_next(topic);
         dedup_drop_stale(topic, now);
-        request_ack_drop_stale(topic, now);
+        rxlog_clean(cy, &topic->request_log, now);
         // Do we accept the full subscriber scan here?
         const cy_topic_coupling_t* cpl = topic->couplings;
         while (cpl != NULL) {
@@ -5007,36 +5061,23 @@ void cy_on_message(cy_platform_t* const  platform,
             if (!unicast) {
                 goto bad_message; // Require responses to be unicast only.
             }
-            const bool     reliable    = type == header_rsp_rel;
-            const byte_t   tag         = header[1];
-            const uint64_t seqno       = deserialize_u40(&header[2]);
-            const uint64_t hash        = deserialize_u64(&header[8]);
-            const uint64_t message_tag = deserialize_u64(&header[16]);
-            // If the future is available (and topic), let it decide whether to ACK or stay silent.
-            // A naive solution would destroy futures immediately when the application no longer needs them
-            // and nack all responses for which no live future is found, but this is not correct because in the
-            // edge case when we ack a response and destroy the future immediately afterward with the subsequent loss
-            // of the ack, the remote would retransmit, and the next time we will respond with a nack because the
-            // future is already destroyed. There are many ways to avoid this, such as keeping a log of recently
-            // acked responses, etc. Here, when the application destroys the future we hand its deduplication state
-            // over to the topic as a compact record that outlives it and answers retransmits on its own.
-            // Note that futures that acknowledged no responses leave no record since the outcome is always the
-            // same -- always nack. This is an implementation detail that does not affect wire semantics of course.
-            bool              listening = false;
-            bool              accepted  = false;
-            cy_topic_t* const topic     = cy_topic_find_by_hash(cy, hash);
+            const bool        reliable    = type == header_rsp_rel;
+            const byte_t      tag         = header[1];
+            const uint64_t    seqno       = deserialize_u40(&header[2]);
+            const uint64_t    hash        = deserialize_u64(&header[8]);
+            const uint64_t    message_tag = deserialize_u64(&header[16]);
+            bool              listening   = false;
+            bool              accepted    = false;
+            cy_topic_t* const topic       = cy_topic_find_by_hash(cy, hash);
             if (topic != NULL) {
                 request_future_t* const future =
                   (request_future_t*)future_index_lookup(topic->request_futures_by_tag, message_tag);
-                if (future != NULL) {
-                    listening = true;
-                    accepted  = request_on_response(future, seqno, message, reliable, lane);
-                } else if (reliable) { // The future may be gone but its ack record may still answer for it.
-                    const request_ack_t* const ack =
-                      (request_ack_t*)cavl2_find(topic->request_acks_by_tag, &message_tag, request_ack_cavl_compare);
-                    accepted = request_ack_test(ack, lane.id, seqno);
-                }
+                listening = future != NULL;
+                accepted =
+                  on_response(topic, future, message_tag, seqno, (byte_t)(header[7] & 15U), message, reliable, lane);
             }
+            // If the request is gone, the remote has to be told that it may stop, unless the response was accepted.
+            // Otherwise, a nack would be wrong because we are still listening even if we cannot accept this response.
             if (reliable && (accepted || !listening)) {
                 send_response_ack(cy, topic, lane, message_tag, seqno, tag, hash, accepted);
             }

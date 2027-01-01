@@ -268,7 +268,7 @@ typedef struct cy_response_t
 ///
 /// If the remote node that sends the responses uses reliable delivery, it will be able to monitor whether the
 /// requester is still listening for responses (i.e., whether the future is still alive):
-/// once the future is destroyed, the local node will respond to further responses from the remote node with negative
+/// once the future is destroyed, the local node will respond to new responses from the remote node with negative
 /// acknowledgments, which the remote application can use to decide when to cease responding if streaming is used.
 ///
 /// Responses may arrive out of order depending on the behavior of the underlying network; the library does not attempt
@@ -536,8 +536,8 @@ cy_err_t cy_respond(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, c
 /// CY_OK: ACK received, remote application accepted the response.
 /// CY_ERR_NACK: Remote replied with NACK; the application is no longer listening.
 /// CY_ERR_DELIVERY: Remote did not respond before the timeout: connectivity issue, remote is down, or it was unable to
-///                  accept this response (e.g., lack of memory, or it is too old). This concerns only one response:
-///                  the remote is still listening as long as it acknowledges the newer ones.
+///                  accept this response (e.g., lack of memory). This concerns only one response: the remote is still
+///                  listening as long as it acknowledges the newer ones.
 cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, const cy_bytes_t message);
 
 // =====================================================================================================================
