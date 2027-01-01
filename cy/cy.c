@@ -1252,7 +1252,7 @@ struct cy_topic_t
     // and inherit the displaced topic's existing writer; otherwise the new writer is created on the next publication.
     uint64_t   pub_tag_baseline; // Randomly chosen once when topic created.
     uint64_t   pub_seqno;        // Grows from zero, added to the tag baseline to obtain the tag.
-    cy_us_t    pub_deadline_max; // The latest deadline of all reliable messages so far, incl. the completed ones.
+    cy_us_t    pub_deadline_max; // The latest deadline of all messages so far, incl. the completed ones.
     size_t     pub_count;        // Number of active advertisements; counted for garbage collection.
     writer_t*  pub_writer;       // Refcounted, from cy->writers. NULL until first publish (lazy).
     cy_tree_t* pub_futures_by_tag;
@@ -2378,12 +2378,12 @@ static byte_t compute_log_backlog(const cy_topic_t* const topic, const uint64_t 
 }
 
 // If lane is provided, unicast delivery will be used, otherwise normal multicast on the topic's subject.
-static cy_err_t do_publish_impl(cy_publisher_t* const  pub,
-                                const cy_us_t          deadline,
-                                const cy_bytes_t       message,
-                                const header_type_t    header_type,
-                                const uint64_t         tag,
-                                const cy_lane_t* const lane)
+static cy_err_t do_publish(cy_publisher_t* const  pub,
+                           const cy_us_t          deadline,
+                           const cy_bytes_t       message,
+                           const header_type_t    header_type,
+                           const uint64_t         tag,
+                           const cy_lane_t* const lane)
 {
     cy_topic_t* const                 topic = pub->topic;
     cy_t* const                       cy    = topic->cy;
@@ -2423,27 +2423,20 @@ static cy_err_t do_publish_impl(cy_publisher_t* const  pub,
     return vt->subject_writer_send(cy->platform, topic->pub_writer->handle, deadline, pub->priority, headed_message);
 }
 
-static cy_err_t do_publish(cy_publisher_t* const pub,
-                           const cy_us_t         deadline,
-                           const cy_bytes_t      message,
-                           const header_type_t   header_type,
-                           uint64_t* const       out_tag)
+// Every message gets a new tag, even if it cannot be transmitted.
+static uint64_t next_publish_tag(cy_topic_t* const topic, const cy_us_t deadline)
 {
-    if ((pub == NULL) || (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
-        return CY_ERR_ARGUMENT;
-    }
-    cy_topic_t* const topic = pub->topic;
-    CY_ASSERT(topic->pub_count > 0);
-    const uint64_t tag = topic->pub_tag_baseline + topic->pub_seqno++;
-    if (out_tag != NULL) {
-        *out_tag = tag;
-    }
-    return do_publish_impl(pub, deadline, message, header_type, tag, NULL);
+    topic->pub_deadline_max = later(topic->pub_deadline_max, deadline);
+    return topic->pub_tag_baseline + topic->pub_seqno++;
 }
 
 cy_err_t cy_publish(cy_publisher_t* const pub, const cy_us_t deadline, const cy_bytes_t message)
 {
-    return do_publish(pub, deadline, message, header_msg_be, NULL);
+    if ((pub == NULL) || (deadline < 0) || ((message.data == NULL) && (message.size > 0))) {
+        return CY_ERR_ARGUMENT;
+    }
+    const uint64_t tag = next_publish_tag(pub->topic, deadline);
+    return do_publish(pub, deadline, message, header_msg_be, tag, NULL);
 }
 
 typedef struct
@@ -2622,7 +2615,7 @@ static void publish_future_timeout(cy_future_t* const base, const cy_us_t schedu
     }
 
     // Send the message.
-    const cy_err_t er = do_publish_impl(self->owner, tx_deadline, *self->data, header_msg_rel, self->base.key, lane_p);
+    const cy_err_t er = do_publish(self->owner, tx_deadline, *self->data, header_msg_rel, self->base.key, lane_p);
     ON_ASYNC_ERROR_IF(cy, topic, er);
     self->compromised = self->compromised || (er != CY_OK);
     self->error       = (er != CY_OK) ? er : self->error; // May overwrite lag error because this one is stronger.
@@ -2733,11 +2726,10 @@ cy_future_t* cy_publish_reliable(cy_publisher_t* const pub, const cy_us_t deadli
         fut->data = NULL; // Not enough time for retransmissions, no need to copy the data.
     }
 
-    topic->pub_deadline_max = later(topic->pub_deadline_max, deadline);
-
     // Once the fallible operations are completed, it is safe to transmit.
     // The initial transmission always uses multicast. We can switch to unicast later if only few nodes need retries.
-    const cy_err_t res = do_publish(pub, tx_deadline, message, header_msg_rel, &fut->base.key);
+    fut->base.key      = next_publish_tag(topic, deadline);
+    const cy_err_t res = do_publish(pub, tx_deadline, message, header_msg_rel, fut->base.key, NULL);
     if (res != CY_OK) {
         bytes_undup(cy, fut->data); // No-op if NULL.
         mem_free(cy, fut->assoc_knockout);
