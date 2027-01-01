@@ -183,8 +183,6 @@ struct cy_t
     cy_tree_t* topics_by_subject_id; // Non-pinned only. Pinned topics are excluded because
                                      // multiple topics may share a pinned subject-ID (non-unique mapping).
 
-    cy_list_t list_implicit; // Most recently animated topic is at the head.
-
     // Every newly created topic name is routed against the patterns here, whether learned from a gossip or created
     // locally; on a match, a subscription is constructed automatically. If a new topic instance has to be created for
     // a gossip-learned match, such instance is called implicit; implicit instances are retired automatically when
@@ -570,11 +568,6 @@ static void bitmap_shift(bitmap_t* const bitmap, const size_t bit_count, const u
 // =====================================================================================================================
 //                                                    LIST UTILITIES
 // =====================================================================================================================
-
-static bool is_listed(const cy_list_t* const list, const cy_list_member_t* const member)
-{
-    return (member->next != NULL) || (member->prev != NULL) || (list->head == member);
-}
 
 // No effect if not in the list.
 static void delist(cy_list_t* const list, cy_list_member_t* const member)
@@ -993,9 +986,6 @@ struct cy_topic_t
     cy_tree_t   index_subject_id;
     wkv_node_t* index_name;
 
-    // All lists that this topic is a member of. Lists are used for ordering with fast constant-time insertion/removal.
-    cy_list_member_t list_implicit; // Last animated topic is at the head of the list.
-
     olga_event_t gossip_event;
     uint64_t     gossip_counter; // Reset on init and when CRDT needs repair.
     writer_t*    gossip_writer;  // Refcounted, from cy->writers. Gossip shard writer for this topic.
@@ -1021,6 +1011,8 @@ struct cy_topic_t
     // Event timestamps used for state management.
     cy_us_t ts_origin;   // An approximation of when the topic was first seen on the network.
     cy_us_t ts_animated; // Last time the topic saw activity that prevents it from being retired. Implicit only.
+
+    bool implicit; // See topic_sync_implicit().
 
     // Subscriber association set.
     // The set of remote-IDs that confirm reception of reliable multicast publications on this topic.
@@ -1097,7 +1089,7 @@ static topic_repr_t topic_repr(const cy_topic_t* const topic)
 
 // Topics are never destroyed synchronously to avoid potential state loss in the platform layer if the application
 // publishes and/or subscribes intermittently. Instead, once all publishers and subscribers are gone, the topic
-// is demoted to implicit, and will be eventually retired in retire_expired_implicit_topics().
+// is demoted to implicit, and will be eventually retired in topic_retire_if_expired().
 static void topic_destroy(cy_topic_t* const topic);
 
 // Models the interest of a remote subscriber in data that we publish on a topic.
@@ -1292,11 +1284,6 @@ static bool topic_validate_is_implicit(const cy_topic_t* const topic)
     return true;
 }
 
-static bool is_implicit(const cy_topic_t* const topic)
-{
-    return is_listed(&topic->cy->list_implicit, &topic->list_implicit);
-}
-
 static void topic_sync_subject_reader(cy_topic_t* const topic);
 static void topic_decouple_subscriber_root(cy_topic_t* const topic, const subscriber_root_t* const root);
 
@@ -1304,55 +1291,42 @@ static void unschedule_gossip(cy_topic_t* const topic);
 static void schedule_gossip_periodic(cy_topic_t* const topic, const cy_us_t now, const bool suppressed);
 static void schedule_gossip_urgent(cy_topic_t* const topic, const cy_us_t now);
 
-// Move the topic to the head of the list of implicit topics; the oldest one will be eventually pushed to the tail.
-// The list must be ordered by ts_animated, so message timestamps are not used because they may be out of order.
-static void implicit_enlist(cy_topic_t* const topic)
-{
-    topic->ts_animated = cy_now(topic->cy);
-    enlist_head(&topic->cy->list_implicit, &topic->list_implicit);
-}
-
-// Automatically adds/removes it into the implicit list as needed, and manages gossiping commencement.
+// Updates the implicit flag as needed, and manages gossiping commencement.
 static void topic_sync_implicit(cy_topic_t* const topic)
 {
     const bool implicit = topic_validate_is_implicit(topic);
-    if (implicit != is_implicit(topic)) { // do not enlist if already there to avoid moving it
+    if (implicit != topic->implicit) {
+        topic->implicit = implicit;
         if (implicit) {
-            implicit_enlist(topic);
+            topic->ts_animated = cy_now(topic->cy);
             unschedule_gossip(topic);
             CY_TRACE(topic->cy, "🧛 %s demoted to implicit", topic_repr(topic).str);
         } else {
-            delist(&topic->cy->list_implicit, &topic->list_implicit);
             schedule_gossip_urgent(topic, cy_now(topic->cy));
             CY_TRACE(topic->cy, "🧛 %s promoted to explicit", topic_repr(topic).str);
         }
     }
-    CY_ASSERT(implicit == is_implicit(topic));
 }
 
 // Without local subscribers the network activity is ignored, otherwise the remotes could keep unused topics forever.
 static void implicit_animate(cy_topic_t* const topic)
 {
-    if (is_implicit(topic) && (topic->couplings != NULL)) {
-        implicit_enlist(topic);
+    if (topic->implicit && (topic->couplings != NULL)) {
+        topic->ts_animated = cy_now(topic->cy);
     }
 }
 
-// Retires at most one at every call.
-static void retire_expired_implicit_topics(cy_t* const cy, const cy_us_t now)
+static void topic_retire_if_expired(cy_topic_t* const topic, const cy_us_t now)
 {
-    cy_topic_t* const topic = LIST_TAIL(cy->list_implicit, cy_topic_t, list_implicit);
-    if (topic != NULL) {
-        CY_ASSERT(is_implicit(topic) && topic_validate_is_implicit(topic));
-        if ((topic->ts_animated + SESSION_LIFETIME_us) < now) {
-            CY_TRACE(cy, "⚰️ %s", topic_repr(topic).str);
-            // Expiration may occur while pattern subscribers are still alive, so we have to detach
-            // all couplings first to preserve subscriber invariants expected by topic_destroy().
-            while (topic->couplings != NULL) {
-                topic_decouple_subscriber_root(topic, topic->couplings->root);
-            }
-            topic_destroy(topic);
+    if (topic->implicit && ((topic->ts_animated + SESSION_LIFETIME_us) < now)) {
+        CY_ASSERT(topic_validate_is_implicit(topic));
+        CY_TRACE(topic->cy, "⚰️ %s", topic_repr(topic).str);
+        // Expiration may occur while pattern subscribers are still alive, so we have to detach
+        // all couplings first to preserve subscriber invariants expected by topic_destroy().
+        while (topic->couplings != NULL) {
+            topic_decouple_subscriber_root(topic, topic->couplings->root);
         }
+        topic_destroy(topic);
     }
 }
 
@@ -1613,7 +1587,6 @@ static cy_err_t topic_new(cy_t* const        cy,
     topic->index_hash       = TREE_NULL;
     topic->index_subject_id = TREE_NULL;
     topic->index_name       = NULL;
-    topic->list_implicit    = LIST_MEMBER_NULL;
     topic->gossip_writer    = NULL;
     topic->gossip_reader    = NULL;
     topic->couplings        = NULL;
@@ -1684,7 +1657,8 @@ static cy_err_t topic_new(cy_t* const        cy,
     }
 
     // Initially, all topics are considered implicit until proven otherwise. See topic_sync_implicit().
-    implicit_enlist(topic);
+    topic->implicit    = true;
+    topic->ts_animated = now;
 
     // Route the topic-owned name to keep the substitutions stable; resolved_name may be stack-allocated.
     if (NULL != wkv_route(&cy->subscribers_by_pattern, cy_topic_name(topic), topic, wkv_cb_couple_new_topic)) {
@@ -1710,7 +1684,6 @@ fail:
         topic->couplings               = cpl->next;
         mem_free(cy, cpl);
     }
-    delist(&cy->list_implicit, &topic->list_implicit);
     if (topic->gossip_reader != NULL) {
         reader_release(cy, topic->gossip_reader);
     }
@@ -1912,7 +1885,7 @@ static void gossip_event_urgent(olga_t* const olga, olga_event_t* const event, c
 static void schedule_gossip_periodic(cy_topic_t* const topic, const cy_us_t now, const bool suppressed)
 {
     const cy_t* const cy = topic->cy;
-    if (!is_implicit(topic)) {
+    if (!topic->implicit) {
         const cy_us_t dither    = cy->gossip_period / GOSSIP_PERIOD_DITHER_RATIO;
         cy_us_t       delay_min = 0;
         cy_us_t       delay_max = 0;
@@ -2107,7 +2080,7 @@ static void* wkv_cb_topic_scout_response(const wkv_event_t evt)
 {
     cy_topic_t* const topic = (cy_topic_t*)evt.node->value;
     // A destroyed verbatim subscriber is reaped after the next platform spin; a stray reply until then is harmless.
-    if (!is_implicit(topic)) {
+    if (!topic->implicit) {
         cy_t* const                     cy  = topic->cy;
         const scout_response_context_t* ctx = (const scout_response_context_t*)evt.context;
         CY_TRACE(cy, "📢 %s", topic_repr(topic).str);
@@ -2163,7 +2136,7 @@ cy_publisher_t* cy_advertise_client(cy_t* const cy, const cy_str_t name, const s
         CY_ASSERT(pub->topic != NULL);
         pub->topic->pub_count++;
         topic_sync_implicit(pub->topic);
-        CY_ASSERT(!is_implicit(pub->topic));
+        CY_ASSERT(!pub->topic->implicit);
         unicast_grow_extent(cy, response_extent + HEADER_BYTES);
     } else {
         mem_free(cy, pub);
@@ -2686,8 +2659,6 @@ static request_ack_t* request_ack_new(const cy_t* const cy, const uint64_t tag)
 static void request_ack_destroy(cy_topic_t* const owner, request_ack_t* const self)
 {
     const cy_t* const cy = owner->cy;
-    CY_ASSERT(is_listed(&owner->request_acks_by_expiry, &self->expiry) ==
-              cavl2_is_inserted(owner->request_acks_by_tag, &self->index));
     delist(&owner->request_acks_by_expiry, &self->expiry);
     cavl2_remove_if(&owner->request_acks_by_tag, &self->index);
     if (!self->solo) {
@@ -3058,10 +3029,10 @@ void cy_unadvertise(cy_publisher_t* const pub)
     cy_topic_t* const topic = pub->topic;
 
     // Dereference the topic.
-    CY_ASSERT(!is_implicit(topic));
+    CY_ASSERT(!topic->implicit);
     CY_ASSERT(topic->pub_count > 0);
     topic->pub_count--;
-    CY_ASSERT(!is_implicit(pub->topic));
+    CY_ASSERT(!pub->topic->implicit);
     topic_sync_implicit(topic); // topics are destroyed lazily via garbage collection to avoid state loss
 
     // Bye bye.
@@ -4390,8 +4361,6 @@ static void topic_destroy(cy_topic_t* const topic)
     if (cy->topic_iter == topic) {
         cy->topic_iter = cy_topic_iter_next(topic);
     }
-    delist(&cy->list_implicit, &topic->list_implicit);
-    //
     cavl2_remove_if(&cy->topics_by_subject_id, &topic->index_subject_id);
     CY_ASSERT(cavl2_is_inserted(cy->topics_by_hash, &topic->index_hash));
     cavl2_remove(&cy->topics_by_hash, &topic->index_hash);
@@ -4540,8 +4509,6 @@ cy_t* cy_new(cy_platform_t* const platform, const cy_str_t home, const cy_str_t 
     cy->topics_by_hash       = NULL;
     cy->topics_by_subject_id = NULL;
 
-    cy->list_implicit = LIST_EMPTY;
-
     wkv_init(&cy->subscribers_by_name, &wkv_realloc);
     cy->subscribers_by_name.context = cy;
     cy->subscribers_by_name.sub_one = cy_name_one;
@@ -4643,7 +4610,7 @@ void cy_destroy(cy_t* const cy)
         CY_ASSERT(topic->pub_futures_by_tag == NULL); // Caller must destroy futures.
         CY_ASSERT(topic->pub_count == 0);             // Caller must destroy publishers.
         CY_ASSERT(topic->couplings == NULL);          // Caller must destroy subscribers.
-        CY_ASSERT(is_implicit(topic));
+        CY_ASSERT(topic->implicit);
         topic_destroy(topic);
     }
     CY_ASSERT(wkv_is_empty(&cy->topics_by_name));
@@ -4670,18 +4637,16 @@ static cy_us_t poll(cy_t* const cy, cy_us_t* const out_now)
 {
     const olga_spin_result_t spin_result = olga_spin(&cy->olga);
     const cy_us_t            now         = (spin_result.now == BIG_BANG) ? cy_now(cy) : spin_result.now;
-    retire_expired_implicit_topics(cy, now);
-    *out_now = now;
+    *out_now                             = now;
 
     // Topic iteration -- one at a time for managing non-time-critical stale states with minimal costs.
-    if (cy->topic_iter == NULL) {
-        cy->topic_iter = cy_topic_iter_first(cy);
-    }
-    if (cy->topic_iter != NULL) {
-        dedup_drop_stale(cy->topic_iter, now);
-        request_ack_drop_stale(cy->topic_iter, now);
+    cy_topic_t* const topic = (cy->topic_iter != NULL) ? cy->topic_iter : cy_topic_iter_first(cy);
+    if (topic != NULL) {
+        cy->topic_iter = cy_topic_iter_next(topic);
+        dedup_drop_stale(topic, now);
+        request_ack_drop_stale(topic, now);
         // Do we accept the full subscriber scan here?
-        const cy_topic_coupling_t* cpl = cy->topic_iter->couplings;
+        const cy_topic_coupling_t* cpl = topic->couplings;
         while (cpl != NULL) {
             subscriber_t* sub = cpl->root->head;
             while (sub != NULL) {
@@ -4690,7 +4655,7 @@ static cy_us_t poll(cy_t* const cy, cy_us_t* const out_now)
             }
             cpl = cpl->next;
         }
-        cy->topic_iter = cy_topic_iter_next(cy->topic_iter);
+        topic_retire_if_expired(topic, now);
     }
     return spin_result.next_deadline;
 }

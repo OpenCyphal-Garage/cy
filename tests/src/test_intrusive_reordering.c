@@ -923,7 +923,7 @@ static void test_topic_decouple_subscriber_root_drops_interned_messages(void)
     env.root.head = &env.sub;
     TEST_ASSERT_EQUAL_UINT8(CY_OK, topic_couple(&env.topic, &env.root, 0U, NULL));
     TEST_ASSERT_NOT_NULL(env.topic.couplings);
-    TEST_ASSERT_FALSE(is_implicit(&env.topic));
+    TEST_ASSERT_FALSE(env.topic.implicit);
 
     reordering_t* const rr = make_dynamic_reordering(&env, 42U, 8U);
     TEST_ASSERT_NOT_NULL(rr);
@@ -935,7 +935,7 @@ static void test_topic_decouple_subscriber_root_drops_interned_messages(void)
     topic_decouple_subscriber_root(&env.topic, &env.root);
     TEST_ASSERT_NULL(env.topic.couplings);
     TEST_ASSERT_TRUE(topic_validate_is_implicit(&env.topic));
-    TEST_ASSERT_TRUE(is_implicit(&env.topic));
+    TEST_ASSERT_TRUE(env.topic.implicit);
     TEST_ASSERT_NULL(env.sub.index_reordering_by_remote_id);
     TEST_ASSERT_NULL(env.sub.list_reordering_by_recency.head);
     TEST_ASSERT_NULL(env.sub.list_reordering_by_recency.tail);

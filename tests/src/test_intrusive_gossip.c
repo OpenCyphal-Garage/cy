@@ -401,7 +401,7 @@ static cy_topic_t* fixture_make_explicit_topic(fixture_t* const  self,
     cy_topic_t* const out = fixture_make_topic(self, name, hash, evictions);
     out->pub_count        = 1U;
     topic_sync_implicit(out);
-    TEST_ASSERT_FALSE(is_implicit(out));
+    TEST_ASSERT_FALSE(out->implicit);
     return out;
 }
 
