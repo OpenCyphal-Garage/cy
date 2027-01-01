@@ -334,11 +334,13 @@ If there are no subscribers anymore, the log is only used to acknowledge the ret
 
 #### Publishers
 
-A publisher learns its subscribers from their acknowledgements. A message is complete once every subscriber that was known when it was published has replied, and at least one of them has accepted it. If none was known, then the first acknowledgement is enough. At the deadline, one acknowledgement is enough as well, because the message has been delivered to someone.
+Reliable delivery applies to the subscribers that the publisher knows when it publishes a message. This is fundamentally the same as in DDS, except that the publisher learns its subscribers from their acknowledgements alone, which takes much less state.
+
+A message is complete once every subscriber that was known when it was published has replied, and at least one of them has accepted it. If none was known, then the first acknowledgement is enough. At the deadline, one acknowledgement is enough as well, because the message has been delivered to someone.
 
 Retransmissions are sent to everyone because there may be new subscribers. Only if a single known subscriber is left, they are sent directly to it, in order not to bother the others.
 
-A subscriber that misses several messages in a row, or that sends a negative acknowledgement, is forgotten until it acknowledges something again. Otherwise, every message would remain pending until its deadline because of subscribers that are gone.
+A subscriber that misses several messages in a row, or that sends a negative acknowledgement, is forgotten until it acknowledges something again. Otherwise, every message would remain pending until its deadline because of subscribers that are gone. Counting the missed messages is similar to the _suspicion_ known from failure detectors such as SWIM: a single loss does not mean that the remote is gone for good.
 
 The publisher does not give up on a message until the deadline because it does not know if it can still be delivered, nor how much its subscribers can remember. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes losses.
 
