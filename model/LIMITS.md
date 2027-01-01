@@ -30,6 +30,14 @@ _Example_: 2000 messages per second are published. One of them is delayed by 200
 
 _Why accepted_: the publisher does not wait for unknown subscribers anyway. If the message had been lost instead of delayed, it would not have been retransmitted. Responses are not affected.
 
+### ⚖️ Subscriber that has been unreachable for a while
+
+If a subscriber misses several messages in a row, the publisher stops waiting for it until it is heard again. In the meantime, a message is complete as soon as another subscriber acknowledges it, so it is not retransmitted for the one that is not reachable, regardless of the deadline.
+
+_Example_: one of two subscribers is not reachable for a minute, and the messages have a deadline of 10 seconds. Those that are published a few seconds before the connection is restored are not delivered to this subscriber, although there is enough time left.
+
+_Why accepted_: the publisher cannot tell this from a subscriber that is gone for good. If it waited for those, every message would remain pending until its deadline. Responses are not affected.
+
 ### 🪐 Millions of newer messages
 
 A message can only be recovered until a very large number of newer messages have been published on the topic, because the publisher cannot express larger distances.

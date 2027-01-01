@@ -13,13 +13,15 @@ The transport layer provides _unreliable_ _deduplicated_ (at most one) _unordere
 - A specified _remote node_ (unicast).
 - A _group of subscribers_ on a given _subject_ identified with a numerical subject-ID (IGMP group, CAN ID, etc).
 
-An exception is applied to the single _broadcast subject_ that takes the highest subject-ID: deduplication is not required on it to improve scalability; the session layer accepts occasional message duplication on this subject. This exception is due to the fact that all nodes participate in the broadcast subject, which may put strain on the smaller nodes.
+An exception is applied to the single _broadcast subject_ that takes the highest subject-ID, and to the subjects of the gossip shards: deduplication is not required on them to improve scalability; the session layer accepts occasional message duplication there. This exception is due to the fact that all nodes participate in the broadcast subject, which may put strain on the smaller nodes.
 
 The transport layer supports messages of arbitrary size, providing _segmentation_/_reassembly_ transparently to the higher layers. In high-reliability applications, redundant transport interfaces with transparent failover may be used.
 
 The transport layer guarantees message integrity; messages are either delivered intact or not delivered.
 
 The transport layer _does not_ provide message ordering recovery or reliable delivery (messages may arrive out of order or may not arrive at all).
+
+Each message is given to the transport layer with a transmission deadline. Once it is over, the message should be dropped instead of being sent late, e.g., after an interface was disconnected for a while. The session layer depends on this to recognize duplicates, as it has to assume some longest transit time; see [Retransmissions](#retransmissions).
 
 The transport layer provides network participant discovery as a side effect of joining the broadcast subject.
 
@@ -34,6 +36,22 @@ The transport delivers deduplicated messages, but duplication due to retransmiss
 The session layer is designed to be mostly invariant to the delivery method used: multicast, unicast, or broadcast. This allows senders to choose the preferred delivery method ad-hoc. Therefore, the maximum message size accepted via unicast must be no less than via multicast.
 
 The reliable delivery logic is built on the assumption that any given message may be sent either in reliable mode (requiring recipients to acknowledge) or in best-effort mode. Once a message is sent in either mode, it may no longer be transmitted again in a different mode. This assumption is valid for any practical application and slightly simplifies the construction of the reliable delivery machinery. Indeed, the library itself does not even provide an interface that would allow the application to transmit a message again using a different mode: once a message is sent, the tag is incremented, meaning that any subsequent transmissions will be seen by the network as separate messages, thus ensuring that the application cannot violate the assumption.
+
+### Design principles
+
+These principles are behind most of the decisions below. Solutions that disregard them have been considered and rejected.
+
+- **Nodes assume as little as possible about each other.** They may run different software with different settings, e.g., timeouts and memory limits. If a node depends on something that only the other one knows, then the other one has to say so. Consequently, a node does not try to anticipate the restrictions of others either.
+- **No guessing by means of thresholds and timeouts.** A threshold is wrong for some applications no matter what the value is, and a longer timeout only makes the same problem appear later. Where chance is involved, an undesirable outcome must be practically impossible; the benchmark is a probability well below $10^{-13}$ per event.
+- **Guarantees are limited to the lifetimes of their participants.** What a subscriber is guaranteed begins when it is created and ends when it is destroyed, and likewise for publishers, requests, and nodes. For example, a message that was delivered before a restart of the node may be delivered again; this is not a duplicate. Likewise, a subscriber is not guaranteed to receive what was published before it was created.
+- **One guarantee must not defeat another.** In particular, a message must not be dropped merely because it could be a duplicate, as retransmissions exist for a reason.
+- **Uncertainty about duplicates is not passed on to the application.** The application cannot resolve it, and this would mix the delivery of messages with its logic.
+- **Logarithmic complexity at most in whatever the network controls,** such as the number of remotes or topics. Linear complexity is only acceptable in what the local application controls. Exceptions need a good reason; e.g., a reliable publication has to keep track of every known subscriber, each of which replies anyway.
+- **Memory matters as much as complexity.** A state is only created once there is something to remember, and it is released as soon as possible.
+- **The headers are small and have a fixed size.** Those of messages always include the gossip, so there is only room for coarse values of anything else.
+- **The application is trusted to choose sensible parameters.** The library does not impose limits of its own to prevent a bad configuration.
+- **The session layer is not aware of specific transports.** Any peculiarities, such as compatibility with other protocols, are up to the transport layer, which has to present them like everything else, including headers with consistent tags.
+- **Simplicity takes precedence over contrived scenarios.** These are listed in `LIMITS.md` instead.
 
 ### Subject-ID ranges
 
@@ -130,7 +148,7 @@ typedef enum
     header_rsp_be   = 4,    ///< Best-effort response with user payload. Requires no acknowledgement.
     header_rsp_rel  = 5,    ///< Reliable response with user payload. Requires acknowledgement.
     header_rsp_ack  = 6,    ///< Acknowledgement of a reliable response. No payload.
-    header_rsp_nack = 7,    ///< Negative acknowledgement of a reliable message or response. No payload.
+    header_rsp_nack = 7,    ///< Negative acknowledgement of a reliable response. No payload.
     header_gossip   = 8,    ///< Topic allocation CRDT gossip. No payload.
     header_scout    = 9,    ///< Discovery scout. No payload.
     // Rest reserved for future use.
@@ -149,15 +167,19 @@ Each message carries its own _inline_ CRDT gossip state, which allows instant co
 
 The message tags must be unique across reboots to avoid misattribution; for that, they are randomly initialized and incremented with every published message to enable ordering reconstruction and loss detection. Message tags can be initialized using PRNG with a good seed; the API docs provide examples how this could be achieved (easily) on an embedded system without a hardware TRNG. It follows that tags wrap around.
 
-The counter is created together with the topic on the publishing node and is shared by all publishers of this node on the topic. The _seqno_ of a message is the number of messages that the node has published on the topic before it, i.e., the difference between the tag of the message and the initial tag. The remotes do not know the initial tag, so each message carries the logarithm of its seqno, which tells them approximately how many messages precede it; it is zero only in the very first message. The value is the same in all retransmissions of the message.
+The counter is created together with the topic on the publishing node and is shared by all publishers of this node on the topic. This is the beginning of a _session_, which ends when the topic is removed or the node restarts. The _seqno_ of a message is the number of messages that the node has published on the topic before it, i.e., the difference between the tag of the message and the initial tag. The remotes do not know the initial tag, so each message carries the logarithm of its seqno, which tells them approximately how many messages precede it; it is zero only in the very first message. The value is the same in all retransmissions of the message.
 
-`log_timeout` tells for how long the publisher may still transmit what it has published so far, so that the subscribers know for how long they have to remember what they have accepted. It is computed anew for every transmission, and it covers all messages that the node has published on the topic, regardless of their outcome, instead of only the one that carries it, because the subscribers also have to know when no older message can arrive anymore. This includes best-effort messages, which are not retransmitted but may wait in the transmission queue until their deadline. The remaining time is less than $2^{\text{log\textunderscore{}timeout}+1}$ seconds, unless the value is saturated.
+`log_timeout` tells for how long the publisher may still transmit what it has published so far, so that the subscribers know for how long they have to remember what they have accepted. It is computed anew for every transmission, and it covers all messages that the node has published on the topic, regardless of their outcome, instead of only the one that carries it, because the subscribers also have to know when no older message can arrive anymore. This includes best-effort messages, which are not retransmitted but may wait in the transmission queue until their deadline. The remaining time is less than $2^{\text{log\textunderscore{}timeout}+1}$ seconds, unless the value is saturated. It is a duration rather than a point in time because the clocks of the nodes are not synchronized.
 
-`log_backlog` tells the distance to the oldest pending reliable message on the topic, so that the subscribers can forget everything before it early; any older reliable message that arrives nonetheless is refused. The distance is the difference between the tags of this message and that one, or zero if there is none. It is less than $2^{2 \times \text{log\textunderscore{}backlog}+8}$, unless it is capped; the scale is coarse because the subscribers are expected to release memory in blocks.
+`log_backlog` tells the distance to the oldest pending reliable message on the topic, so that the subscribers can forget everything before it early; any older reliable message that arrives nonetheless is refused. The distance is the difference between the tags of this message and that one, or zero if there is none. It is less than $2^{2 \times \text{log\textunderscore{}backlog}+8}$, unless it is capped; the scale is coarse because the subscribers are expected to release memory in blocks, and because messages that are merely delayed a little by the network must not be refused.
+
+Both are needed: `log_backlog` lets the subscribers release memory while the publisher is active, and `log_timeout` does so after it has become silent. A single bit that tells if anything is pending would not be enough because there is always something pending on a busy topic.
+
+All of these values are rounded, so the subscribers have to assume the worst case, i.e., the longest time and the largest distance. The largest values have no special meaning, so whatever exceeds them is not covered; see `LIMITS.md`.
 
 ```bash
 uint8  type
-uint6  log_seqno        # floor(log2(seqno+1))
+uint6  log_seqno        # floor(log2(seqno+1)), at most 48.
 uint4  log_timeout      # floor(log2(remaining time in seconds, rounded up, at least 1)), saturated.
 uint3  log_backlog      # min(7, max(0, floor(log2(distance))-6)/2) with integer division; 0 if the distance is 0.
 void3
@@ -260,7 +282,9 @@ Currently, the name has to be non-empty. Empty-name scouts are reserved for futu
 
 A reliable message or response is retransmitted until it is acknowledged, or until there is no time left for another attempt before the deadline. The acknowledgement may be lost as well, so the receiver has to keep a log of what it has accepted in order to recognize duplicates.
 
-The guiding principle is that nodes should assume as little as possible about each other. A receiver cannot know for how long a retransmission may still arrive. If it guesses, it either forgets too early, so the same message is delivered twice, or it has to refuse whatever it is not sure about, so messages are lost. Therefore, publishers state what their subscribers would otherwise have to guess: how many messages they have published, for how long they may still transmit them, and which ones are finished; see the headers above. With this information, nothing is forgotten before it is safe, so what is not in the log is always new. A message is delivered once, or it is not acknowledged.
+Retransmissions are not an exception, even if the network is perfect: the first transmission is often lost because the subscriber has not joined the topic yet, or because it takes longer than the first interval between the attempts. This is also why it is acceptable that the allocation of topics takes a while to converge: a topic can be used at once, and whatever must be delivered can be sent reliably.
+
+A receiver cannot know for how long a retransmission may still arrive. If it guesses, it either forgets too early, so the same message is delivered twice, or it has to refuse whatever it is not sure about, so messages are lost. Therefore, publishers state what their subscribers would otherwise have to guess: how many messages they have published, for how long they may still transmit them, and which ones are finished; see the headers above. With this information, nothing is forgotten before it is safe, so a message that is neither finished nor in the log is always new. A message is delivered once, or it is not acknowledged.
 
 The interval between the attempts grows exponentially, but not beyond a limit. Without it, the last attempt could take place long before the deadline, so the message would be lost if the remote becomes reachable again later than that. The limit also bounds the delay after the remote becomes reachable again. The price is more useless traffic while it is not. An attempt is aborted when the next one is due, so the limit also bounds the time that a message may take to transmit, except for the last attempt, which can take all of the remaining time; this is why there is no single value that fits every application, and the limit can be changed per node and per publisher.
 
@@ -268,31 +292,47 @@ The interval between the attempts grows exponentially, but not beyond a limit. W
 
 The log is a set of numbers, such as the tags of messages. It grows on demand: a small bitmap block is allocated for each group of adjacent numbers once one of them is accepted. A group does not need a block of its own anymore if all of its numbers are accepted. Hence, as long as there are no gaps, the last block moves along with the newest number, and the log does not grow regardless of how many messages are received. After a temporary loss of connectivity, the messages that were published in the meantime and those that are published afterward arrive at the same time, so the log grows in proportion to the number of pending messages until all of them are received.
 
-There is no limit on the size of the log because it is known when each block can be released: when its messages are finished, or when the announced time is over. When the sender stops transmitting, there may still be copies in transit. The longest transit time is the only thing that the receiver has to assume, so it is configurable.
+It is known when each block can be released: when its messages are finished, or when the announced time is over. Each block is kept until the latest time that was announced by the messages recorded in it, including their repeated copies, because more of them may follow. When the sender stops transmitting, there may still be copies in transit. The longest transit time is the only thing that the receiver has to assume, so it is configurable.
 
-If there is no memory for another block, the message is ignored, so it will be retransmitted, and there may be enough memory by then.
+The memory is allocated before the message is delivered. If there is none, the message is ignored, so it will be retransmitted, and there may be enough memory by then. A lack of memory is not a normal occurrence but a fault, where the system keeps operating in a degraded mode: fewer messages are accepted, but none are delivered twice. Hence, nothing is removed from the log to make room.
 
-The number of remotes and the gaps in the log are controlled by the network, so the processing time of a message must not depend on them more than logarithmically. Therefore, the logs and their blocks are kept in search trees, and the cleanup is spread over many messages, each of which only releases a few blocks. Linear complexity is only acceptable in what the local application controls, such as the number of its subscribers.
+A reliable message that is not accepted by any subscriber is not recorded, otherwise its retransmission would be acknowledged without having been delivered.
+
+The number of remotes and the gaps in the log are controlled by the network. Therefore, the logs and their blocks are kept in search trees, and the cleanup is done in small steps, both when messages arrive and in the event loop.
 
 #### Messages
 
-A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, the time when it expires, and what is known about the first tag of the publisher. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new. They leave gaps in the log between the reliable ones, but these are closed if there is a block for them already.
+A node keeps one state per remote publisher and topic, shared by all of its subscribers. It consists of the log, which messages are finished, what is known about the first tag of the publisher, and the time when the state expires, which is the latest of all announced times. All messages update this state in the same way, regardless of whether they are reliable or if they are accepted, because each one carries the same information about its publisher. Best-effort messages are never retransmitted, so they are always new. They leave gaps in the log between the reliable ones, but these are closed if there is a block for them already.
 
-The state is only created once there is something to remember, which is when the first reliable message arrives, unless there are ordered subscribers. Hence, topics that are only used for best-effort messages do not need any. It does not matter if reliable messages appear later: whatever preceded them was either best-effort or not accepted, so none of it can be a duplicate. If there are no more reliable messages, the blocks of the log expire.
+A reliable message is acknowledged as soon as one of the subscribers of the node has accepted it. The others do not get another chance.
 
-A publisher that has restarted starts with an unrelated tag, because the tags are initialized randomly. Each message tells approximately how many others precede it, which gives a range for the first tag. Every message narrows this range down. If there is no overlap, the message belongs to another session, so the state is replaced with a new one. No timeouts are involved, and since the tags are 64 bits wide, a restart practically cannot go unnoticed.
+Finished messages are refused even if they are not in the log, because it may no longer cover them, so a late copy could not be told from a new message. This does not defeat any guarantee because the publisher no longer waits for them. It is also why the state is kept for longer than the blocks of the log.
 
-Ordered subscribers depend on the same state. Each of them only adds a buffer for the messages that have arrived too early, and the last tag that it has delivered. The state is kept for longer by the reordering window because messages may be held for that long. If the state is replaced, the messages in the buffer are delivered before those of the new session. If the range shows that nothing precedes a message, it is delivered at once; otherwise, a subscriber that has just joined cannot know if the first message that it receives has overtaken others.
+The state is only created once there is something to remember, which is when the first reliable message is accepted, unless there are ordered subscribers. Hence, topics that are only used for best-effort messages do not need any. It does not matter if reliable messages appear later: whatever preceded them was either best-effort or not accepted, so none of it can be a duplicate. If there are no more reliable messages, the blocks of the log expire.
+
+A publisher that has restarted starts with an unrelated tag, because the tags are initialized randomly. Each message tells approximately how many others precede it, which gives a range for the first tag. Every message narrows this range down. If there is no overlap, the message belongs to another session, so the state is replaced with a new one. No timeouts are involved, and since the tags are 64 bits wide, a restart practically cannot go unnoticed. The range is the widest if a subscriber joins a topic on which many messages have been published already, so the probability of missing a restart may exceed the benchmark given above for a while. This is accepted because it is still very low.
+
+Ordered subscribers depend on the same state. Each of them only adds a buffer for the messages that have arrived too early, and the last tag that it has delivered. The state is kept for longer by the reordering window because messages may be held for that long. If the state is replaced, the messages in the buffer are delivered before those of the new session. If the range shows that nothing precedes a message, it is delivered at once; otherwise, it is held for the reordering window because it may have overtaken others. This happens if the subscriber has just joined, and again if the publisher was silent for so long that its state has expired.
+
+Ordered subscribers refuse whatever is older than the last message that they have delivered. Hence, a retransmission can only fill a gap until the subscriber moves past it, which happens when the reordering window expires, or when many newer messages arrive because only a few are held. A longer window recovers more losses at the expense of latency, but not at high message rates.
 
 A message that is still in transit while its publisher restarts may arrive after those of the new session, so it replaces their state.
 
 If there are no subscribers anymore, the log is only used to acknowledge the retransmissions of the messages that were accepted earlier, because a publisher that is still waiting must not be told that they were rejected. The messages that arrive then do not affect its expiration, because the topic cannot be removed until then.
 
-The publisher does not give up on a message until the deadline because it does not know if it can still be delivered. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes losses.
+#### Publishers
+
+A publisher learns its subscribers from their acknowledgements. A message is complete once every subscriber that was known when it was published has replied, and at least one of them has accepted it. If none was known, then the first acknowledgement is enough. At the deadline, one acknowledgement is enough as well, because the message has been delivered to someone.
+
+Retransmissions are sent to everyone because there may be new subscribers. Only if a single known subscriber is left, they are sent directly to it, in order not to bother the others.
+
+A subscriber that misses several messages in a row, or that sends a negative acknowledgement, is forgotten until it acknowledges something again. Otherwise, every message would remain pending until its deadline because of subscribers that are gone.
+
+The publisher does not give up on a message until the deadline because it does not know if it can still be delivered, nor how much its subscribers can remember. Giving up earlier would also make it consider the subscribers unreachable too early, such that it would stop waiting for them, which causes losses.
 
 #### Responses
 
-Each response is announced on its own, so there is nothing else to know about the server. Therefore, the log of responses has no sessions, and each block expires independently; otherwise, the log of a long stream would grow for as long as some of the responses are missing. Most requests have only one response per server, so the first responses to the requests that were sent one after another share a block.
+Each response is announced on its own, so there is nothing else to know about the server. Therefore, the log of responses has no sessions. Servers do not tell which responses are finished either, so a block is only released when its announced time is over. This is why each block expires on its own; otherwise, the log of a long stream would grow for as long as some of the responses are missing. Most requests have only one response per server, so the first responses to the requests that were sent one after another share a block.
 
 A client replies to a reliable response as follows:
 
@@ -303,6 +343,18 @@ A client replies to a reliable response as follows:
 In the latter case, a NACK would end a stream that is still needed, whereas silence only causes another retry.
 
 The log does not depend on the request. If the client leaves right after it has accepted a response and the acknowledgement is lost, the next copy is acknowledged as well, so the server is not misled. For anything else, be it a new response or a retry, the client sends a NACK, so the server finds out immediately that it can stop.
+
+#### Rejected alternatives
+
+- **A log that forgets its oldest entries to make room for new ones.** What has been removed cannot be told from what has never arrived, so messages are either lost or delivered twice, depending on how many newer ones there are. After a loss of connectivity, this affects most of the pending messages. If the log has to be bounded, e.g., on safety-critical nodes, then reaching the limit is the same kind of fault as the lack of memory, so new messages have to be refused.
+- **A fixed lifetime of the log, or a small record of the discarded ones that is kept for longer.** Any time that does not follow from what the publisher has announced is too short for some deadlines.
+- **Ranges of accepted numbers instead of bitmaps.** After a loss of connectivity, the pending messages arrive in a random order, so there would be almost as many ranges as messages.
+- **A flag that tells retransmissions from first transmissions.** It does not tell if the message has been received before, as the first transmission is often lost.
+- **Delivery policies** that let the subscriber choose between _at most once_ and _at least once_, and a mark for potential duplicates. The former drops messages that are not duplicates, e.g., the first ones on a new topic, so there is no point in reliable delivery. The latter burdens the application: if it ignores a marked message, then the publisher has been told that the message is delivered although it is not. This does not concern subscribers that tolerate duplicates and could do without the log.
+- **Recognizing a restart of the publisher by the distance between the tags.** An old retransmission looks the same. A threshold limits either the message rate or the deadline.
+- **Session identifiers.** There is only room for a few bits in the header, so a restart would go unnoticed too often. The number of preceding messages serves the same purpose, it is much more reliable, and it also tells a new subscriber if it has missed any messages.
+- **Asking an unknown publisher before its message is accepted.** This takes additional traffic and time, and it has to be done by every subscriber.
+- **Keeping the logs of several sessions of a publisher side by side.** They pile up if a publisher keeps restarting, and a message may match more than one of them.
 
 ### CRDT gossips
 
@@ -338,7 +390,8 @@ subscription can match multiple topics, and a single topic may match multiple su
 The library introduces dynamically allocated coupling objects that link a topic with the matching subscribers.
 Also, the library has to manage the lifetime of subscriptions created automatically on a pattern match;
 such subscriptions and their topics are called "implicit" and they expire automatically when there is no
-activity for a certain large predefined timeout.
+activity for a certain large predefined timeout. The timeout is not configurable because it follows from the interval
+between the gossips, which is a protocol constant.
 A topic also becomes implicit once it has neither local publishers nor verbatim subscribers left. The timeout is counted
 anew from that moment in case the topic is advertised or subscribed to again soon. The logs belong to the topic, so it is
 also kept for as long as any of them is needed. Unless there is a matching pattern subscriber, network activity does not

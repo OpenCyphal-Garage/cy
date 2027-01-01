@@ -15,6 +15,7 @@ inconsistent than a simpler alternative that serves the user at least as well.
 | C5 | Failed scouts are only retried when subscribing again | Low | Implement, disputed | Deferred |
 | D1 | Late messages from before a restart of the publisher replace the state of the new session | Low | To be discussed | Deferred |
 | D2 | Subscribers that tolerate duplicates cannot do without the log | Low | To be discussed | Deferred |
+| D3 | The memory for the reception states is not bounded explicitly | Low | To be discussed | Deferred |
 
 Dependencies: C1c together with C2. C5 also applies to PyCyphal.
 
@@ -110,3 +111,19 @@ arrives, including the repeated ones, and no state is kept.
 - Ordered subscribers always need the state.
 - If the application unsubscribes, the messages that it has accepted before can no longer be acknowledged again, so the
   publisher may be told that they are not delivered.
+
+### D3. The memory for the reception states is not bounded explicitly
+
+The logs of accepted messages and responses grow on demand, and only the heap limits their size. Safety-critical nodes
+need an explicit bound because the standards for such software require that the resource consumption of each component is
+bounded.
+
+Proposal: a configurable limit, expressed either as the amount of memory or as the number of objects.
+
+- Reaching the limit is not a normal occurrence. It means that the system is operating under a fault in a degraded mode,
+  so the limit has to be chosen for the worst case that the system is designed for, e.g., the longest loss of
+  connectivity at the highest message rate, and not for normal operation.
+- The behavior should be the same as if there was no memory: new messages are refused until there is enough room again,
+  so that they can be retransmitted, and the error is reported via the diagnostics. Old entries must not be removed,
+  otherwise the messages that are accepted already could be delivered twice; see "Rejected alternatives" in
+  `model/DESIGN.md`.
