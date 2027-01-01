@@ -733,7 +733,7 @@ void test_api_rpc_e2e_r05_reliable_response_ack_and_duplicate_ack()
     cleanup_case(net, now, { request }, { server_sub }, { client });
 }
 
-void test_api_rpc_e2e_r06_old_response_is_ignored_and_unknown_is_nacked()
+void test_api_rpc_e2e_r06_old_response_is_accepted_and_unknown_is_nacked()
 {
     e2e::sim_net_t net{};
     TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
@@ -778,8 +778,9 @@ void test_api_rpc_e2e_r06_old_response_is_ignored_and_unknown_is_nacked()
                          std::vector<unsigned char>(payload.begin(), payload.end()),
                          now + 2);
     controls = response_controls_since(net, before_b);
-    TEST_ASSERT_EQUAL_size_t(0U, controls.size());
-    TEST_ASSERT_EQUAL_UINT64(1U, cy_response_count(request)); // Not delivered either.
+    TEST_ASSERT_EQUAL_size_t(1U, controls.size());
+    TEST_ASSERT_EQUAL_UINT8(header_rsp_ack, controls.at(0).header_type);
+    TEST_ASSERT_EQUAL_UINT64(2U, cy_response_count(request));
 
     const std::size_t before_c = e2e::sim_net_captures(net).size();
     inject_response_wire(net,
@@ -794,29 +795,31 @@ void test_api_rpc_e2e_r06_old_response_is_ignored_and_unknown_is_nacked()
     TEST_ASSERT_EQUAL_size_t(1U, controls.size());
     TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, controls.at(0).header_type);
 
-    // The same old response is NACKed once the request is gone.
+    // Once the request is gone, only the responses that were accepted before are ACKed.
     cy_future_destroy(request);
-    const std::size_t before_d = e2e::sim_net_captures(net).size();
-    inject_response_wire(net,
-                         header_rsp_rel,
-                         0x36U,
-                         0U,
-                         req_wire.topic_hash,
-                         req_wire.tag,
-                         std::vector<unsigned char>(payload.begin(), payload.end()),
-                         now + 4);
-    controls = response_controls_since(net, before_d);
-    TEST_ASSERT_EQUAL_size_t(1U, controls.size());
-    TEST_ASSERT_EQUAL_UINT8(header_rsp_nack, controls.at(0).header_type);
+    for (const std::uint64_t seqno : { 0U, 1U, 9'999U, 10'000U, 10'001U }) {
+        const std::size_t before_d = e2e::sim_net_captures(net).size();
+        inject_response_wire(net,
+                             header_rsp_rel,
+                             0x36U,
+                             seqno,
+                             req_wire.topic_hash,
+                             req_wire.tag,
+                             std::vector<unsigned char>(payload.begin(), payload.end()),
+                             now + 4);
+        controls = response_controls_since(net, before_d);
+        TEST_ASSERT_EQUAL_size_t(1U, controls.size());
+        TEST_ASSERT_EQUAL_UINT8(((seqno == 0U) || (seqno == 10'000U)) ? header_rsp_ack : header_rsp_nack,
+                                controls.at(0).header_type);
+    }
 
     cleanup_case(net, now, {}, { server_sub }, { client });
 }
 
-// The server must be able to tell a client that is gone from one that cannot accept a late retransmission.
-// The first response arrives after so many newer ones that the client no longer remembers whether it was accepted.
-void test_api_rpc_e2e_r31_late_response_does_not_end_the_stream()
+// The first response arrives after many newer ones. It must be delivered, and the stream must go on.
+void test_api_rpc_e2e_r31_late_response_is_delivered()
 {
-    constexpr std::size_t   response_count  = 2'000U; // Must exceed the log of the client.
+    constexpr std::size_t   response_count  = 2'000U;
     constexpr cy_us_t       stream_deadline = 2'000'000;
     const e2e::fault_plan_t lost            = [] {
         e2e::fault_plan_t out{}; // The first transmission is lost; the retry arrives after all others.
@@ -860,11 +863,8 @@ void test_api_rpc_e2e_r31_late_response_does_not_end_the_stream()
         }
 
         TEST_ASSERT_TRUE(e2e::wait_all_futures(net, now, futures, stream_deadline * 2, step_us));
-        TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(futures.at(0)));
-        for (std::size_t i = 1U; i < response_count; i++) {
-            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(futures.at(i)));
-        }
-        TEST_ASSERT_EQUAL_UINT64(response_count - 1U, cy_response_count(request));
+        e2e::assert_future_error(futures, CY_OK);
+        TEST_ASSERT_EQUAL_UINT64(response_count, cy_response_count(request));
 
         // The stream goes on until the client actually leaves.
         futures.push_back(cy_respond_reliable(&server.breadcrumb, now + respond_deadline, msg));
@@ -928,7 +928,8 @@ void check_response_retransmission_interval_limit(const cy_us_t baseline,
         e2e::set_now(net, now);
         cy_future_t* const fut = cy_respond_reliable(&server.breadcrumb, start + deadline, msg);
         TEST_ASSERT_NOT_NULL(fut);
-        cy_ack_timeout_default_set(e2e::sim_net_cy(net, e2e::sim_node_b), 1, INT64_MAX); // No effect on pending ones.
+        cy_ack_timeout_default_set(
+          e2e::sim_net_cy(net, e2e::sim_node_b), 1, 1'000'000'000'000); // No effect on pending ones.
         const auto advance_to = [&](const cy_us_t t) {
             now = t;
             TEST_ASSERT_EQUAL_INT(CY_OK, e2e::drive_round(net, now, now));
@@ -1107,7 +1108,7 @@ void test_api_rpc_e2e_r34_slow_response_does_not_trip_liveness()
 // r07/r14 both open with seqno 5, so neither reaches the single-responder/seqno-0 shape that a client sees in
 // practice. This is the black-box counterpart: after the future is destroyed, the retained state must still ACK
 // the exact response it accepted, and NACK a different seqno or a different responder.
-void test_api_rpc_e2e_r29_retained_solo_ack_and_nack()
+void test_api_rpc_e2e_r29_retained_first_response_ack_and_nack()
 {
     e2e::sim_net_t net{};
     TEST_ASSERT_EQUAL_INT(CY_OK, e2e::sim_net_init(net));
@@ -1126,7 +1127,6 @@ void test_api_rpc_e2e_r29_retained_solo_ack_and_nack()
     const auto                       payload  = e2e::app_payload_pack(929U, 1U);
     const std::vector<unsigned char> body(payload.begin(), payload.end());
 
-    // First reliable response carries seqno 0 -- the inlined single-responder shape.
     inject_response_wire(net, header_rsp_rel, 0x60U, 0U, req_wire.topic_hash, req_wire.tag, body, now + 1);
     const cy_response_t first = cy_response_move(request);
     TEST_ASSERT_NOT_NULL(first.message.content);
@@ -2513,13 +2513,13 @@ int main()
     RUN_TEST(test_api_rpc_e2e_r03_stream_overwrite_latest_wins);
     RUN_TEST(test_api_rpc_e2e_r04_failure_then_late_success_transition);
     RUN_TEST(test_api_rpc_e2e_r05_reliable_response_ack_and_duplicate_ack);
-    RUN_TEST(test_api_rpc_e2e_r06_old_response_is_ignored_and_unknown_is_nacked);
-    RUN_TEST(test_api_rpc_e2e_r31_late_response_does_not_end_the_stream);
+    RUN_TEST(test_api_rpc_e2e_r06_old_response_is_accepted_and_unknown_is_nacked);
+    RUN_TEST(test_api_rpc_e2e_r31_late_response_is_delivered);
     RUN_TEST(test_api_rpc_e2e_r32_response_retransmission_interval_is_limited);
     RUN_TEST(test_api_rpc_e2e_r35_single_response_attempt_is_not_aborted_early);
     RUN_TEST(test_api_rpc_e2e_r33_slow_response_is_acked_in_time);
     RUN_TEST(test_api_rpc_e2e_r34_slow_response_does_not_trip_liveness);
-    RUN_TEST(test_api_rpc_e2e_r29_retained_solo_ack_and_nack);
+    RUN_TEST(test_api_rpc_e2e_r29_retained_first_response_ack_and_nack);
     RUN_TEST(test_api_rpc_e2e_r30_retained_ack_outlives_long_lived_client);
     RUN_TEST(test_api_rpc_e2e_r07_retained_ack_seen_nack_unseen);
     RUN_TEST(test_api_rpc_e2e_r08_multicast_response_is_rejected);

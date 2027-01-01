@@ -547,25 +547,37 @@ static void test_publish_future_on_ack_marks_success_when_last_association_resol
     TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&fixture.heap));
 }
 
-static void test_on_message_ack_stale_seqno_lag_ignored(void)
+// The age of the message does not matter, but it must have been published.
+static void test_on_message_ack_any_published_tag_is_accepted(void)
 {
-    fixture_t fixture;
-    fixture_init(&fixture);
-
-    cy_topic_t topic;
-    memset(&topic, 0, sizeof(topic));
-    topic.cy               = &fixture.cy;
-    topic.pub_tag_baseline = UINT64_C(1000);
-    topic.pub_seqno        = SESSION_COUNTER_MAX_BACKWARD_LAG + 2U;
-
-    const cy_lane_t lane = { .id = 42U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    on_message_ack(&fixture.cy, &topic, UINT64_C(1001), 0, true, lane);
-
-    TEST_ASSERT_EQUAL_size_t(0U, topic.assoc_count);
-    TEST_ASSERT_NULL(topic.assoc_by_remote_id);
-    TEST_ASSERT_EQUAL_size_t(0U, fixture.async_error_count);
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&fixture.heap));
-    TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&fixture.heap));
+    static const uint64_t baselines[] = { 1000U, UINT64_MAX - 1000U };
+    static const uint64_t count       = UINT64_C(1) << 40U;
+    for (size_t i = 0U; i < 2U; i++) {
+        const uint64_t base   = baselines[i];
+        const uint64_t good[] = { base, base + 1U, base + 5000U, base + (count / 2U), base + count - 1U };
+        const uint64_t bad[]  = { base - 1U, base + count, base + (count * 2U), base - count };
+        fixture_t      fixture;
+        fixture_init(&fixture);
+        cy_topic_t topic;
+        memset(&topic, 0, sizeof(topic));
+        topic.cy               = &fixture.cy;
+        topic.pub_tag_baseline = base;
+        topic.pub_seqno        = count;
+        for (uint64_t k = 0U; k < 4U; k++) {
+            on_message_ack(&fixture.cy, &topic, bad[k], 0, true, (cy_lane_t){ .id = 100U + k });
+            TEST_ASSERT_NULL(topic.assoc_by_remote_id);
+        }
+        for (uint64_t k = 0U; k < 5U; k++) {
+            on_message_ack(&fixture.cy, &topic, good[k], 0, true, (cy_lane_t){ .id = k });
+            TEST_ASSERT_EQUAL_size_t(k + 1U, topic.assoc_count);
+        }
+        while (topic.assoc_by_remote_id != NULL) {
+            association_forget(&topic, (association_t*)topic.assoc_by_remote_id);
+        }
+        TEST_ASSERT_EQUAL_size_t(0U, fixture.async_error_count);
+        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_fragments(&fixture.heap));
+        TEST_ASSERT_EQUAL_size_t(0U, guarded_heap_allocated_bytes(&fixture.heap));
+    }
 }
 
 static void test_on_message_ack_allocation_failure_reports_async_error(void)
@@ -721,7 +733,7 @@ static void test_send_message_ack_error_path(void)
     topic.cy = &fixture.cy;
 
     const cy_lane_t lane = { .id = 45U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, &topic, lane, UINT64_C(1), UINT64_C(2), true);
+    send_message_ack(&topic, lane, UINT64_C(1), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(1U, fixture.async_error_count);
@@ -736,8 +748,9 @@ static void test_send_message_ack_success_path(void)
     fixture_t fixture;
     fixture_init(&fixture);
 
-    const cy_lane_t lane = { .id = 46U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, NULL, lane, UINT64_C(3), UINT64_C(4), true);
+    cy_topic_t      topic = { .cy = &fixture.cy, .hash = UINT64_C(4) };
+    const cy_lane_t lane  = { .id = 46U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    send_message_ack(&topic, lane, UINT64_C(3), true);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -754,8 +767,9 @@ static void test_send_message_nack_success_path(void)
     fixture_t fixture;
     fixture_init(&fixture);
 
-    const cy_lane_t lane = { .id = 47U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
-    send_message_ack(&fixture.cy, NULL, lane, UINT64_C(5), UINT64_C(6), false);
+    cy_topic_t      topic = { .cy = &fixture.cy, .hash = UINT64_C(6) };
+    const cy_lane_t lane  = { .id = 47U, .ctx = { { 0 } }, .prio = cy_prio_nominal };
+    send_message_ack(&topic, lane, UINT64_C(5), false);
 
     TEST_ASSERT_EQUAL_size_t(1U, fixture.unicast_send_count);
     TEST_ASSERT_EQUAL_size_t(HEADER_BYTES, fixture.last_unicast_size);
@@ -930,7 +944,7 @@ int main(void)
     RUN_TEST(test_publish_future_on_ack_unknown_then_duplicate);
     RUN_TEST(test_publish_future_on_nack_does_not_mark_success);
     RUN_TEST(test_publish_future_on_ack_marks_success_when_last_association_resolved);
-    RUN_TEST(test_on_message_ack_stale_seqno_lag_ignored);
+    RUN_TEST(test_on_message_ack_any_published_tag_is_accepted);
     RUN_TEST(test_on_message_ack_allocation_failure_reports_async_error);
     RUN_TEST(test_on_message_ack_older_than_witness_keeps_witness);
     RUN_TEST(test_on_message_nack_unassociated_does_not_create_association);

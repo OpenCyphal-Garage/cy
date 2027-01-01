@@ -266,7 +266,7 @@ static void test_lifecycle_decouple_and_retire(void)
     fixture_advance_to(&fix, fix.now + 1);
     TEST_ASSERT_EQUAL_size_t(0U, count_couplings(topic));
     TEST_ASSERT_NULL(topic->sub_reader);
-    TEST_ASSERT_FALSE(is_implicit(topic));
+    TEST_ASSERT_FALSE(topic->implicit);
     const byte_t payload[4] = { 1, 2, 3, 4 };
     TEST_ASSERT_EQUAL_UINT8(CY_OK,
                             cy_publish(pub, fix.now + MEGA, (cy_bytes_t){ .size = sizeof(payload), .data = payload }));
@@ -276,8 +276,8 @@ static void test_lifecycle_decouple_and_retire(void)
     TEST_ASSERT_EQUAL_size_t(1U, count_couplings(topic));
 
     cy_unadvertise(pub);
-    TEST_ASSERT_TRUE(is_implicit(topic));
-    fix.now += SESSION_LIFETIME_us + MEGA;
+    TEST_ASSERT_TRUE(topic->implicit);
+    fix.now += IMPLICIT_TOPIC_TIMEOUT_us + MEGA;
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(fix.cy));
     TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(fix.cy));
     TEST_ASSERT_NULL(cy_topic_find_by_name(fix.cy, cy_str("l/a")));

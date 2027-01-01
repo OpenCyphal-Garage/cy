@@ -884,8 +884,7 @@ static void test_topic_new_pinned_starts_implicit_and_not_gossiped(void)
       fixture_make_topic(&fix, "topic/new/pinned/implicit", pinned_hash, EVICTIONS_PINNED_MIN, LAGE_MIN);
     TEST_ASSERT_TRUE(is_pinned(topic->evictions));
     TEST_ASSERT_TRUE(topic_validate_is_implicit(topic));
-    TEST_ASSERT_TRUE(is_implicit(topic));
-    TEST_ASSERT_TRUE(fix.cy->list_implicit.head == &topic->list_implicit);
+    TEST_ASSERT_TRUE(topic->implicit);
     TEST_ASSERT_NULL(topic_find_by_subject_id(fix.cy, (uint32_t)pinned_hash));
     // Pinned topics now participate in gossip; topic_allocate schedules urgent gossip during topic_new.
     TEST_ASSERT_TRUE(olga_is_pending(&fix.cy->olga, &topic->gossip_event));
@@ -903,12 +902,12 @@ static void test_pinned_topic_sync_implicit_transitions_without_gossip(void)
     cy_topic_t* const topic =
       fixture_make_topic(&fix, "topic/pinned/sync", UINT64_C(0x121), EVICTIONS_PINNED_MIN, LAGE_MIN);
     TEST_ASSERT_TRUE(is_pinned(topic->evictions));
-    TEST_ASSERT_TRUE(is_implicit(topic));
+    TEST_ASSERT_TRUE(topic->implicit);
 
     topic->pub_count = 1U;
     topic_sync_implicit(topic);
     TEST_ASSERT_FALSE(topic_validate_is_implicit(topic));
-    TEST_ASSERT_FALSE(is_implicit(topic));
+    TEST_ASSERT_FALSE(topic->implicit);
     // Promotion to explicit schedules gossip; pinned topics now participate in gossip.
     TEST_ASSERT_TRUE(olga_is_pending(&fix.cy->olga, &topic->gossip_event));
     schedule_gossip_urgent(topic, 1000);
@@ -917,7 +916,7 @@ static void test_pinned_topic_sync_implicit_transitions_without_gossip(void)
     topic->pub_count = 0U;
     topic_sync_implicit(topic);
     TEST_ASSERT_TRUE(topic_validate_is_implicit(topic));
-    TEST_ASSERT_TRUE(is_implicit(topic));
+    TEST_ASSERT_TRUE(topic->implicit);
     TEST_ASSERT_FALSE(olga_is_pending(&fix.cy->olga, &topic->gossip_event));
     fixture_deinit(&fix);
 }
@@ -1484,7 +1483,7 @@ static void test_topic_destroy_removes_indexes_and_lists_and_handles(void)
     fixture_deinit(&fix);
 }
 
-static void test_topic_destroy_clears_associations_and_dedup(void)
+static void test_topic_destroy_clears_associations_and_logs(void)
 {
     fixture_t fix;
     fixture_init(&fix);
@@ -1499,22 +1498,22 @@ static void test_topic_destroy_clears_associations_and_dedup(void)
       &topic->assoc_by_remote_id, &fac2.remote_id, association_cavl_compare, &fac2, association_cavl_factory));
     TEST_ASSERT_EQUAL_size_t(2U, topic->assoc_count);
 
-    dedup_factory_context_t dctx1 = { .owner = topic, .remote_id = UINT64_C(11), .tag = UINT64_C(22) };
-    dedup_factory_context_t dctx2 = { .owner = topic, .remote_id = UINT64_C(12), .tag = UINT64_C(23) };
-    TEST_ASSERT_NOT_NULL(cavl2_find_or_insert(
-      &topic->sub_index_dedup_by_remote_id, &dctx1.remote_id, dedup_cavl_compare, &dctx1, dedup_factory));
-    TEST_ASSERT_NOT_NULL(cavl2_find_or_insert(
-      &topic->sub_index_dedup_by_remote_id, &dctx2.remote_id, dedup_cavl_compare, &dctx2, dedup_factory));
-    dedup_t* const dd1 = CAVL2_TO_OWNER(
-      cavl2_find(topic->sub_index_dedup_by_remote_id, &dctx1.remote_id, dedup_cavl_compare), dedup_t, index_remote_id);
-    dedup_t* const dd2 = CAVL2_TO_OWNER(
-      cavl2_find(topic->sub_index_dedup_by_remote_id, &dctx2.remote_id, dedup_cavl_compare), dedup_t, index_remote_id);
-    TEST_ASSERT_NOT_NULL(dd1);
-    TEST_ASSERT_NOT_NULL(dd2);
-    dedup_touch(dd1, topic, 1000); // enlist so the destroy path exercises delisting
-    dedup_touch(dd2, topic, 1001);
-    TEST_ASSERT_NOT_NULL(topic->sub_list_dedup_by_recency.head);
-    TEST_ASSERT_NOT_NULL(topic->sub_index_dedup_by_remote_id);
+    for (uint64_t remote_id = 1U; remote_id < 10U; remote_id++) {
+        session_t* const session = (session_t*)mem_alloc_zero(fix.cy, sizeof(session_t));
+        TEST_ASSERT_NOT_NULL(session);
+        session->log.remote_id = remote_id;
+        session->log.dead_at   = 1;
+        TEST_ASSERT_EQUAL_PTR(
+          session,
+          cavl2_find_or_insert(
+            &topic->sub_log.logs, &remote_id, session_cavl_compare, &session->log.index, cavl2_trivial_factory));
+        for (uint64_t i = 0U; i < remote_id; i++) {
+            const uint64_t       tag   = i * 1000U;
+            rxlog_block_t* const block = rxlog_block_new(fix.cy, &topic->sub_log, &session->log, tag);
+            TEST_ASSERT_NOT_NULL(block);
+            rxlog_accept(fix.cy, &topic->sub_log, block, tag, 1);
+        }
+    }
 
     topic_destroy(topic);
     fixture_deinit(&fix);
@@ -1566,7 +1565,7 @@ static void test_topic_destroy_updates_topic_iter_safely(void)
     fixture_deinit(&fix);
 }
 
-static void test_retire_expired_implicit_topics_retires_tail_topic(void)
+static void test_retire_expired_implicit_topic(void)
 {
     fixture_t fix;
     fixture_init(&fix);
@@ -1574,9 +1573,9 @@ static void test_retire_expired_implicit_topics_retires_tail_topic(void)
       fixture_make_topic(&fix, "alloc/implicit/retire", UINT64_C(0x10000000000011C0), 0U, LAGE_MIN);
     const uint64_t hash = topic->hash;
     topic->ts_animated  = 0;
-    retire_expired_implicit_topics(fix.cy, SESSION_LIFETIME_us);
+    topic_retire_if_expired(topic, IMPLICIT_TOPIC_TIMEOUT_us);
     TEST_ASSERT_NOT_NULL(cy_topic_find_by_hash(fix.cy, hash));
-    retire_expired_implicit_topics(fix.cy, SESSION_LIFETIME_us + 1);
+    topic_retire_if_expired(topic, IMPLICIT_TOPIC_TIMEOUT_us + 1);
     TEST_ASSERT_NULL(cy_topic_find_by_hash(fix.cy, hash));
     fixture_deinit(&fix);
 }
@@ -2141,10 +2140,10 @@ int main(void)
     RUN_TEST(test_on_gossip_unknown_topic_collision_paths);
     RUN_TEST(test_topic_allocate_recursive_chain_converges_and_writer_transfers);
     RUN_TEST(test_topic_destroy_removes_indexes_and_lists_and_handles);
-    RUN_TEST(test_topic_destroy_clears_associations_and_dedup);
+    RUN_TEST(test_topic_destroy_clears_associations_and_logs);
     RUN_TEST(test_topic_destroy_error_rollback_like_path_on_coupling_oom);
     RUN_TEST(test_topic_destroy_updates_topic_iter_safely);
-    RUN_TEST(test_retire_expired_implicit_topics_retires_tail_topic);
+    RUN_TEST(test_retire_expired_implicit_topic);
     RUN_TEST(test_pinned_topic_not_in_subject_id_index);
     RUN_TEST(test_two_pinned_topics_share_subject_id);
     RUN_TEST(test_pinned_topic_writer_registry_refcount);

@@ -390,7 +390,7 @@ as reliable messages inform the server whether the remote side is accepting the 
 - If the remote client accepts a response, the `cy_respond_reliable()` future will materialize with `CY_OK`,
   indicating that streaming may proceed.
 - If the remote client application is no longer interested in the responses, it will destroy the future, causing all
-  subsequent responses to be NACK-ed by the client, and the server's future will materialize with `CY_ERR_NACK`.
+  new responses to be NACK-ed by the client, and the server's future will materialize with `CY_ERR_NACK`.
 - If the remote client node does not acknowledge before the delivery deadline due to being down, disconnected, or
   unable to accept the response, the server's future will materialize with `CY_ERR_DELIVERY`.
   This concerns only one response: the client is still listening as long as it acknowledges the newer ones.
@@ -449,6 +449,21 @@ a node that subscribes to either will receive messages from both and filter out 
 (Cy does the necessary routing/filtering internally so the application doesn't have to).
 
 A topic name may not be empty, therefore `#1234` is invalid because the part before `#` is empty.
+
+### ⏱️ Longest transit time
+
+A node remembers which messages it has accepted for as long as another copy of them may arrive.
+The remote nodes announce for how long they may keep transmitting, but not for how long the network may delay a message.
+This depends on the deployment and is set at build time using `CY_CONFIG_TRANSIT_MAX_us`, in microseconds.
+It covers the time from the transmission of a message until the receiver processes it, including the time spent in the
+queues of the drivers and of the network equipment.
+
+The default is chosen conservatively to just work out of the box in any conventional application.
+In unconventional scenarios it may need to be increased if messages may be held up for longer on their way,
+e.g., by a store-and-forward link; otherwise, a message that arrives very late may be delivered twice or out of order.
+Decrease it if memory is scarce and the network is fast, as the memory is released sooner after a remote goes silent.
+
+Nodes don't have to agree on this value to interoperate.
 
 ### 🚌 Compatibility with Cyphal/CAN v1.0
 

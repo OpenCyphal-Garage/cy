@@ -161,8 +161,8 @@ endfunction()
 # They should only be used for behaviors that cannot be efficiently tested through the public API,
 # and should be kept to a minimum.
 # --------------------------------------------------------------------------------------------------
-cy_gen_test_intrusive_matrix(test_intrusive_dedup
-        "src/test_intrusive_dedup.c"
+cy_gen_test_intrusive_matrix(test_intrusive_rxlog
+        "src/test_intrusive_rxlog.c"
         "src/helpers.c;platform_stubs/guarded_heap.c"
 )
 cy_gen_test_intrusive_matrix(test_intrusive_factory_uaf
@@ -260,6 +260,10 @@ cy_gen_test_api_matrix(test_api_state_machine_fuzz "CY_CONFIG_TRACE=1"
 )
 cy_gen_test_api_matrix(test_api_gossip_sim "CY_CONFIG_TRACE=1"
         "src/test_api_gossip_sim.cpp"
+        "${cy_api_shared_c_sources}" ""
+)
+cy_gen_test_api_matrix(test_api_delivery_sim "CY_CONFIG_TRACE=1;CY_CONFIG_HEADER=\"delivery_sim_config.h\""
+        "src/test_api_delivery_sim.cpp"
         "${cy_api_shared_c_sources}" ""
 )
 

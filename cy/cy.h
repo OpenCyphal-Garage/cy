@@ -225,7 +225,7 @@ cy_err_t cy_publish(cy_publisher_t* const pub, const cy_us_t deadline, const cy_
 /// Platform errors encountered on send are forwarded as-is. Other possible errors include:
 /// CY_OK: Message delivered successfully.
 /// CY_ERR_DELIVERY: Message not delivered: connectivity issue, remote is down, or it was unable to accept the message
-///                  (e.g., lack of memory, or there were too many newer messages on this topic in the meantime).
+///                  (e.g., lack of memory).
 /// CY_ERR_LAG: Strong scheduler lag prevented full ack timeout utilization; reachability information incomplete.
 ///
 /// TODO API for querying the tracked associations and per-remote delivery success may be added in the future since it
@@ -268,7 +268,7 @@ typedef struct cy_response_t
 ///
 /// If the remote node that sends the responses uses reliable delivery, it will be able to monitor whether the
 /// requester is still listening for responses (i.e., whether the future is still alive):
-/// once the future is destroyed, the local node will respond to further responses from the remote node with negative
+/// once the future is destroyed, the local node will respond to new responses from the remote node with negative
 /// acknowledgments, which the remote application can use to decide when to cease responding if streaming is used.
 ///
 /// Responses may arrive out of order depending on the behavior of the underlying network; the library does not attempt
@@ -311,7 +311,6 @@ void      cy_priority_set(cy_publisher_t* const pub, const cy_prio_t priority);
 /// Non-positive values select the defaults, see cy_ack_timeout_default_set().
 ///
 /// An attempt is aborted when the next one is due, which limits the message size on slow links.
-/// The maximum is capped because subscribers cannot remember a seen message forever.
 cy_us_t cy_ack_timeout(const cy_publisher_t* const pub);
 cy_us_t cy_ack_timeout_max(const cy_publisher_t* const pub);
 void    cy_ack_timeout_set(cy_publisher_t* const pub, const cy_us_t timeout, const cy_us_t timeout_max);
@@ -536,8 +535,8 @@ cy_err_t cy_respond(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, c
 /// CY_OK: ACK received, remote application accepted the response.
 /// CY_ERR_NACK: Remote replied with NACK; the application is no longer listening.
 /// CY_ERR_DELIVERY: Remote did not respond before the timeout: connectivity issue, remote is down, or it was unable to
-///                  accept this response (e.g., lack of memory, or it is too old). This concerns only one response:
-///                  the remote is still listening as long as it acknowledges the newer ones.
+///                  accept this response (e.g., lack of memory). This concerns only one response: the remote is still
+///                  listening as long as it acknowledges the newer ones.
 cy_future_t* cy_respond_reliable(cy_breadcrumb_t* const breadcrumb, const cy_us_t deadline, const cy_bytes_t message);
 
 // =====================================================================================================================

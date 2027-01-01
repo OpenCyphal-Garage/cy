@@ -602,11 +602,10 @@ void test_api_pubsub_e2e_b12_transient_ack_send_media_failures_on_receiver_side_
     e2e::cleanup_case(net, now, futures, { sub }, { pub }, step_us, 40'000, 20'000U);
 }
 
-// The first message is retransmitted after so many newer ones that the subscriber no longer remembers if it was
-// received. It must not be delivered twice, and if it has not been delivered, the publisher must know.
-void test_api_pubsub_e2e_b15_late_retransmission_is_refused()
+// The first message is retransmitted after many newer ones. It must be delivered exactly once.
+void test_api_pubsub_e2e_b15_late_retransmission_is_recognized()
 {
-    constexpr std::uint64_t message_count = 2'000U; // Must exceed the log of the subscriber.
+    constexpr std::uint64_t message_count = 2'000U;
     for (const bool lose_ack : { false, true }) {
         bool              dropped = false;
         std::uint64_t     tag     = 0U;
@@ -640,11 +639,8 @@ void test_api_pubsub_e2e_b15_late_retransmission_is_refused()
         e2e::drive_for(net, now, 120'000, step_us);
 
         TEST_ASSERT_TRUE(retries > 0U);
-        assert_unordered_complete_unique(capture, 215U, lose_ack ? 0U : 1U, message_count - 1U);
-        TEST_ASSERT_EQUAL_INT(CY_ERR_DELIVERY, cy_future_error(futures.at(0)));
-        for (std::size_t i = 1U; i < futures.size(); i++) {
-            TEST_ASSERT_EQUAL_INT(CY_OK, cy_future_error(futures.at(i)));
-        }
+        assert_unordered_complete_unique(capture, 215U, 0U, message_count - 1U);
+        e2e::assert_future_error(futures, CY_OK);
 
         e2e::cleanup_case(net, now, futures, { sub }, { pub }, step_us, 40'000, 20'000U);
     }
@@ -922,7 +918,7 @@ int main()
     RUN_TEST(test_api_pubsub_e2e_b12_transient_ack_send_media_failures_on_receiver_side_modeled_as_ack_egress_loss);
     RUN_TEST(test_api_pubsub_e2e_b13_unicast_retransmission_is_not_truncated);
     RUN_TEST(test_api_pubsub_e2e_b14_scout_discovers_longest_topic_name);
-    RUN_TEST(test_api_pubsub_e2e_b15_late_retransmission_is_refused);
+    RUN_TEST(test_api_pubsub_e2e_b15_late_retransmission_is_recognized);
     RUN_TEST(test_api_pubsub_e2e_b16_retransmission_interval_is_limited);
     RUN_TEST(test_api_pubsub_e2e_b19_single_attempt_is_not_aborted_early);
     RUN_TEST(test_api_pubsub_e2e_b17_no_duplicates_after_long_outage);
