@@ -3141,7 +3141,7 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
 }
 
 // Subscribers operating in the ordered mode use this instance, one per session per subscription,
-// to enforce strictly-increasing order of message tags (modulo 2**64) from each remote node.
+// to enforce strictly-increasing order of message tags (modulo 2**64).
 //
 // Missing messages are waited for according to the reordering_window, then they are considered lost and the gap
 // is closed by advancing the expected tag; if missing messages show up later, they are considered late and dropped.
@@ -3254,14 +3254,13 @@ static void reordering_destroy(reordering_t* const self)
 }
 
 // When a new message is received, let the reordering manager decide if it can be ejected or it needs to be interned.
-// Returns CY_OK if the message is accepted (either ejected or interned) and should be acknowledged (because the
-// application will eventually see it); CY_ERR_LIVENESS if this is a late drop and should not be acknowledged;
-// CY_ERR_MEMORY if it cannot be interned, which is to be reported by the caller.
+// Returns true if the message is accepted (either ejected or interned) and should be acknowledged (because the
+// application will eventually see it); false if this is a late drop and should not be acknowledged.
 // This is only intended for use when the reordering window is non-negative, otherwise no reordering manager is needed.
-static cy_err_t reordering_push(reordering_t* const   self,
-                                const uint64_t        tag,
-                                const cy_lane_t       lane,
-                                const cy_message_ts_t message)
+static bool reordering_push(reordering_t* const   self,
+                            const uint64_t        tag,
+                            const cy_lane_t       lane,
+                            const cy_message_ts_t message)
 {
     CY_ASSERT(self->subscriber->params.reordering_window >= 0);
     CY_ASSERT(self->topic->cy == self->subscriber->root->cy);
@@ -3276,7 +3275,7 @@ static cy_err_t reordering_push(reordering_t* const   self,
                  (uintmax_t)self->session->log.remote_id,
                  (uintmax_t)tag,
                  (uintmax_t)self->last_tag);
-        return CY_ERR_LIVENESS;
+        return false;
     }
 
     // If the message is too far ahead, we are holding too many old messages, so we need to move the window a little.
@@ -3288,7 +3287,7 @@ static cy_err_t reordering_push(reordering_t* const   self,
     // message is not delivered yet, so refuse it rather than falsely ack it.
     // Disposal by the current message's own delivery happens below and stays acked (see subscriber_notify).
     if (self->subscriber->disposed) {
-        return CY_ERR_LIVENESS;
+        return false;
     }
 
     // The next expected message can be ejected immediately. No need to allocate state, happy fast path, most common.
@@ -3296,7 +3295,7 @@ static cy_err_t reordering_push(reordering_t* const   self,
         self->last_tag       = tag;
         const bool delivered = subscriber_notify(self->subscriber, make_arrival(self->topic, lane, tag, message));
         reordering_scan(self, false); // The just-ejected message may have closed an earlier gap.
-        return delivered ? CY_OK : CY_ERR_LIVENESS;
+        return delivered;
     }
 
     // If we are still too far ahead, the gap is too large to swallow, so only wait for the most recent messages.
@@ -3315,7 +3314,9 @@ static cy_err_t reordering_push(reordering_t* const   self,
     reordering_slot_t* const slot = mem_alloc_zero(cy, sizeof(reordering_slot_t));
     if (slot == NULL) {
         CY_TRACE(cy, "🔢 OUT OF MEMORY: N%016jx tag=%016jx", (uintmax_t)self->session->log.remote_id, (uintmax_t)tag);
-        return CY_ERR_MEMORY;
+        ON_ASYNC_ERROR(cy, self->topic, CY_ERR_MEMORY);
+        subscriber_notify_error(self->subscriber, CY_ERR_MEMORY);
+        return false;
     }
     const cy_tree_t* const slot_tree = cavl2_find_or_insert(
       &self->interned_by_tag, &tag, reordering_slot_cavl_compare, &slot->index_tag, cavl2_trivial_factory);
@@ -3323,14 +3324,14 @@ static cy_err_t reordering_push(reordering_t* const   self,
         // There is already an interned message with the same tag, drop the duplicate.
         CY_TRACE(cy, "🔢 DUP: N%016jx tag=%016jx", (uintmax_t)self->session->log.remote_id, (uintmax_t)tag);
         mem_free(cy, slot);
-        return CY_OK; // Duplicate accepted for reliability semantics; idempotent drop for the application.
+        return true; // Duplicate accepted for reliability semantics; idempotent drop for the application.
     }
     cy_message_refcount_inc(message.content); // stayin' alive
     slot->tag      = tag;
     slot->priority = lane.prio;
     slot->message  = message;
     reordering_scan(self, false); // Update the timeout because the first slot may have changed.
-    return CY_OK;                 // Interned messages will eventually be ejected and seen by the application.
+    return true;                  // Interned messages will eventually be ejected and seen by the application.
 }
 
 static int32_t reordering_cavl_compare(const void* const user, const cy_tree_t* const node)
@@ -3403,12 +3404,9 @@ static bool session_match(session_t* const self, const uint64_t first_min, const
     return out;
 }
 
-// The messages that are still held by the ordered subscribers are delivered. No effect if NULL.
+// The messages that are still held by the ordered subscribers are delivered.
 static void session_discard(cy_topic_t* const topic, session_t* const self)
 {
-    if (self == NULL) {
-        return;
-    }
     CY_TRACE(topic->cy, "🧹 %s N%016jx", topic_repr(topic).str, (uintmax_t)self->log.remote_id);
     for (const cy_topic_coupling_t* cpl = topic->couplings; cpl != NULL; cpl = cpl->next) {
         for (const subscriber_t* sub = cpl->root->head; sub != NULL; sub = sub->next) {
@@ -3455,7 +3453,7 @@ static bool on_message(cy_t* const           cy,
     const uint64_t first_max   = tag - seqno_min;
     const uint64_t first_min   = first_max - seqno_min; // The seqno is up to two times larger.
 
-    // A message may belong to any of the two sessions. Which of them is the older one is not known for certain.
+    // A message may belong to either of the two sessions. Which of them is the older one is not known for certain.
     session_t* const last = session_of(lane.id, cavl2_lower_bound(topic->sub_log.logs, &lane.id, session_cavl_compare));
     session_t* const previous = session_of(lane.id, cavl2_next_greater((cy_tree_t*)last));
     session_t*       self     = session_match(last, first_min, first_max)
@@ -3489,8 +3487,7 @@ static bool on_message(cy_t* const           cy,
     const bool     ordered = window >= 0;
     const cy_us_t  dead_at = rxlog_expiration(now, log_timeout) + later(window, 0);
     const uint64_t mark    = tag - (256ULL << (2U * log_backlog)) + 1U;
-    const bool     fresh   = (self == NULL) && (reliable || ordered); // The session is created for this message.
-    session_t*     other   = (self == last) ? previous : last;        // Gives way if the memory runs out.
+    bool           fresh   = false; // True if the session is created for this message.
     if (self != NULL) {
         self->log.dead_at = later(self->log.dead_at, dead_at);
         self->log.mark    = is_before(self->log.mark, mark) ? mark : self->log.mark;
@@ -3503,10 +3500,13 @@ static bool on_message(cy_t* const           cy,
             rxlog_block_prolong(block, dead_at);
             return true; // Already received, ack but don't process.
         }
-    } else if (fresh) {
-        session_discard(topic, previous);
-        self = (session_t*)mem_alloc_zero(cy, sizeof(session_t));
-        if (self != NULL) {
+    } else if (reliable || ordered) {
+        if (previous != NULL) {
+            session_discard(topic, previous);
+        }
+        self  = (session_t*)mem_alloc_zero(cy, sizeof(session_t));
+        fresh = self != NULL;
+        if (fresh) {
             self->log.remote_id = lane.id;
             self->log.mark      = mark;
             self->log.dead_at   = dead_at;
@@ -3530,7 +3530,6 @@ static bool on_message(cy_t* const           cy,
             if (fresh) { // Do not hold the memory that others may need, as there is nothing to remember yet.
                 session_discard(topic, self);
             }
-            session_discard(topic, other);
             // We could notify subscribers about the error, but the value of that notification is rather low.
             ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
             return false;
@@ -3550,20 +3549,18 @@ static bool on_message(cy_t* const           cy,
             }
             const bool use_reordering = (sub->params.reordering_window >= 0); // minimums enforced at API level
             if (use_reordering) {
-                // No state, but not for the lack of memory: sub has just been created by one of the callbacks.
-                reordering_t* const rr  = (self != NULL) ? reordering_ensure(sub, topic, self, tag) : NULL;
-                const cy_err_t      err = (rr != NULL) ? reordering_push(rr, tag, lane, message) : CY_ERR_MEMORY;
-                if (err == CY_OK) {
-                    // NOTE: If the subscriber is destroyed while there are messages interned in the reordering
-                    // buffer, the remote might be mislead into thinking that the application has received the
-                    // messages while this is not technically true. This is more of an API design issue -- ideally
-                    // the application would need to actually consume all interned messages before disposing the
-                    // future. But the reality is that RELIABLE delivery where acknowledgements are semantically
-                    // significant to the application is rarely used with ORDERED subscribers.
-                    acknowledge = true;
-                } else if ((err == CY_ERR_MEMORY) && (ordered || (self != NULL))) {
-                    session_discard(topic, other);
-                    other = NULL;
+                reordering_t* const rr = (self != NULL) ? reordering_ensure(sub, topic, self, tag) : NULL;
+                if (rr != NULL) {
+                    if (reordering_push(rr, tag, lane, message)) {
+                        // NOTE: If the subscriber is destroyed while there are messages interned in the reordering
+                        // buffer, the remote might be mislead into thinking that the application has received the
+                        // messages while this is not technically true. This is more of an API design issue -- ideally
+                        // the application would need to actually consume all interned messages before disposing the
+                        // future. But the reality is that RELIABLE delivery where acknowledgements are semantically
+                        // significant to the application is rarely used with ORDERED subscribers.
+                        acknowledge = true;
+                    }
+                } else if (ordered || (self != NULL)) { // Otherwise, sub has just been created by one of the callbacks.
                     ON_ASYNC_ERROR(cy, topic, CY_ERR_MEMORY);
                     subscriber_notify_error(sub, CY_ERR_MEMORY);
                 }

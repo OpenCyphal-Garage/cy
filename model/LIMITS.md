@@ -86,15 +86,14 @@ _Why accepted_: the announced time could be longer, but then a publisher that is
 
 ### 🪐 Restart of the publisher
 
-A message from before a restart of the publisher arrives after the first ones from after the restart. Subscribers remember the previous session, so this does not normally cause any duplicates, but there are exceptions:
+A message from before a restart of the publisher arrives after the first ones from after the restart. There are two cases where this affects the messages from after the restart:
 
-- Ordered subscribers deliver the late message after the newer ones, unless they have received it or anything newer from before the restart.
-- If a subscriber has not received anything from before the restart, or has forgotten it already, then it mistakes the late message for another restart. Therefore, ordered subscribers stop waiting for the messages that are missing at the moment, and refuse them if they arrive later.
-- Only two sessions are remembered, or one if there is not enough memory. If this is not enough, e.g., because the publisher restarts again, then messages may be delivered twice if their acknowledgments are lost, and ordered subscribers may deliver them in the wrong order.
+- If the subscriber has not received anything from before the restart, or has forgotten it already, then it mistakes the late message for another restart. Therefore, ordered subscribers stop waiting for the messages that are missing at the moment, and refuse them if they arrive later.
+- If the publisher restarts again shortly after, then messages may be delivered twice if their acknowledgments are lost, and ordered subscribers may deliver them in the wrong order, because only two sessions are remembered.
 
-_Example_: a publisher restarts within a second. One of its last messages is delayed in a redundant network by two seconds.
+_Example_: a publisher restarts within a second. The only message that a new subscriber would have received from before the restart is delayed in a redundant network by two seconds. When it arrives, message 3 from after the restart is held because message 2 is missing. Message 3 is then delivered immediately, and message 2 is refused when it arrives.
 
-_Why accepted_: it takes an unusual delay in addition to a very fast restart. Subscribers cannot know which of the two sessions is the older one, otherwise they could ignore it. More sessions would take too much memory if a publisher keeps restarting. Responses are not affected.
+_Why accepted_: it takes an unusual delay in addition to a very fast restart. Subscribers cannot know which of the two sessions is the older one. More sessions would take too much memory if a publisher keeps restarting. Responses are not affected.
 
 ### ⛔ Change of the CAN node-ID
 

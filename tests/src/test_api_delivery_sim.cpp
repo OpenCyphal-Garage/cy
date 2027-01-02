@@ -685,15 +685,13 @@ void receive(node_t& self, const frame_t& frame)
                   cy_message_ts_t{ .timestamp = cy_now(self.cy), .content = message });
 }
 
-/// Whatever is in the transmission queue is lost. The messages that are already in transit are not, unless the
-/// subscribers may have forgotten the session: they remember only one previous session, and only if there is enough
-/// memory.
+/// Whatever is in the transmission queue is lost. The messages that are already in transit are not, unless the previous
+/// restart was not long ago, because the subscribers remember only one previous session.
 void restart(node_t& self)
 {
     constexpr cy_us_t lifetime = 600 * second; // Of the state of a session at the subscribers, given the deadlines.
     stop(self);
-    const bool in_transit = ((self.sim->now - self.restarted_at) > lifetime) &&
-                            std::ranges::none_of(self.sim->nodes, [](const auto& x) { return x->scarce; });
+    const bool                   in_transit = (self.sim->now - self.restarted_at) > lifetime;
     std::priority_queue<frame_t> remaining{};
     for (; !self.sim->network.empty(); self.sim->network.pop()) {
         const frame_t& frame = self.sim->network.top();
