@@ -2984,7 +2984,7 @@ typedef struct
     size_t extent_pure;
 
     // The reordering mode ensures that the application sees a monotonically increasing sequence of message tags
-    // per remote publisher.
+    // per session of a remote publisher.
     // If less than zero, no frame reordering will be used -- they will be ejected in the order of arrival.
     // Otherwise, out-of-order arrivals will be interned while waiting for the missing frames to show up
     // to fill the gaps. If the gaps are not filled within this time window, the interned frames will be
@@ -3107,7 +3107,8 @@ static void subscriber_notify_error(subscriber_t* const self, const cy_err_t err
 // MESSAGE ORDERING RECOVERY TO MITIGATE TRANSPORT REORDERING AND RELIABLE RETRANSMISSIONS
 
 // What we know about a remote publisher on a topic, shared by all of our subscribers.
-// If the remote restarts, it chooses a new first tag, so the state is replaced with a new one.
+// If the remote restarts, it chooses a new first tag, so it gets a new state. The previous one lives until it expires
+// because its messages may still be in transit.
 typedef struct
 {
     rxlog_t  log;       // The accepted tags.
@@ -3138,8 +3139,8 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
     return (outer == inner) ? 0 : (is_before(inner, outer) ? +1 : -1);
 }
 
-// Subscribers operating in the ordered mode use this instance, one per (remote node & topic) per subscription,
-// to enforce strictly-increasing order of message tags (modulo 2**64) from each remote node.
+// Subscribers operating in the ordered mode use this instance, one per session per subscription,
+// to enforce strictly-increasing order of message tags (modulo 2**64).
 //
 // Missing messages are waited for according to the reordering_window, then they are considered lost and the gap
 // is closed by advancing the expected tag; if missing messages show up later, they are considered late and dropped.
@@ -3150,7 +3151,7 @@ static int32_t reordering_slot_cavl_compare(const void* const user, const cy_tre
 //
 // A slot may be ejected on timeout asynchronously with message arrival, which is why the reordering state has to
 // store the full state associated with the message. A pattern subscription may receive messages from multiple topics
-// matching the pattern; we need separate reordering state per topic per publisher, keeping in mind that the same
+// matching the pattern; we need separate reordering state per topic per session, keeping in mind that the same
 // remote may publish on multiple topics matching our subscriber.
 //
 // TODO: Consider a simpler design where instead of a tree, interned messages are stored in a fixed array of
@@ -3233,14 +3234,19 @@ static void reordering_on_window_expiration(olga_t* const sched, olga_event_t* c
     reordering_scan(event->user, true);
 }
 
-// Ejects all messages in the correct order and destroys the state. If the subscriber is disposed, they are dropped.
-static void reordering_destroy(reordering_t* const self)
+// Ejects all messages in the correct order. If the subscriber is disposed, they are dropped.
+static void reordering_flush(reordering_t* const self)
 {
-    const cy_t* const cy = self->topic->cy;
     while (self->interned_by_tag != NULL) {
         reordering_eject(self, (reordering_slot_t*)cavl2_min(self->interned_by_tag));
     }
     olga_cancel(&self->topic->cy->olga, &self->timeout);
+}
+
+static void reordering_destroy(reordering_t* const self)
+{
+    const cy_t* const cy = self->topic->cy;
+    reordering_flush(self);
     CY_ASSERT(cavl2_is_inserted(self->subscriber->index_reordering_by_session, &self->index));
     cavl2_remove(&self->subscriber->index_reordering_by_session, &self->index);
     mem_free(cy, self);
@@ -3370,11 +3376,16 @@ static reordering_t* reordering_ensure(subscriber_t* const    subscriber,
 // --------------------------------------------------------------------------------------------------------------------
 // SESSIONS
 
+// Never returns zero because there may be several sessions of the same remote; the last one goes first.
 static int32_t session_cavl_compare(const void* const user, const cy_tree_t* const node)
 {
-    const uint64_t outer = *(const uint64_t*)user;
-    const uint64_t inner = ((const session_t*)node)->log.remote_id;
-    return (outer == inner) ? 0 : ((outer > inner) ? +1 : -1);
+    return (*(const uint64_t*)user > ((const session_t*)node)->log.remote_id) ? +1 : -1;
+}
+
+// NULL if this is a session of another remote.
+static session_t* session_of(const uint64_t remote_id, cy_tree_t* const node)
+{
+    return ((node != NULL) && (((session_t*)node)->log.remote_id == remote_id)) ? (session_t*)node : NULL;
 }
 
 // Returns false if the ranges of the first tag do not overlap, meaning that the message belongs to another session.
@@ -3437,9 +3448,36 @@ static bool on_message(cy_t* const           cy,
     const uint64_t seqno_min   = (1ULL << (fields & 63U)) - 1U;
     const uint64_t first_max   = tag - seqno_min;
     const uint64_t first_min   = first_max - seqno_min; // The seqno is up to two times larger.
-    session_t*     self        = (session_t*)cavl2_find(topic->sub_log.logs, &lane.id, session_cavl_compare);
-    const bool     restarted   = (self != NULL) && !session_match(self, first_min, first_max);
-    rxlog_block_t* block       = restarted ? NULL : rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
+
+    // Find the session that the message belongs to. If the remote has restarted, there may be several of them because
+    // each one is remembered until it expires: a message from before the restart may still be in transit, and it must
+    // neither be delivered twice nor replace the state of the newer session. We cannot tell for certain which session
+    // is the newest one, because the first message that we receive from a session may be a late one, so all of them are
+    // treated equally.
+    //
+    // The sessions of the same remote are adjacent in the index, and the one discovered last goes first. It is found in
+    // logarithmic time, and it is nearly always the right one. The others are checked one by one. This takes linear
+    // time, although their number is controlled by the remote, which we normally avoid. It is acceptable here because:
+    //
+    // - It only concerns the messages that do not belong to the last session: the first one after a restart, and the
+    //   late ones from before it. There are two exceptions. If a late message is the first one received from its
+    //   session, then the current session comes second until the late one expires. If the new session does not need a
+    //   state because it is only used for best-effort messages, all of them are checked against the earlier sessions.
+    //
+    // - Every additional step takes another session of the same remote within the lifetime of the state, which normally
+    //   means a restart, so there is rarely more than one. The number of remotes, topics, and messages does not matter.
+    //
+    // - If a remote keeps restarting, its sessions exhaust the memory long before the time becomes a concern, and
+    //   whatever limits the memory also limits the time.
+    //
+    // The index could be ordered by the range of the first tag instead, but this would only help in these rare cases,
+    // and it would have to deal with ranges that wrap around.
+    session_t* const last = session_of(lane.id, cavl2_lower_bound(topic->sub_log.logs, &lane.id, session_cavl_compare));
+    session_t*       self = last;
+    while ((self != NULL) && !session_match(self, first_min, first_max)) {
+        self = session_of(lane.id, cavl2_next_greater(&self->log.index));
+    }
+    rxlog_block_t* block = rxlog_find(&topic->sub_log, (rxlog_t*)self, tag);
 
     // Without subscribers we cannot accept, so we only re-ack the messages accepted earlier in case our acks got lost.
     // The state must not be prolonged, otherwise the remotes could keep unused topics forever.
@@ -3451,6 +3489,15 @@ static bool on_message(cy_t* const           cy,
                 subscribed = true;
                 window     = later(window, sub->params.reordering_window);
             }
+            // Whatever is still held from before the restart comes first.
+            session_t* old = (self == NULL) ? last : NULL;
+            while (old != NULL) {
+                cy_tree_t* const rr = cavl2_find(sub->index_reordering_by_session, old, reordering_cavl_compare);
+                if (rr != NULL) {
+                    reordering_flush((reordering_t*)rr);
+                }
+                old = session_of(lane.id, cavl2_next_greater(&old->log.index));
+            }
         }
     }
     if (!subscribed) {
@@ -3461,12 +3508,7 @@ static bool on_message(cy_t* const           cy,
     const bool     ordered = window >= 0;
     const cy_us_t  dead_at = rxlog_expiration(now, log_timeout) + later(window, 0);
     const uint64_t mark    = tag - (256ULL << (2U * log_backlog)) + 1U;
-    if (restarted) {
-        CY_TRACE(cy, "♻️ Restarted N%016jx tag=%016jx", (uintmax_t)lane.id, (uintmax_t)tag);
-        session_discard(topic, self);
-        self = NULL;
-    }
-    bool fresh = false; // True if the session is created for this message.
+    bool           fresh   = false; // True if the session is created for this message.
     if (self != NULL) {
         self->log.dead_at = later(self->log.dead_at, dead_at);
         self->log.mark    = is_before(self->log.mark, mark) ? mark : self->log.mark;
@@ -3490,7 +3532,12 @@ static bool on_message(cy_t* const           cy,
             self->first_max     = first_max;
             (void)cavl2_find_or_insert(
               &topic->sub_log.logs, &lane.id, session_cavl_compare, &self->log.index, cavl2_trivial_factory);
-            CY_TRACE(cy, "✨ %s N%016jx tag=%016jx", topic_repr(topic).str, (uintmax_t)lane.id, (uintmax_t)tag);
+            CY_TRACE(cy,
+                     "✨ %s N%016jx tag=%016jx%s",
+                     topic_repr(topic).str,
+                     (uintmax_t)lane.id,
+                     (uintmax_t)tag,
+                     (last != NULL) ? " restarted" : "");
         }
     }
 

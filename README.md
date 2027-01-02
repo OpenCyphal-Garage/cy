@@ -183,10 +183,10 @@ is represented as a future in Cy. Futures have a shared interface for common tas
 error handling, etc. Actions that are specific to a particular future type (e.g., retrieving received message)
 are accessed via type-specific functions that check the polymorphic future type safely at runtime.
 
-Aside from `cy_subscribe()` there is also `cy_subscribe_ordered()` if the application requires the messages to
-arrive strictly in the publication order per remote -- some transports may deliver messages out of order and Cy will
-reconstruct the original order. This can be vital for certain applications that deal with streamed data, real-time
-state estimation, etc.
+Aside from `cy_subscribe()` there is also `cy_subscribe_ordered()` if the application requires the messages to arrive
+strictly in the publication order per remote until it restarts -- some transports may deliver messages out of order and
+Cy will reconstruct the original order. This can be vital for certain applications that deal with streamed data,
+real-time state estimation, etc.
 
 One powerful feature is pattern subscriptions -- a kind of automatic service discovery.
 When a pattern subscription is created, the local node will scout the network for topics matching the specified

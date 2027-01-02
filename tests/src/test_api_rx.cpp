@@ -4,11 +4,13 @@
 #include "api_mock_platform_utils.hpp"
 #include "helpers.h"
 #include "message.h"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace {
 constexpr std::uint8_t header_msg_best_effort = 0U;
@@ -1611,8 +1613,234 @@ void test_api_ordered_subscriber_created_in_callback_oom()
     platform_deinit(&platform);
 }
 
-/// If there is no memory for the state of a restarted publisher, that of its previous session has to be released, as it
-/// is not needed anymore. Otherwise, the publisher could remain without a subscriber for hours.
+struct arrival_log_t
+{
+    std::vector<std::uint64_t> tags{};
+};
+
+extern "C" void on_arrival_log_tag(cy_future_t* const future)
+{
+    const cy_arrival_t arrival = cy_arrival_move(future);
+    TEST_ASSERT_NOT_NULL(arrival.message.content);
+    static_cast<arrival_log_t*>(cy_future_context(future).ptr[0])->tags.push_back(arrival.breadcrumb.message_tag);
+    cy_message_refcount_dec(arrival.message.content);
+}
+
+/// A message from before a restart of the publisher may arrive after those from after it. The latter must be neither
+/// repeated nor reordered, even if the subscriber has not received anything from before the restart, so it cannot tell
+/// which session is the older one.
+void test_api_late_message_from_before_restart()
+{
+    constexpr std::uint64_t a = UINT64_C(1) << 40U;
+    constexpr std::uint64_t b = UINT64_C(1) << 50U;
+    for (const bool known : { false, true }) { // True if something is received before the restart.
+        for (const std::uint8_t late_type : { header_msg_best_effort, header_msg_reliable }) {
+            test_platform_t platform{};
+            platform_init(&platform);
+            cy_test_message_reset_counters();
+            std::array<arrival_log_t, 2>      logs{};
+            const std::array<cy_future_t*, 2> subs{ cy_subscribe(platform.cy, cy_str("rx/late"), 256U),
+                                                    cy_subscribe_ordered(
+                                                      platform.cy, cy_str("rx/late"), 256U, 1'000'000) };
+            for (std::size_t i = 0U; i < subs.size(); i++) {
+                TEST_ASSERT_NOT_NULL(subs.at(i));
+                cy_future_context_set(subs.at(i), cy_user_context_t{ { &logs.at(i) } });
+                cy_future_callback_set(subs.at(i), on_arrival_log_tag);
+            }
+            const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/late"));
+            // The tags that are received by the two subscribers.
+            using tags_t    = std::vector<std::uint64_t>;
+            const auto send = [&](const std::uint8_t  type,
+                                  const std::uint64_t first,
+                                  const std::uint64_t seqno,
+                                  const tags_t&       unordered,
+                                  const tags_t&       ordered,
+                                  const bool          ack) {
+                const std::size_t acks = platform.unicast_count;
+                platform.now += 1000;
+                dispatch_message_in_session(&platform, topic, type, first + seqno, { log_seqno(seqno), 3U, 7U });
+                TEST_ASSERT_TRUE(logs.at(0U).tags == unordered);
+                TEST_ASSERT_TRUE(logs.at(1U).tags == ordered);
+                TEST_ASSERT_EQUAL_size_t(acks + (ack ? 1U : 0U), platform.unicast_count);
+                TEST_ASSERT_TRUE(!ack || (platform.last_unicast.front() == header_msg_ack));
+                logs = {};
+            };
+            const bool late_ack = late_type == header_msg_reliable;
+            if (known) {
+                send(header_msg_reliable, a, 0U, { a }, { a }, true);
+                send(header_msg_reliable, a, 2U, { a + 2U }, {}, true); // Held.
+                send(header_msg_reliable, b, 0U, { b }, { a + 2U, b }, true);
+                send(header_msg_reliable, a, 2U, {}, {}, true);
+                send(late_type, a, 1U, { a + 1U }, {}, late_ack); // Too late for the ordered subscriber.
+            } else {
+                send(header_msg_reliable, b, 0U, { b }, { b }, true);
+                send(late_type, a, 0U, { a }, { a }, late_ack);
+            }
+            send(header_msg_reliable, b, 0U, {}, {}, true); // The acknowledgment was lost.
+            send(header_msg_reliable, b, 2U, { b + 2U }, {}, true);
+            send(late_type, a, 3U, { a + 3U }, known ? tags_t{ a + 3U } : tags_t{}, late_ack);
+            send(header_msg_reliable, b, 2U, {}, {}, true);
+            send(header_msg_reliable, b, 1U, { b + 1U }, { b + 1U, b + 2U }, true);
+            send(header_msg_reliable, b, 3U, { b + 3U }, { b + 3U }, true);
+
+            for (cy_future_t* const sub : subs) {
+                cy_future_destroy(sub);
+            }
+            TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+            platform_deinit(&platform);
+        }
+    }
+}
+
+/// The messages that are held when the publisher restarts are delivered before the newer ones, regardless of the order
+/// in which its earlier sessions have been discovered.
+void test_api_held_messages_with_several_sessions()
+{
+    constexpr std::uint64_t a = UINT64_C(1) << 40U;
+    constexpr std::uint64_t b = UINT64_C(1) << 41U;
+    constexpr std::uint64_t c = UINT64_C(1) << 42U;
+    for (const bool late : { false, true }) { // True if the message of the first session arrives after the second one.
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        arrival_log_t      log{};
+        cy_future_t* const sub = cy_subscribe_ordered(platform.cy, cy_str("rx/several"), 256U, 1'000'000);
+        TEST_ASSERT_NOT_NULL(sub);
+        cy_future_context_set(sub, cy_user_context_t{ { &log } });
+        cy_future_callback_set(sub, on_arrival_log_tag);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/several"));
+        for (const std::uint64_t tag : { late ? b : a, late ? a : b }) {
+            dispatch_message_in_session(&platform, topic, header_msg_best_effort, tag, { 0U, 0U, 7U });
+        }
+        dispatch_message_in_session(&platform, topic, header_msg_best_effort, b + 2U, { 1U, 0U, 7U });
+        TEST_ASSERT_EQUAL_size_t(2U, log.tags.size());
+        dispatch_message_in_session(&platform, topic, header_msg_best_effort, c, { 0U, 0U, 7U });
+        TEST_ASSERT_EQUAL_size_t(4U, log.tags.size());
+        TEST_ASSERT_EQUAL_UINT64(b + 2U, log.tags.at(2U));
+        TEST_ASSERT_EQUAL_UINT64(c, log.tags.at(3U));
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+
+/// Every session of the publisher is remembered for as long as announced, regardless of how many restarts there are.
+void test_api_many_restarts_of_publisher()
+{
+    for (const bool ordered : { false, true }) {
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        cy_future_t* const sub = ordered ? cy_subscribe_ordered(platform.cy, cy_str("rx/loop"), 256U, 1000)
+                                         : cy_subscribe(platform.cy, cy_str("rx/loop"), 256U);
+        TEST_ASSERT_NOT_NULL(sub);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/loop"));
+        const std::size_t       empty = guarded_heap_allocated_fragments(&platform.core_heap);
+        const std::size_t       state = ordered ? 3U : 2U;
+        const auto              spin  = [&] {
+            for (int i = 0; i < 100; i++) { // The cleanup is done in small steps.
+                TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+            }
+            return guarded_heap_allocated_fragments(&platform.core_heap) - empty;
+        };
+        constexpr std::uint64_t count = 20U;
+        const auto              send  = [&](const std::uint64_t session) {
+            const std::uint8_t log_timeout = ((session % 2U) == 0U) ? 3U : 0U; // 16 and 2 seconds.
+            dispatch_message_in_session(&platform, topic, header_msg_reliable, session << 40U, { 0U, log_timeout, 7U });
+        };
+        for (std::uint64_t i = 1U; i <= count; i++) {
+            send(i);
+            TEST_ASSERT_EQUAL_UINT64(i, cy_arrival_count(sub));
+            TEST_ASSERT_EQUAL_size_t(i * state, spin());
+        }
+        for (std::uint64_t i = 1U; i <= count; i++) {
+            send(i);
+        }
+        TEST_ASSERT_EQUAL_UINT64(count, cy_arrival_count(sub));
+        TEST_ASSERT_EQUAL_size_t(2U * count, platform.unicast_count);
+        platform.now += 62'000'000 + 1001;
+        TEST_ASSERT_EQUAL_size_t((count / 2U) * state, spin());
+        platform.now += 14'000'000;
+        TEST_ASSERT_EQUAL_size_t(0U, spin());
+
+        cy_future_destroy(sub);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+
+extern "C" void on_arrival_replace(cy_future_t* const future)
+{
+    auto* const platform = static_cast<test_platform_t*>(cy_future_context(future).ptr[0]);
+    auto* const created  = static_cast<cy_future_t**>(cy_future_context(future).ptr[1]);
+    cy_future_destroy(future);
+    *created = cy_subscribe(platform->cy, cy_str("rx/replace"), 128U);
+    TEST_ASSERT_NOT_NULL(*created);
+}
+
+/// The message that is held when the publisher restarts makes the application replace the subscriber. The new one
+/// receives the first message after the restart.
+void test_api_subscriber_replaced_at_restart_of_publisher()
+{
+    for (const std::uint8_t type : { header_msg_best_effort, header_msg_reliable }) {
+        test_platform_t platform{};
+        platform_init(&platform);
+        cy_test_message_reset_counters();
+        cy_future_t*       created = nullptr;
+        cy_future_t* const sub     = cy_subscribe_ordered(platform.cy, cy_str("rx/replace"), 256U, 1'000'000);
+        TEST_ASSERT_NOT_NULL(sub);
+        const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/replace"));
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, 0U, { 0U, 0U, 7U });
+        cy_message_refcount_dec(cy_arrival_move(sub).message.content);
+        cy_future_context_set(sub, cy_user_context_t{ { &platform, static_cast<void*>(&created) } });
+        cy_future_callback_set(sub, on_arrival_replace);
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, 2U, { 1U, 0U, 7U });
+        TEST_ASSERT_NULL(created);
+        const std::size_t acks = platform.unicast_count;
+        dispatch_message_in_session(&platform, topic, type, UINT64_C(1) << 40U, { 0U, 0U, 7U });
+        TEST_ASSERT_NOT_NULL(created);
+        TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(created));
+        TEST_ASSERT_EQUAL_size_t(acks + ((type == header_msg_reliable) ? 1U : 0U), platform.unicast_count);
+        cy_future_destroy(created);
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+        platform_deinit(&platform);
+    }
+}
+
+extern "C" void on_arrival_destroy(cy_future_t* const future) { cy_future_destroy(future); }
+
+/// A late message from before a restart causes the delivery of a held message, upon which the application destroys the
+/// only subscriber. The held message is accepted, so its retransmissions have to be acknowledged nonetheless.
+void test_api_late_message_ends_subscription()
+{
+    test_platform_t platform{};
+    platform_init(&platform);
+    cy_test_message_reset_counters();
+    cy_future_t* const sub = cy_subscribe_ordered(platform.cy, cy_str("rx/late/end"), 256U, 1'000'000);
+    TEST_ASSERT_NOT_NULL(sub);
+    const cy_topic_t* const topic = cy_topic_find_by_name(platform.cy, cy_str("rx/late/end"));
+    dispatch_message_in_session(&platform, topic, header_msg_reliable, 0U, { 0U, 0U, 7U });
+    dispatch_message_in_session(&platform, topic, header_msg_reliable, 2U, { 1U, 0U, 7U });
+    TEST_ASSERT_EQUAL_UINT64(1U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_size_t(2U, platform.unicast_count);
+    cy_message_refcount_dec(cy_arrival_move(sub).message.content);
+    cy_future_callback_set(sub, on_arrival_destroy);
+    dispatch_message_in_session(&platform, topic, header_msg_reliable, UINT64_C(1) << 40U, { 0U, 0U, 7U });
+    TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    std::size_t replies = platform.unicast_count;
+    for (const std::uint64_t tag : { 0U, 2U }) {
+        dispatch_message_in_session(&platform, topic, header_msg_reliable, tag, { log_seqno(tag), 0U, 7U });
+        TEST_ASSERT_EQUAL_size_t(++replies, platform.unicast_count);
+        TEST_ASSERT_EQUAL_UINT8(header_msg_ack, platform.last_unicast.front());
+    }
+    dispatch_message_in_session(&platform, topic, header_msg_reliable, 3U, { 2U, 0U, 7U });
+    TEST_ASSERT_EQUAL_size_t(++replies, platform.unicast_count);
+    TEST_ASSERT_EQUAL_UINT8(header_msg_nack, platform.last_unicast.front());
+    platform_deinit(&platform);
+}
+
+/// If there is no memory for the state of a restarted publisher, its messages are refused. Nothing is forgotten to make
+/// room, so the messages from before the restart are still recognized.
 void test_api_restart_of_publisher_without_memory()
 {
     test_platform_t platform{};
@@ -1627,7 +1855,7 @@ void test_api_restart_of_publisher_without_memory()
           &platform, topic, header_msg_reliable, i * 1024U, { log_seqno(i * 1024U), 15U, 7U });
     }
     TEST_ASSERT_EQUAL_UINT64(10U, cy_arrival_count(sub));
-    TEST_ASSERT_TRUE(guarded_heap_allocated_fragments(&platform.core_heap) > (fragments + 5U));
+    TEST_ASSERT_EQUAL_size_t(fragments + 11U, guarded_heap_allocated_fragments(&platform.core_heap));
 
     platform.expect_async_errors = true;
     platform.alloc_counter       = 0U;
@@ -1637,7 +1865,10 @@ void test_api_restart_of_publisher_without_memory()
     }
     TEST_ASSERT_EQUAL_UINT64(10U, cy_arrival_count(sub));
     TEST_ASSERT_EQUAL_size_t(10U, platform.unicast_count);
-    TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
+    TEST_ASSERT_EQUAL_size_t(fragments + 11U, guarded_heap_allocated_fragments(&platform.core_heap));
+    dispatch_message_in_session(&platform, topic, header_msg_reliable, 1024U, { log_seqno(1024U), 15U, 7U });
+    TEST_ASSERT_EQUAL_UINT64(10U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_size_t(11U, platform.unicast_count);
     platform.fail_after_n_allocs = SIZE_MAX;
     dispatch_message_in_session(&platform, topic, header_msg_reliable, UINT64_C(1) << 40U, { 0U, 0U, 7U });
     TEST_ASSERT_EQUAL_UINT64(11U, cy_arrival_count(sub));
@@ -1692,7 +1923,8 @@ void test_api_no_state_without_memory()
     }
 }
 
-/// The state of the previous session is of no use anymore, even if the publisher does not send reliable messages now.
+/// Best-effort messages do not need a state if there are no ordered subscribers, so they leave that of the previous
+/// session alone.
 void test_api_restart_of_publisher_best_effort()
 {
     test_platform_t platform{};
@@ -1702,16 +1934,27 @@ void test_api_restart_of_publisher_best_effort()
     TEST_ASSERT_NOT_NULL(sub);
     const cy_topic_t* const topic     = cy_topic_find_by_name(platform.cy, cy_str("rx/restart/be"));
     const std::size_t       fragments = guarded_heap_allocated_fragments(&platform.core_heap);
-    for (std::uint64_t i = 0U; i < 10U; i++) { // Each one takes a block.
-        dispatch_message_in_session(
-          &platform, topic, header_msg_reliable, i * 1024U, { log_seqno(i * 1024U), 15U, 7U });
-    }
-    TEST_ASSERT_TRUE(guarded_heap_allocated_fragments(&platform.core_heap) > (fragments + 5U));
+    const auto              send_old  = [&] {
+        for (std::uint64_t i = 0U; i < 10U; i++) { // Each one takes a block.
+            dispatch_message_in_session(
+              &platform, topic, header_msg_reliable, i * 1024U, { log_seqno(i * 1024U), 0U, 7U });
+        }
+    };
+    send_old();
+    TEST_ASSERT_EQUAL_size_t(fragments + 11U, guarded_heap_allocated_fragments(&platform.core_heap));
     for (std::uint64_t i = 0U; i < 5U; i++) {
         dispatch_message_in_session(
           &platform, topic, header_msg_best_effort, (UINT64_C(1) << 40U) + i, { log_seqno(i), 0U, 7U });
     }
     TEST_ASSERT_EQUAL_UINT64(15U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_size_t(fragments + 11U, guarded_heap_allocated_fragments(&platform.core_heap));
+    send_old();
+    TEST_ASSERT_EQUAL_UINT64(15U, cy_arrival_count(sub));
+    TEST_ASSERT_EQUAL_size_t(20U, platform.unicast_count);
+    platform.now += 62'000'001;
+    for (int i = 0; i < 5; i++) {
+        TEST_ASSERT_EQUAL_UINT8(CY_OK, cy_spin_once(platform.cy));
+    }
     TEST_ASSERT_EQUAL_size_t(fragments, guarded_heap_allocated_fragments(&platform.core_heap));
 
     cy_future_destroy(sub);
@@ -2182,6 +2425,11 @@ int main()
     RUN_TEST(test_api_message_nack_conditions);
     RUN_TEST(test_api_ordered_subscriber_created_in_callback);
     RUN_TEST(test_api_ordered_subscriber_created_in_callback_oom);
+    RUN_TEST(test_api_late_message_from_before_restart);
+    RUN_TEST(test_api_held_messages_with_several_sessions);
+    RUN_TEST(test_api_many_restarts_of_publisher);
+    RUN_TEST(test_api_subscriber_replaced_at_restart_of_publisher);
+    RUN_TEST(test_api_late_message_ends_subscription);
     RUN_TEST(test_api_restart_of_publisher_without_memory);
     RUN_TEST(test_api_no_state_without_memory);
     RUN_TEST(test_api_restart_of_publisher_best_effort);

@@ -1,7 +1,8 @@
 // Several nodes exchange messages, requests, and streams of responses over a simulated network in simulated time. The
 // guarantees of the session layer are checked against a record of everything that has been sent:
 //
-// - No subscriber receives the same message twice. Ordered subscribers receive them in the order of publication.
+// - No subscriber receives the same message twice. Ordered subscribers receive those of each session in the order of
+//   publication.
 // - A message that arrives while its publisher is still waiting for the outcome is delivered.
 // - If the publisher is told that the message is delivered, it is delivered.
 // - A node that has accepted a message does not reject it while its publisher is still waiting for the outcome.
@@ -113,6 +114,7 @@ struct stream_t
 struct frame_t
 {
     cy_us_t                    at          = 0;
+    cy_us_t                    sent        = 0; ///< When it leaves the transmission queue.
     std::uint64_t              order       = 0U;
     std::size_t                source      = 0U;
     std::size_t                destination = 0U;
@@ -240,12 +242,13 @@ void transmit(node_t& self, const std::size_t destination, frame_t frame, const 
         return;
     }
     if (is_connected(self) && !(sim.drop ? sim.drop(frame) : sim.chance(loss))) {
-        frame.at = sim.now + 1000;
+        frame.sent = sim.now;
         // Some of the frames are stuck in the transmission queue, but not longer than allowed, or in the network.
         if (sim.chance(sim.stuck)) {
             const cy_us_t budget = std::clamp<cy_us_t>(deadline - local_time(self, sim.now), 0, 20 * second);
-            frame.at += static_cast<cy_us_t>(sim.uniform() * static_cast<double>(budget));
+            frame.sent += static_cast<cy_us_t>(sim.uniform() * static_cast<double>(budget));
         }
+        frame.at = frame.sent + 1000;
         if (sim.chance(sim.slow)) {
             frame.at += static_cast<cy_us_t>(sim.uniform() * static_cast<double>(sim.transit_max));
         }
@@ -682,14 +685,15 @@ void receive(node_t& self, const frame_t& frame)
                   cy_message_ts_t{ .timestamp = cy_now(self.cy), .content = message });
 }
 
-/// Messages in transit when their publisher restarts are not covered by the guarantees, so there are none.
+/// Whatever is in the transmission queue is lost, but not what is already in transit.
 void restart(node_t& self)
 {
     stop(self);
     std::priority_queue<frame_t> remaining{};
     for (; !self.sim->network.empty(); self.sim->network.pop()) {
         const frame_t& frame = self.sim->network.top();
-        if ((frame.source != self.index) && (frame.destination != self.index)) {
+        const bool     keep  = (frame.source != self.index) || (frame.sent <= self.sim->now);
+        if (keep && (frame.destination != self.index)) {
             remaining.push(frame);
         }
     }

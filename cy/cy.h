@@ -424,7 +424,7 @@ cy_future_t* cy_subscribe(cy_t* const cy, const cy_str_t name, const size_t exte
 /// A variant of subscriber that ensures that messages are delivered in the same order they are sent by the remotes,
 /// with ordering guaranteed on a per-remote basis. This is to say that ordering is not ensured for messages that
 /// originate from distinct remotes, as that would require global synchronization which is outside of the scope of
-/// the session layer.
+/// the session layer. A remote that has restarted counts as another one.
 ///
 /// The reordering window specifies how long to wait for missing messages before the ones received out of order
 /// are forcibly ejected to the application; it must be non-negative. Force ejection implies that if late missing
