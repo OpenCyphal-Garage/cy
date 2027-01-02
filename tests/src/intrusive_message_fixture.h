@@ -239,7 +239,7 @@ static inline void inject_message(msg_fixture_t* const    self,
     inject_message_from(self, topic, UINT64_C(0xBEEF), reliable, tag, marker);
 }
 
-// The newest one if there are two.
+// The last one if there are several.
 static inline session_t* find_session(const cy_topic_t* const topic, const uint64_t remote_id)
 {
     return session_of(remote_id, cavl2_lower_bound(topic->sub_log.logs, &remote_id, session_cavl_compare));

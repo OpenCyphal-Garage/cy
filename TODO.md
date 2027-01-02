@@ -109,6 +109,7 @@ Proposal: a configurable limit, expressed either as the amount of memory or as t
 - Reaching the limit is not a normal occurrence. It means that the system is operating under a fault in a degraded mode,
   so the limit has to be chosen for the worst case that the system is designed for, e.g., the longest loss of
   connectivity at the highest message rate, and not for normal operation.
+- It also covers a publisher that keeps restarting, as each of its sessions is remembered until it expires.
 - The behavior should be the same as if there was no memory: new messages are refused until there is enough room again,
   so that they can be retransmitted, and the error is reported via the diagnostics. Old entries must not be removed,
   otherwise the messages that are accepted already could be delivered twice; see "Rejected alternatives" in

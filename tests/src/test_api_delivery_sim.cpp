@@ -1,7 +1,8 @@
 // Several nodes exchange messages, requests, and streams of responses over a simulated network in simulated time. The
 // guarantees of the session layer are checked against a record of everything that has been sent:
 //
-// - No subscriber receives the same message twice. Ordered subscribers receive them in the order of publication.
+// - No subscriber receives the same message twice. Ordered subscribers receive those of each session in the order of
+//   publication.
 // - A message that arrives while its publisher is still waiting for the outcome is delivered.
 // - If the publisher is told that the message is delivered, it is delivered.
 // - A node that has accepted a message does not reject it while its publisher is still waiting for the outcome.
@@ -130,13 +131,12 @@ struct node_t : cy_platform_t
     simulator_t*                             sim   = nullptr;
     std::size_t                              index = 0U;
     guarded_heap_t                           heap{};
-    cy_us_t                                  transit_max  = 0;
-    cy_us_t                                  offset       = 0;     ///< Of the clock.
-    double                                   rate         = 1;     ///< Of the clock.
-    double                                   oom          = 0;     ///< The probability of an allocation failure.
-    bool                                     scarce       = false; ///< True if allocations may fail.
-    std::uint64_t                            session      = 0U;
-    cy_us_t                                  restarted_at = -hour;
+    cy_us_t                                  transit_max = 0;
+    cy_us_t                                  offset      = 0;     ///< Of the clock.
+    double                                   rate        = 1;     ///< Of the clock.
+    double                                   oom         = 0;     ///< The probability of an allocation failure.
+    bool                                     scarce      = false; ///< True if allocations may fail.
+    std::uint64_t                            session     = 0U;
     std::set<std::uint32_t>                  readers{};
     std::vector<subscriber_t*>               subscribers{};
     std::map<std::string, cy_publisher_t*>   publishers{};
@@ -685,23 +685,19 @@ void receive(node_t& self, const frame_t& frame)
                   cy_message_ts_t{ .timestamp = cy_now(self.cy), .content = message });
 }
 
-/// Whatever is in the transmission queue is lost. The messages that are already in transit are not, unless the previous
-/// restart was not long ago, because the subscribers remember only one previous session.
+/// Whatever is in the transmission queue is lost, but not what is already in transit.
 void restart(node_t& self)
 {
-    constexpr cy_us_t lifetime = 600 * second; // Of the state of a session at the subscribers, given the deadlines.
     stop(self);
-    const bool                   in_transit = (self.sim->now - self.restarted_at) > lifetime;
     std::priority_queue<frame_t> remaining{};
     for (; !self.sim->network.empty(); self.sim->network.pop()) {
         const frame_t& frame = self.sim->network.top();
-        const bool     keep  = (frame.source != self.index) || (in_transit && (frame.sent <= self.sim->now));
+        const bool     keep  = (frame.source != self.index) || (frame.sent <= self.sim->now);
         if (keep && (frame.destination != self.index)) {
             remaining.push(frame);
         }
     }
     self.sim->network = std::move(remaining);
-    self.restarted_at = self.sim->now;
     start(self);
 }
 
